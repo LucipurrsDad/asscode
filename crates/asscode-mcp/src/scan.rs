@@ -150,13 +150,13 @@ impl Walk {
 /// Folders that hold build output, dependencies or caches rather than the project's own files.
 fn is_build_folder(name: &std::ffi::OsStr, unreal: bool) -> bool {
     let Some(name) = name.to_str() else { return false };
-    matches!(name, "node_modules" | "__pycache__" | ".venv" | "venv" | ".tox" | ".mypy_cache" | ".pytest_cache" | ".gradle")
+    matches!(name, "node_modules" | "__pycache__" | ".venv" | "venv" | ".tox" | ".mypy_cache" | ".pytest_cache" | ".gradle" | ".cache")
         || (unreal && matches!(name, "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache"))
 }
 
 /// Names of the folders left out by default (a glob that names one searches it after all).
-pub const BUILD_FOLDER_NAMES: [&str; 12] = [
-    "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", "Binaries",
+pub const BUILD_FOLDER_NAMES: [&str; 13] = [
+    "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".cache", "Binaries",
     "Intermediate", "Saved", "DerivedDataCache",
 ];
 

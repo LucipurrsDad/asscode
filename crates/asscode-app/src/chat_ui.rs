@@ -30,6 +30,96 @@ struct State {
     /// What the conversation view shows now (re-rendered only when it changes).
     shown: Option<String>,
     showing_changes: bool,
+    /// Tool calls the owner opened (chat:turn:index); everything else stays collapsed.
+    expanded: std::collections::HashSet<String>,
+}
+
+/// One piece of the conversation view.
+#[derive(Clone, Debug, PartialEq)]
+enum Block {
+    /// A speaker ("You", "Claude", "Claude (answering)").
+    Name(String),
+    Text(String),
+    /// A tool call: collapsed by default (an arrow opens it).
+    Tool { key: String, title: String, detail: String },
+}
+
+/// The short line a tool call is shown with: the tool and what it worked on.
+fn tool_title(name: &str, args: &serde_json::Value) -> String {
+    let field = |key: &str| args[key].as_str().map(|value| value.lines().next().unwrap_or_default().to_owned());
+    let what = match name {
+        "bash" => field("command").map(|command| if args["background"] == true { format!("{command}  (background)") } else { command }),
+        "search_files" => field("pattern").map(|pattern| match field("glob") { Some(glob) => format!("{pattern}  in {glob}"), None => pattern }),
+        "find_files" => field("glob"),
+        "web_search" => field("query"),
+        "web_fetch" => field("url"),
+        "ask_owner" => field("question"),
+        "remember" => field("note"),
+        "run_command" => field("name"),
+        "bash_job" => field("id").map(|id| format!("{id} {}", field("action").unwrap_or_default())),
+        _ => field("path"),
+    }
+    .unwrap_or_default();
+    let what: String = if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
+    format!("{name}  {what}")
+}
+
+/// A turn as it happened: the model's text with its tool calls in place (from the turn's stream), each call matched
+/// to its outcome in the turn's tool log.
+fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<Vec<Block>> {
+    let dir = store.join("chats").join(chat_id).join("turns").join(turn.to_string());
+    let stream = std::fs::read_to_string(dir.join("stream.txt")).ok()?;
+    let mut outcomes: Vec<Option<serde_json::Value>> = std::fs::read_to_string(dir.join("tools.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let mut blocks = Vec::new();
+    let mut text = String::new();
+    let mut index = 0;
+    for line in stream.split('\n') {
+        let marker = line.strip_prefix("[tool: ").and_then(|rest| rest.strip_suffix(']'));
+        let Some(marker) = marker else {
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        };
+        if !text.trim().is_empty() {
+            blocks.push(Block::Text(text.trim().to_owned()));
+        }
+        text.clear();
+        let (name, args) = marker.split_once(' ').unwrap_or((marker, "{}"));
+        let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+        // The next not yet matched outcome of the same tool.
+        let outcome = outcomes.iter_mut().find(|entry| entry.as_ref().is_some_and(|entry| entry["tool"] == name)).and_then(Option::take);
+        let (mark, result) = match &outcome {
+            Some(entry) => {
+                let verdict = entry["verdict"].as_str().unwrap_or_default();
+                let mark = match verdict {
+                    "ok" => "✓",
+                    "pending" => "…",
+                    _ => "✗",
+                };
+                (mark, format!("{verdict}: {}", entry["detail"].as_str().unwrap_or_default()))
+            }
+            None if running => ("…", "running".to_owned()),
+            None => ("", String::new()),
+        };
+        let arguments = match (name, args["command"].as_str()) {
+            ("bash", Some(command)) => command.to_owned(),
+            _ => serde_json::to_string_pretty(&args).unwrap_or_default(),
+        };
+        blocks.push(Block::Tool {
+            key: format!("{chat_id}:{turn}:{index}"),
+            title: format!("{}  {mark}", tool_title(name, &args)),
+            detail: if result.is_empty() { arguments } else { format!("{arguments}\n\n→ {result}") },
+        });
+        index += 1;
+    }
+    if !text.trim().is_empty() {
+        blocks.push(Block::Text(text.trim().to_owned()));
+    }
+    Some(blocks)
 }
 
 /// Set once the tab builder exists, so tab buttons can call it.
@@ -69,32 +159,95 @@ fn date(seconds: u64) -> String {
         .unwrap_or_default()
 }
 
-/// The conversation as text plus where each speaker's name starts and ends (for bold).
-fn render(store: &Path, chat: &chat::Chat) -> (String, Vec<(usize, usize)>) {
+/// The conversation: who said what, and the model's tool calls where they happened (collapsed).
+fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
     let model = provider_name(chat.provider);
-    let mut text = String::new();
-    let mut names = Vec::new();
-    let mut add = |name: &str, body: &str, text: &mut String| {
-        let start = text.chars().count();
-        text.push_str(name);
-        names.push((start, text.chars().count()));
-        text.push('\n');
-        text.push_str(body.trim_end());
-        text.push_str("\n\n");
-    };
+    let mut blocks = Vec::new();
     for message in chat::messages(store, &chat.id) {
         let name = match message.role.as_str() {
             "you" => "You",
             "model" => model,
             _ => "AssCode",
         };
-        add(name, &message.text, &mut text);
+        blocks.push(Block::Name(name.to_owned()));
+        // A model's answer is shown as the turn happened (text and tool calls in order); the saved answer is the end
+        // of that stream. Older turns without a stream show the answer alone.
+        let turn = message.turn.filter(|_| message.role == "model").and_then(|turn| turn_blocks(store, &chat.id, turn, false));
+        match turn {
+            Some(turn) => {
+                let streamed: String = turn.iter().filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None }).collect();
+                let answer = message.text.trim();
+                let start: String = answer.chars().take(200).collect();
+                blocks.extend(turn);
+                if !answer.is_empty() && !streamed.contains(start.trim()) {
+                    blocks.push(Block::Text(answer.to_owned()));
+                }
+            }
+            None => blocks.push(Block::Text(message.text.trim_end().to_owned())),
+        }
     }
-    if let Some(live) = chat::live(store, &chat.id) {
-        let body = if live.trim().is_empty() { "…".to_owned() } else { format!("{live} …") };
-        add(&format!("{model} (answering)"), &body, &mut text);
+    if chat::running(store, &chat.id).is_some() {
+        blocks.push(Block::Name(format!("{model} (answering)")));
+        let live = chat::turns(store, &chat.id).pop().and_then(|(number, _)| turn_blocks(store, &chat.id, number, true)).unwrap_or_default();
+        blocks.extend(live);
+        blocks.push(Block::Text("…".to_owned()));
     }
-    (text, names)
+    blocks
+}
+
+/// Draw the blocks into the view: names in bold, text as text, each tool call as a collapsed row with an arrow.
+fn show_blocks(view: &gtk::TextView, blocks: &[Block], state: &Rc<RefCell<State>>) {
+    let buffer = view.buffer();
+    buffer.set_text("");
+    let mut end = buffer.end_iter();
+    let mut first = true;
+    for block in blocks {
+        match block {
+            Block::Name(name) => {
+                if !first {
+                    buffer.insert(&mut end, "\n");
+                }
+                let start = end.offset();
+                buffer.insert(&mut end, name);
+                let from = buffer.iter_at_offset(start);
+                buffer.apply_tag_by_name("who", &from, &end);
+                buffer.insert(&mut end, "\n");
+            }
+            Block::Text(text) => {
+                buffer.insert(&mut end, text.trim_end());
+                buffer.insert(&mut end, "\n");
+            }
+            Block::Tool { key, title, detail } => {
+                let anchor = buffer.create_child_anchor(&mut end);
+                let expander = gtk::Expander::new(Some(title));
+                expander.set_widget_name("chat-tool");
+                expander.add_css_class("chat-tool");
+                let body = gtk::Label::new(Some(detail));
+                body.set_xalign(0.0);
+                body.set_wrap(true);
+                body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                body.set_selectable(true);
+                body.set_max_width_chars(110);
+                body.add_css_class("monospace");
+                body.set_margin_start(18);
+                expander.set_child(Some(&body));
+                expander.set_expanded(state.borrow().expanded.contains(key));
+                let key = key.clone();
+                let remember = Rc::clone(state);
+                expander.connect_expanded_notify(move |expander| {
+                    let mut state = remember.borrow_mut();
+                    if expander.is_expanded() {
+                        state.expanded.insert(key.clone());
+                    } else {
+                        state.expanded.remove(&key);
+                    }
+                });
+                view.add_child_at_anchor(&expander, &anchor);
+                buffer.insert(&mut end, "\n");
+            }
+        }
+        first = false;
+    }
 }
 
 pub fn build(
@@ -686,26 +839,28 @@ pub fn build(
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;
-            let (text, names) = match (&chat, showing_changes) {
+            let (signature, blocks, diffs) = match (&chat, showing_changes) {
                 (Some(chat), true) => {
                     let diffs = chat::diffs(&store, &chat.id);
-                    (if diffs.is_empty() { "This chat has no file changes left.".to_owned() } else { diffs }, vec![])
+                    let diffs = if diffs.is_empty() { "This chat has no file changes left.".to_owned() } else { diffs };
+                    (diffs.clone(), vec![], Some(diffs))
                 }
-                (Some(chat), false) => render(&store, chat),
-                (None, _) => (String::new(), vec![]),
+                (Some(chat), false) => {
+                    let blocks = render(&store, chat);
+                    (format!("{blocks:?}"), blocks, None)
+                }
+                (None, _) => (String::new(), vec![], None),
             };
-            if state.borrow().shown.as_ref() != Some(&text) {
-                let buffer = view.buffer();
-                buffer.set_text(&text);
-                if showing_changes {
-                    crate::ui::colour_diff(&buffer);
-                } else {
-                    for (start, end) in names {
-                        let (from, to) = (buffer.iter_at_offset(start as i32), buffer.iter_at_offset(end as i32));
-                        buffer.apply_tag_by_name("who", &from, &to);
+            if state.borrow().shown.as_ref() != Some(&signature) {
+                match diffs {
+                    Some(diffs) => {
+                        let buffer = view.buffer();
+                        buffer.set_text(&diffs);
+                        crate::ui::colour_diff(&buffer);
                     }
+                    None => show_blocks(&view, &blocks, &state),
                 }
-                state.borrow_mut().shown = Some(text);
+                state.borrow_mut().shown = Some(signature);
                 let adjustment = transcript.vadjustment();
                 glib::idle_add_local_once(move || adjustment.set_value(adjustment.upper()));
             }

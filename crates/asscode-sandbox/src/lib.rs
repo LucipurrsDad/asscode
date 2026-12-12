@@ -256,6 +256,15 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
             "--ro-bind-try", "/etc/gai.conf", "/etc/gai.conf",
         ]);
     }
+    // A sandbox user in /etc/passwd and /etc/group (programs such as Blender look the current user up and crash when
+    // it is missing); invented entries, nothing from the real files.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let passwd = memory_file(&format!("root:x:0:0:root:/root:/usr/bin/bash\nuser:x:{uid}:{gid}:AssCode sandbox:/tmp:/usr/bin/bash\n"))?;
+    let group = memory_file(&format!("root:x:0:\nuser:x:{gid}:\n"))?;
+    command.arg("--ro-bind-data").arg(passwd.as_raw_fd().to_string()).arg("/etc/passwd");
+    command.arg("--ro-bind-data").arg(group.as_raw_fd().to_string()).arg("/etc/group");
+    // Always: the CPU layout (Blender and other hwloc/OpenMP programs crash without it) and a private runtime folder.
+    command.args(["--ro-bind-try", "/sys/devices/system/cpu", "/sys/devices/system/cpu", "--dir", "/tmp/runtime", "--chmod", "0700", "/tmp/runtime"]);
     if overlay.gpu {
         command.args(["--dev-bind-try", "/dev/dri", "/dev/dri", "--dev-bind-try", "/dev/kfd", "/dev/kfd", "--ro-bind-try", "/sys", "/sys", "--ro-bind-try", "/opt/rocm", "/opt/rocm"]);
     }
@@ -291,6 +300,7 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     command
         .args([
             "--setenv", "HOME", "/tmp",
+            "--setenv", "XDG_RUNTIME_DIR", "/tmp/runtime",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",
             "--setenv", "TERM", "dumb",
@@ -304,10 +314,13 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let fd = filter.as_raw_fd();
+    let inherited = [passwd.as_raw_fd(), group.as_raw_fd()];
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
+            for descriptor in std::iter::once(fd).chain(inherited) {
+                if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -456,4 +469,15 @@ fn build_filter(deny_network: bool) -> Result<File> {
     }
     instruction(RETURN, 0, 0, ALLOW);
     memfd("asscode-seccomp", &instructions)
+}
+
+/// Contents for --ro-bind-data: an anonymous in-memory file, rewound, closed on exec until bwrap is started.
+fn memory_file(contents: &str) -> Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    let fd = unsafe { libc::memfd_create(c"asscode-sandbox".as_ptr(), libc::MFD_CLOEXEC) };
+    ensure!(fd >= 0, "could not create an in-memory file: {}", std::io::Error::last_os_error());
+    let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    file.write_all(contents.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
 }

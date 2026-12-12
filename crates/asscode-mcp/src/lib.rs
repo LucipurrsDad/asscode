@@ -740,13 +740,21 @@ impl AssCodeTools {
                 shown.push(format!("and {} more", plan.named_links.len() - 30));
             }
             let unnamed = plan.hidden_links - plan.named_links.len();
-            text.push_str(&format!(
-                "({} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
-                 outside your folders or with a hidden or protected file{}{})\n",
-                plan.hidden_links,
-                if shown.is_empty() { String::new() } else { format!(": {}", shown.join(", ")) },
-                if unnamed > 0 && !shown.is_empty() { format!("; {unnamed} more with secret-looking or hidden names") } else { String::new() }
-            ));
+            text.push_str(&if shown.is_empty() {
+                format!(
+                    "({} hard-linked file(s) were not visible in the sandbox; none is named because each shares its \
+                     contents with a file that has a secret-looking or hidden name)\n",
+                    plan.hidden_links
+                )
+            } else {
+                format!(
+                    "({} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
+                     outside your folders or with a hidden or protected file: {}{})\n",
+                    plan.hidden_links,
+                    shown.join(", "),
+                    if unnamed > 0 { format!("; {unnamed} more with secret-looking or hidden names") } else { String::new() }
+                )
+            });
         }
         if held_back > 0 {
             text.push_str(&format!("({held_back} build-output file(s) stayed in the sandbox for later commands in this job)\n"));
@@ -1544,8 +1552,9 @@ impl AssCodeTools {
             }
             if more || shown < entries.len() {
                 text.push_str(&format!(
-                    "[more matches: continue with offset={}; or narrow the pattern or glob, or use files_only]",
-                    offset + shown
+                    "[more matches: continue with offset={}; or narrow the pattern or glob{}]",
+                    offset + shown,
+                    if args.files_only { "" } else { ", or use files_only" }
                 ));
             }
             Ok(text.trim_end().to_owned())

@@ -148,7 +148,8 @@ pub fn running(store: &Path, id: &str) -> Option<i32> {
     alive.then_some(pid)
 }
 
-fn turns(store: &Path, id: &str) -> Vec<(u32, PathBuf)> {
+/// A chat's turns (number, folder), oldest first.
+pub fn turns(store: &Path, id: &str) -> Vec<(u32, PathBuf)> {
     let Ok(dir) = dir(store, id) else { return vec![] };
     let mut turns: Vec<(u32, PathBuf)> = fs::read_dir(dir.join("turns"))
         .into_iter()

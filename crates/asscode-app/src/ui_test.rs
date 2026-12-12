@@ -533,6 +533,54 @@ fn desktop_commits_real_operator_actions() {
         widget::<gtk::ToggleButton>(&root, "nav-8").is_active()
             && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("Earlier question about wombats")
     });
+    // Tool calls: collapsed rows with an arrow, in place between the model's words, during and after the answer.
+    let tooled = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let turn = asscode_core::chat::send(&store, &tooled.id, "Check the build").unwrap();
+    let turn_dir = store.join("chats").join(&tooled.id).join("turns").join(turn.to_string());
+    fs::write(turn_dir.join("stream.txt"), "Let me look at the build first.\n[tool: bash {\"command\":\"cargo build 2>&1 | tail -3\"}]\nIt builds. Now the notes:\n[tool: read_file {\"path\":\".env\"}]\nThe build is fine; the .env file is hidden from me.").unwrap();
+    fs::write(turn_dir.join("tools.jsonl"), "{\"tool\":\"bash\",\"args\":{\"command\":\"cargo build 2>&1 | tail -3\"},\"verdict\":\"ok\",\"detail\":\"exit status 0\"}\n{\"tool\":\"read_file\",\"args\":{\"path\":\".env\"},\"verdict\":\"refused\",\"detail\":\"no such file or folder in the workspace\"}\n").unwrap();
+    let messages = store.join("chats").join(&tooled.id).join("messages.jsonl");
+    let mut log = fs::read_to_string(&messages).unwrap();
+    log.push_str(&serde_json::to_string(&asscode_core::chat::Message { role: "model".into(), text: "The build is fine; the .env file is hidden from me.".into(), time: 1797070002, turn: Some(turn) }).unwrap());
+    log.push('\n');
+    fs::write(&messages, log).unwrap();
+    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": tooled.id})).unwrap()).unwrap();
+    let expanders = || {
+        let mut found = Vec::new();
+        let mut pending = vec![widget::<gtk::TextView>(&root, "chat-view").upcast::<gtk::Widget>()];
+        while let Some(current) = pending.pop() {
+            if let Ok(expander) = current.clone().downcast::<gtk::Expander>() {
+                found.push(expander);
+            }
+            let mut child = current.first_child();
+            while let Some(next) = child {
+                pending.push(next.clone());
+                child = next.next_sibling();
+            }
+        }
+        found.sort_by_key(|expander| expander.label().map(|label| label.to_string()).unwrap_or_default());
+        found
+    };
+    wait_for(|| expanders().len() == 2);
+    let shown_text = { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    let titles: Vec<String> = expanders().iter().map(|expander| expander.label().unwrap().to_string()).collect();
+    assert_eq!(titles, vec!["bash  cargo build 2>&1 | tail -3  ✓".to_string(), "read_file  .env  ✗".to_string()]);
+    assert!(expanders().iter().all(|expander| !expander.is_expanded()), "tool calls start collapsed");
+    assert!(shown_text.contains("Let me look at the build first.") && shown_text.contains("It builds. Now the notes:"));
+    assert_eq!(shown_text.matches("The build is fine").count(), 1, "the answer is shown once: {shown_text}");
+    let first_pos = shown_text.find("Let me look").unwrap();
+    let second_pos = shown_text.find("It builds").unwrap();
+    assert!(first_pos < second_pos);
+    // Opened stays open when the view is rebuilt (a new message arrives).
+    expanders()[0].set_expanded(true);
+    asscode_core::chat::note(&store, &tooled.id, "A later note.").unwrap();
+    wait_for(|| { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("A later note.") });
+    wait_for(|| expanders().len() == 2 && expanders()[0].is_expanded() && !expanders()[1].is_expanded());
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_TOOLS") {
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &app_window, &path).is_ok());
+    }
     // The logo button folds the side panel away and brings it back; the choice is remembered.
     let toggle = widget::<gtk::Button>(&root, "toggle-side-panel");
     widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);

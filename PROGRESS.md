@@ -1,5 +1,11 @@
 # Milestone progress
 
+## 2026-12-12 — chat tool calls collapsed; sandbox user, CPU topology, runtime dir
+
+- Chat view: each tool call is a collapsed row with an arrow (GtkExpander anchored in the transcript) showing tool, target and ✓/✗/…; it opens to the full arguments and outcome. Turns render from their stream (narration and calls in order, the same while answering and after), so nothing jumps back to plain text; opened rows stay open across refreshes.
+- Sandbox: invented /etc/passwd and /etc/group with one sandbox user (Blender segfaulted on getpwuid, found by the owner's agent), /sys/devices/system/cpu always (hwloc), XDG_RUNTIME_DIR=/tmp/runtime. Verified: Blender runs Python with the GPU switch on and off; Vulkan sees the card with it on.
+- search skips .cache; files_only no longer suggests files_only; the hidden hard-link note says plainly when none can be named.
+
 ## 2026-12-12 — desktop notifications
 
 - org.freedesktop.Notifications (what notify-send uses), 10 s popup, not transient (stays in the history), desktop-entry hint for grouping. A thread of the supervisor (one per store, also running with the window closed while jobs run) compares the store every 2 s: job ready for review / failed / blocked, chat answer ready, ask_owner question, command approval, network/web request, background job finished. Only changes; only the owner's store (tests quiet unless ASSCODE_NOTIFY=1). Verified end to end with dbus-monitor on a scratch store.
