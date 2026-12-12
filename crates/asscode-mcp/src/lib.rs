@@ -333,9 +333,18 @@ impl AssCodeTools {
 
     /// Every regular file in the workspace as (relative path, full path): symlinks are never followed, `.git` is
     /// skipped, and the walk stops after a bounded number of entries.
-    /// Every visible regular file in the workspace (hidden paths and secrets left out).
+    /// Every visible regular file in the workspace (hidden paths and secrets left out), from the incremental scan.
     fn walk(&self) -> std::result::Result<Vec<(String, PathBuf)>, String> {
-        Ok(walk_root(self.workspace())?.into_iter().filter(|(relative, _)| !self.hidden(Path::new(relative))).collect())
+        let ws = self.workspace();
+        let scanned = scan::scan_with_files(&self.state.store, ws)?;
+        let mut files: Vec<(String, PathBuf)> = scanned
+            .files
+            .into_iter()
+            .filter(|relative| !self.hidden(relative))
+            .filter_map(|relative| Some((relative.to_str()?.to_owned(), ws.join(&relative))))
+            .collect();
+        files.sort();
+        Ok(files)
     }
 
     /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders when

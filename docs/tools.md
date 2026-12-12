@@ -84,8 +84,9 @@ Public certificates (`cacert.pem`) stay visible because tools need them.
 Before each bash call the workspace is scanned for secrets and hard-linked files incrementally
 (`asscode-mcp/src/scan.rs`): like git's index, a cache keeps each folder's modification time and inode, and only
 folders whose time changed are read again (adding, removing or renaming an entry always changes it). The cache
-holds raw facts, never policy decisions, and is rebuilt when older than an hour. Measured on a 744k-entry
-workspace: 3.7 s cold, 0.57 s warm.
+holds raw facts, never policy decisions, and is rebuilt when older than an hour. The same cache keeps file names per
+folder, so find_files and search_files list files from it too. Measured on a 744k-entry workspace (521k files):
+4.3 s cold, about 0.7 s warm with the full file list (a plain full walk takes 2.5 s); cache 28 MB.
 
 ## Diff and undo
 

@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_AGE_SECS: u64 = 3600;
 const DIR_LIMIT: usize = 1_000_000;
 
@@ -36,6 +36,9 @@ struct Folder {
     /// Files with more than one hard link.
     #[serde(rename = "l", default, skip_serializing_if = "Vec::is_empty")]
     linked: Vec<String>,
+    /// Every regular file (not symlinks), for find_files and search_files.
+    #[serde(rename = "f", default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -52,6 +55,8 @@ pub struct Scan {
     pub secret_dirs: Vec<PathBuf>,
     pub secret_files: Vec<PathBuf>,
     pub linked: Vec<PathBuf>,
+    /// Every regular file outside secret folders (only when asked for).
+    pub files: Vec<PathBuf>,
     /// Folders read this time, and folders in the workspace.
     pub reread: usize,
     pub folders: usize,
@@ -84,6 +89,7 @@ fn read_folder(full: &Path, relative: &Path, mtime: i128, inode: u64) -> Folder 
         if kind.is_dir() {
             if secret { folder.secret_dirs.push(name) } else { folder.subdirs.push((name, Folder::default())) }
         } else if kind.is_file() {
+            folder.files.push(name.clone());
             if secret {
                 folder.secret_files.push(name.clone());
             }
@@ -98,6 +104,7 @@ fn read_folder(full: &Path, relative: &Path, mtime: i128, inode: u64) -> Folder 
 
 struct Walk<'a> {
     root: &'a Path,
+    with_files: bool,
     result: Scan,
 }
 
@@ -142,6 +149,9 @@ impl Walk<'_> {
         self.result.secret_dirs.extend(folder.secret_dirs.iter().map(|name| relative.join(name)));
         self.result.secret_files.extend(folder.secret_files.iter().map(|name| relative.join(name)));
         self.result.linked.extend(folder.linked.iter().map(|name| relative.join(name)));
+        if self.with_files {
+            self.result.files.extend(folder.files.iter().map(|name| relative.join(name)));
+        }
         Ok(Some(folder))
     }
 }
@@ -156,19 +166,29 @@ impl Folder {
             secret_files: self.secret_files.clone(),
             secret_dirs: self.secret_dirs.clone(),
             linked: self.linked.clone(),
+            files: self.files.clone(),
         }
     }
 }
 
 /// Scan `workspace`, reading only the folders that changed since the cached scan.
 pub fn scan(store: &Path, workspace: &Path) -> Result<Scan, String> {
+    run(store, workspace, false)
+}
+
+/// Like `scan`, also listing every regular file (find_files, search_files).
+pub fn scan_with_files(store: &Path, workspace: &Path) -> Result<Scan, String> {
+    run(store, workspace, true)
+}
+
+fn run(store: &Path, workspace: &Path, with_files: bool) -> Result<Scan, String> {
     let path = cache_path(store, workspace);
     let old: Cache = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
         .filter(|cache| cache.version == VERSION && cache.workspace == workspace && now().saturating_sub(cache.built) < MAX_AGE_SECS)
         .unwrap_or_default();
-    let mut walk = Walk { root: workspace, result: Scan::default() };
+    let mut walk = Walk { root: workspace, with_files, result: Scan::default() };
     let root = walk.folder(Path::new(""), old.root.as_ref())?;
     let result = walk.result;
     // Saved only when something changed; a failed save only means more reading next time.
@@ -219,6 +239,9 @@ mod tests {
         let third = scan(&store, &ws).unwrap();
         assert_eq!(third.reread, 2, "a/b and c changed");
         assert_eq!(third.secret_files, vec![PathBuf::from("a/b/.env")]);
+        let mut files = super::scan_with_files(&store, &ws).unwrap().files;
+        files.sort();
+        assert_eq!(files, vec![PathBuf::from("a/b/.env"), PathBuf::from("a/b/plain.txt"), PathBuf::from("c/link.txt")], "files outside secret folders");
         let mut linked = third.linked.clone();
         linked.sort();
         assert_eq!(linked, vec![PathBuf::from("a/b/plain.txt"), PathBuf::from("c/link.txt")]);
@@ -242,6 +265,9 @@ mod timing {
             let scan = super::scan(store.path(), &root).unwrap();
             println!("SCAN {round}: {:?}, {} of {} folders read, {} secret files, {} linked",
                 started.elapsed(), scan.reread, scan.folders, scan.secret_files.len(), scan.linked.len());
+            let started = std::time::Instant::now();
+            let listed = super::scan_with_files(store.path(), &root).unwrap();
+            println!("SCAN {round} with file list: {:?}, {} files", started.elapsed(), listed.files.len());
         }
         let size = std::fs::read_dir(store.path().join("scan-cache")).unwrap().flatten().map(|entry| entry.metadata().unwrap().len()).sum::<u64>();
         println!("SCAN cache size: {} KB", size / 1024);

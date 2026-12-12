@@ -37,3 +37,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night, secrets):** hidden paths + secret guard across all tools; Documents policy hides the recovery codes.
 
 **2026-12-12 (night, scan cache):** incremental secret/hard-link scan for bash (warm 0.57 s on ~/Documents).
+
+**2026-12-12 (night, scan cache 2):** find_files/search_files list files from the scan cache (0.7 s warm for 521k files).
