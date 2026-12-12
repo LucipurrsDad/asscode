@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     env,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -42,6 +42,33 @@ pub fn online(path: &Path) -> Result<bool> {
     }
 }
 
+/// Request a graceful shutdown without signaling a PID that might be stale.
+pub fn request_stop(directory: &Path) -> Result<()> {
+    asscode_store::storage::private_dir(directory, false)?;
+    ensure!(online(directory)?, "the supervisor is not running");
+    let generation = fs::read_to_string(directory.join("supervisor.lock"))?;
+    let generation = generation.trim();
+    ensure!(
+        !generation.is_empty()
+            && generation.len() <= 64
+            && generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-'),
+        "the supervisor is still starting; try again"
+    );
+    let request = directory.join(format!("stop-{generation}"));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&request)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
     ensure!(
         (1..=16).contains(&slots),
@@ -49,7 +76,7 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
     );
     asscode_store::storage::private_dir(directory, true)?;
     let directory = directory.canonicalize()?;
-    let lock = lock_file(&directory)?;
+    let mut lock = lock_file(&directory)?;
     lock.try_lock()
         .context("an AssCode supervisor already owns this store")?;
     let attempts = directory.join("attempts");
@@ -60,9 +87,21 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
     }
     let mut queue = Queue::open(&directory, true)?;
     queue.recover()?;
+    let generation = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    lock.set_len(0)?;
+    lock.write_all(generation.as_bytes())?;
+    lock.sync_data()?;
+    let stop_request = directory.join(format!("stop-{generation}"));
     let mut workers = Vec::<Worker>::new();
 
     loop {
+        if stop_request.is_file() {
+            stop.store(true, Ordering::Relaxed);
+        }
         let stopping = stop.load(Ordering::Relaxed);
         let mut index = 0;
         while index < workers.len() {
@@ -81,6 +120,11 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
         }
         if stopping {
             if workers.is_empty() {
+                match fs::remove_file(&stop_request) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
                 return Ok(());
             }
         } else {

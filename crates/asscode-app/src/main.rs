@@ -1,0 +1,76 @@
+mod backend;
+mod glass;
+mod theme;
+mod ui;
+
+use anyhow::{Context, Result, bail, ensure};
+use gtk::{gio, glib, prelude::*};
+use std::{cell::RefCell, env, path::PathBuf, rc::Rc};
+
+const APP_ID: &str = "org.asscode.Desktop";
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("AssCode Desktop: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut store = None;
+    let mut preview = None;
+    while let Some(argument) = args.next() {
+        if argument == "--supervise" {
+            let path = PathBuf::from(args.next().context("expected a store after --supervise")?);
+            ensure!(
+                args.next().is_none(),
+                "unexpected arguments after --supervise"
+            );
+            return asscode_core::supervisor::serve(&path, 2, false);
+        }
+        if argument == "--help" {
+            println!("Usage: asscode-desktop [--store DIRECTORY] [--preview PNG]");
+            return Ok(());
+        }
+        let value = PathBuf::from(args.next().context("missing desktop argument value")?);
+        match argument.to_str() {
+            Some("--store") => store = Some(value),
+            Some("--preview") => preview = Some(value),
+            _ => bail!("unknown desktop option; see --help"),
+        }
+    }
+    let testing = store.is_some() || preview.is_some();
+    let store = match store {
+        Some(store) => store,
+        None => glib::user_data_dir().join("asscode"),
+    };
+    let flags = if testing {
+        gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gio::ApplicationFlags::empty()
+    };
+    let application = gtk::Application::new(Some(APP_ID), flags);
+    let startup_error = Rc::new(RefCell::new(None));
+    let error_slot = Rc::clone(&startup_error);
+    application.connect_activate(move |app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
+        if let Err(error) = ui::open(app, store.clone(), preview.clone()) {
+            *error_slot.borrow_mut() = Some(error);
+            app.quit();
+        }
+    });
+    let result = application.run_with_args(&["asscode-desktop"]);
+    if let Some(error) = startup_error.borrow_mut().take() {
+        return Err(error);
+    }
+    ensure!(
+        result == glib::ExitCode::SUCCESS,
+        "GTK exited with status {}",
+        result.get()
+    );
+    Ok(())
+}

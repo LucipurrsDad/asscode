@@ -18,3 +18,11 @@
 
 - `scripts/install.sh` built and staged the locked `0.1.0` release CLI. All six integration invocations passed against that installed executable: kernel policy, gameplay gates, OpenCode policy hooks, forced recovery and evidence forgery, supervisor, and conversation transfer.
 - Installed to `/home/gamer/.local/bin/asscode` and verified command lookup, version, and byte-for-byte equality with the staged executable. This installs the CLI only; it is not an AUR or desktop release.
+
+## 2026-12-11 — GTK desktop and Mineral Glass
+
+- Installed the release desktop to `/home/gamer/.local/bin/asscode-desktop`, registered the AssCode launcher, and confirmed that launching it registers the live GTK application on the session bus. No supervisor starts automatically.
+- The real GTK widget test queued a local job for later execution, recorded an exact one-use command approval, opened an imported session checkpoint, switched to JadeGL, and verified persistence. The separate supervisor test confirmed a graceful stop pauses the active task and exits.
+- Verified GTK 4.24 on the owner's Wayland session sends a non-empty `ext_background_effect_surface_v1.set_blur_region` request. KDE owns the actual optical material. Sixteen app palette choices, opacity, light/dark/automatic contrast and an opaque fallback style all GTK views without writing compositor settings.
+- The review snapshots are GTK client captures; they do not contain KWin's composited wallpaper. Gallery: `~/Documents/to-do tasks/Reports/AssCode Desktop - 2026-12-11/index.html`.
+- Remaining after this usable desktop milestone: live cloud chat, standalone autonomous coding, native diff/rollback and usage views, signed release/AUR packaging, and real Unreal gameplay evidence collection.

@@ -217,12 +217,21 @@ def run_tests(server, operator_tools):
         wait_for(lambda: state("interrupted", "paused"))
         assert queue("receipts", "interrupted") == []
 
+    queue("add", data=definition("graceful-stop", "high", steps=[fixture(120_000)]))
+    with service() as daemon:
+        wait_for(lambda: state("graceful-stop", "running"))
+        assert command("stop", STORE)["shutdown_requested"]
+        assert daemon.wait(timeout=8) == 0
+    assert not queue("list")["supervisor_online"]
+    assert state("graceful-stop", "paused")
+
     if not operator_tools:
         print(json.dumps({
             "concurrent_submissions": 12, "unique_first_task": 1,
             "priority_resource_skip": True, "automatic_next_step": True,
             "approval_gates_dependencies_and_archive": True, "second_supervisor_rejected": True,
             "cancellation_reaps_worker": True, "crash_recovery_requires_explicit_resume": True,
+            "graceful_stop_pauses_running_task": True,
             "operator_tool_checks": "not run in portable mode",
         }, indent=2))
         return
@@ -257,6 +266,7 @@ def run_tests(server, operator_tools):
         "approval_gates_dependencies_and_archive": True,
         "second_supervisor_rejected": True, "cancellation_reaps_worker": True,
         "crash_recovery_requires_explicit_resume": True,
+        "graceful_stop_pauses_running_task": True,
         "actual_intern_guard_respects_external_lock": True,
         "read_only_ledger_import_preserves_approval_and_session_link": True,
         "mock_ollama_successful_generations": len(server.calls),

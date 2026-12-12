@@ -107,6 +107,7 @@ pub struct Task {
     pub worker_pid: Option<u32>,
     pub updated_at: i64,
     pub cancel_requested: bool,
+    pub gameplay: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -285,7 +286,8 @@ impl Queue {
     pub fn list(&self, supervisor_online: bool) -> Result<Vec<Task>> {
         let mut query = self.0.prepare(
             "SELECT key, title, priority, handoff_key, state, reason, next_step, step_count,
-                    worker_pid, updated_at, cancel_requested
+                    worker_pid, updated_at, cancel_requested,
+                    COALESCE(json_type(definition, '$.gameplay') = 'object', 0)
              FROM task ORDER BY priority, id",
         )?;
         let tasks = query.query_map([], |row| {
@@ -312,6 +314,7 @@ impl Queue {
                 worker_pid: if interrupted { None } else { row.get(8)? },
                 updated_at: row.get(9)?,
                 cancel_requested: row.get(10)?,
+                gameplay: row.get(11)?,
             })
         })?;
         Ok(tasks.collect::<rusqlite::Result<_>>()?)
@@ -323,6 +326,24 @@ impl Queue {
              FROM queue_event WHERE sequence > ?1 ORDER BY sequence LIMIT 200",
         )?;
         let rows = query.query_map([after], |row| {
+            Ok(Event {
+                sequence: row.get(0)?,
+                key: row.get(1)?,
+                state: row.get(2)?,
+                reason: row.get(3)?,
+                step: row.get::<_, u32>(4)? as usize,
+                time: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn recent_task_events(&self, key: &str) -> Result<Vec<Event>> {
+        let mut query = self.0.prepare(
+            "SELECT sequence, task_key, state, reason, step_index, event_time
+             FROM queue_event WHERE task_key = ?1 ORDER BY sequence DESC LIMIT 16",
+        )?;
+        let rows = query.query_map([key], |row| {
             Ok(Event {
                 sequence: row.get(0)?,
                 key: row.get(1)?,

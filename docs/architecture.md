@@ -4,4 +4,6 @@
 
 The compatibility adapter supplies OpenCode lifecycle and tool events to these primitives during regression testing. It is not a dependency of the native Rust CLI. The native supervisor and the full phase-oriented coding loop are currently separate paths; an end-to-end standalone coding workflow remains a milestone.
 
-Planned boundaries, to be implemented before the desktop: authenticated provider transports with fail-closed budget admission; structured tool gateways; a durable phase/run supervisor and owner approval stream over user-only Unix IPC. The desktop should be a client of that service.
+`asscode-app` is a native GTK 4 desktop client for the existing Rust queue, approvals, and local store. Its background Rust thread keeps database and evidence work off the GTK event loop. The supervisor is an explicitly started child and remains independent of the window. A store-scoped, generation-specific stop request lets it perform graceful shutdown without targeting another process.
+
+Planned boundaries: authenticated streaming provider transports with fail-closed budget admission; the standalone phase-oriented proposal loop; and a richer structured tool gateway. The current desktop does not simulate live chat or cloud token usage.

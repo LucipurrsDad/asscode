@@ -6,6 +6,7 @@ asscode/
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
+│   ├── asscode-app/           # Native GTK desktop and Wayland Mineral Glass integration
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
 │   ├── asscode-core/          # Lifecycle, task scheduling, worker supervision and case outcomes
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
@@ -13,6 +14,6 @@ asscode/
 │   └── asscode-store/         # SQLite handoffs, sessions and command approvals
 ├── docs/                      # Purpose, architecture, policy, providers
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
-├── scripts/install.sh         # Locked per-user CLI installer
+├── scripts/                   # Locked per-user CLI and GTK launcher installers
 └── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions
 ```

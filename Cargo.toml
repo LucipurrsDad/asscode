@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/asscode-app",
     "crates/asscode-cli",
     "crates/asscode-core",
     "crates/asscode-policy",

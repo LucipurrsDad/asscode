@@ -40,6 +40,7 @@ fn run() -> Result<()> {
   asscode queue gameplay-evidence STORE TASK TRUSTED_REPORT
   asscode queue <cancel|resume|approve|revise|archive> STORE TASK REASON
   asscode serve STORE [SLOTS] [--fixtures]
+  asscode stop STORE
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
   asscode approvals list STORE
@@ -57,6 +58,10 @@ fn run() -> Result<()> {
                 _ => bail!("usage: asscode serve STORE [SLOTS] [--fixtures]"),
             };
             return supervisor::serve(Path::new(directory), slots, fixtures);
+        }
+        [action, directory] if action == "stop" => {
+            supervisor::request_stop(Path::new(directory))?;
+            json!({"shutdown_requested": true})
         }
         [action, millis, status] if action == "_fixture" => {
             thread::sleep(Duration::from_millis(text(millis)?.parse()?));

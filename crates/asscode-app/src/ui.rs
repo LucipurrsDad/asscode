@@ -1,0 +1,925 @@
+use crate::{
+    APP_ID,
+    backend::{Action, Backend, Row, View},
+    glass,
+    theme::{self, Appearance, MATERIALS},
+};
+use anyhow::{Context, Result};
+use gtk::{glib, graphene, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::Duration,
+};
+
+enum Request {
+    Navigate(i32),
+    Select(String),
+    Refresh,
+    Act(Action),
+}
+
+struct Update {
+    page: i32,
+    view: Option<View>,
+    notice: Option<Result<String>>,
+    completed_action: bool,
+    starting: bool,
+    close_composer: bool,
+}
+
+struct Controls {
+    view: View,
+    page: i32,
+    loading: bool,
+    render_selection: bool,
+}
+
+fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Update>) {
+    let mut previous = None;
+    loop {
+        let mut notice = None;
+        let mut completed_action = false;
+        let mut close_composer = false;
+        let force = match requests.recv_timeout(Duration::from_millis(650)) {
+            Ok(Request::Navigate(page)) => {
+                backend.navigate(page);
+                true
+            }
+            Ok(Request::Select(key)) => {
+                backend.select(key);
+                true
+            }
+            Ok(Request::Refresh) => true,
+            Ok(Request::Act(action)) => {
+                let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
+                let result = backend.apply(action);
+                close_composer = composing && result.is_ok();
+                notice = Some(result);
+                completed_action = true;
+                true
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => false,
+        };
+        match backend.lifecycle_notice() {
+            Ok(Some(text)) if notice.is_none() => notice = Some(Ok(text)),
+            Err(error) => notice = Some(Err(error)),
+            _ => {}
+        }
+        // Queue and command approvals can change independently of this window.
+        let view = if force || matches!(backend.page, 0 | 2) {
+            match backend.view() {
+                Ok(view) if force || previous.as_ref() != Some(&view) => {
+                    previous = Some(view.clone());
+                    Some(view)
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    notice = Some(Err(error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if (notice.is_some() || view.is_some() || completed_action)
+            && updates
+                .send(Update {
+                    page: backend.page,
+                    view,
+                    notice,
+                    completed_action,
+                    starting: backend.starting,
+                    close_composer,
+                })
+                .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn vertical(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, spacing)
+}
+
+fn horizontal(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, spacing)
+}
+
+fn label(text: &str, class: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class(class);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label
+}
+
+fn margins(widget: &impl IsA<gtk::Widget>, amount: i32) {
+    widget.set_margin_top(amount);
+    widget.set_margin_bottom(amount);
+    widget.set_margin_start(amount);
+    widget.set_margin_end(amount);
+}
+
+fn entry(hint: &str) -> gtk::Entry {
+    gtk::Entry::builder()
+        .hexpand(true)
+        .placeholder_text(hint)
+        .build()
+}
+
+fn editor(read_only: bool) -> (gtk::ScrolledWindow, gtk::TextView) {
+    let view = gtk::TextView::builder()
+        .editable(!read_only)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .left_margin(10)
+        .right_margin(10)
+        .top_margin(8)
+        .bottom_margin(8)
+        .build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&view)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    (scroll, view)
+}
+
+fn edit_text(view: &gtk::TextView) -> String {
+    let buffer = view.buffer();
+    buffer
+        .text(&buffer.start_iter(), &buffer.end_iter(), true)
+        .to_string()
+}
+
+fn show_notice(label: &gtk::Label, result: Result<String>) {
+    if result.is_err() {
+        label.add_css_class("error-notice");
+    } else {
+        label.remove_css_class("error-notice");
+    }
+    label.set_text(&match result {
+        Ok(text) => text,
+        Err(error) => format!("{error:#}"),
+    });
+}
+
+fn enqueue(
+    send: &Sender<Request>,
+    control: &RefCell<Controls>,
+    notice: &gtk::Label,
+    action: Action,
+) {
+    if control.borrow().loading {
+        return;
+    }
+    if send.send(Request::Act(action)).is_ok() {
+        control.borrow_mut().loading = true;
+    } else {
+        show_notice(
+            notice,
+            Err(anyhow::anyhow!("The desktop worker is unavailable.")),
+        );
+    }
+}
+
+pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) -> Result<()> {
+    let backend = Backend::open(store.clone())?;
+    let appearance = Rc::new(RefCell::new(Appearance::load(&store)?));
+    let (send, requests) = mpsc::channel();
+    let (updates, receive) = mpsc::channel();
+    thread::spawn(move || worker(backend, requests, updates));
+    let controls = Rc::new(RefCell::new(Controls {
+        view: View::default(),
+        page: 0,
+        loading: false,
+        render_selection: false,
+    }));
+
+    let win = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("AssCode")
+        .default_width(1136)
+        .default_height(738)
+        .icon_name(APP_ID)
+        .build();
+    win.add_css_class("asscode");
+    let titlebar = gtk::HeaderBar::new();
+    titlebar.set_title_widget(Some(&label("AssCode", "detail-title")));
+    let refresh = gtk::Button::with_label("Refresh");
+    titlebar.pack_end(&refresh);
+    win.set_titlebar(Some(&titlebar));
+    let display = gtk::prelude::WidgetExt::display(&win);
+    let supported = glass::supported(&display);
+    let provider = theme::install(&display);
+    theme::apply(&provider, &appearance.borrow(), supported);
+
+    let shell = horizontal(0);
+    let sidebar = vertical(8);
+    sidebar.set_width_request(182);
+    sidebar.add_css_class("sidebar");
+    let side = vertical(8);
+    margins(&side, 14);
+    sidebar.append(&side);
+    let identity = horizontal(8);
+    let logo = gtk::Image::from_icon_name(APP_ID);
+    logo.set_pixel_size(25);
+    identity.append(&logo);
+    identity.append(&label("AssCode", "detail-title"));
+    side.append(&identity);
+    side.append(&label("LOCAL WORKSPACE", "eyebrow"));
+    let mut nav = Vec::new();
+    for (index, name) in [
+        "Work queue",
+        "Handoffs & sessions",
+        "Approvals",
+        "Policy",
+        "Appearance",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = gtk::ToggleButton::with_label(name);
+        item.set_widget_name(&format!("nav-{index}"));
+        if let Some(first) = nav.first() {
+            item.set_group(Some(first));
+        }
+        side.append(&item);
+        nav.push(item);
+    }
+    let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    side.append(&spacer);
+    let service_state = label("Supervisor stopped", "muted");
+    let service = gtk::Button::with_label("Start supervisor");
+    side.append(&service_state);
+    side.append(&service);
+    side.append(&label("Local jobs use the shared Ollama guard.", "muted"));
+    shell.append(&sidebar);
+
+    let content = vertical(10);
+    content.set_hexpand(true);
+    margins(&content, 16);
+    shell.append(&content);
+    let heading_line = horizontal(8);
+    let heading = label("Work queue", "heading");
+    heading.set_hexpand(true);
+    heading_line.append(&heading);
+    let local = gtk::Button::with_label("New local job");
+    local.set_widget_name("new-job");
+    local.add_css_class("suggested-action");
+    let task_json = gtk::Button::with_label("Task JSON");
+    heading_line.append(&task_json);
+    heading_line.append(&local);
+    content.append(&heading_line);
+    let summary = label("", "muted");
+    content.append(&summary);
+    let notice = label("Ready.", "muted");
+    notice.set_widget_name("notice");
+    let store_path = label(&format!("Local store: {}", store.display()), "muted");
+    store_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+
+    let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
+    content.append(&stack);
+    content.append(&notice);
+    content.append(&store_path);
+
+    let work = horizontal(10);
+    stack.add_named(&work, Some("browser"));
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    list.set_widget_name("records");
+    let scroll = gtk::ScrolledWindow::builder()
+        .width_request(246)
+        .child(&list)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    scroll.add_css_class("material-card");
+    work.append(&scroll);
+    let details = vertical(7);
+    margins(&details, 11);
+    let card = vertical(0);
+    card.add_css_class("material-card");
+    card.set_hexpand(true);
+    card.set_vexpand(true);
+    card.append(&details);
+    work.append(&card);
+    let detail_title = label("", "detail-title");
+    let detail_status = label("", "muted");
+    let progress = gtk::ProgressBar::builder().show_text(true).build();
+    details.append(&detail_title);
+    details.append(&detail_status);
+    details.append(&progress);
+
+    let files = vertical(6);
+    let path = entry("File or directory path");
+    path.set_widget_name("file-path");
+    let files_top = horizontal(5);
+    files_top.append(&path);
+    let import = gtk::Button::with_label("Import handoffs");
+    let policy = gtk::Button::with_label("Open policy");
+    let attach = gtk::Button::with_label("Attach gameplay evidence");
+    for button in [&import, &policy, &attach] {
+        files_top.append(button);
+    }
+    files.append(&files_top);
+    let sessions = vertical(5);
+    let capture_row = horizontal(5);
+    let handoff_key = entry("Handoff key for the export");
+    let capture = gtk::Button::with_label("Save export");
+    capture.set_widget_name("capture-session");
+    handoff_key.set_widget_name("handoff-key");
+    capture_row.append(&handoff_key);
+    capture_row.append(&capture);
+    sessions.append(&capture_row);
+    let session_row = horizontal(5);
+    let checkpoint = entry("Checkpoint ID");
+    let open_checkpoint = gtk::Button::with_label("Open checkpoint");
+    session_row.append(&checkpoint);
+    session_row.append(&open_checkpoint);
+    sessions.append(&session_row);
+    files.append(&sessions);
+    details.append(&files);
+    let (output, output_view) = editor(true);
+    output_view.set_widget_name("record-detail");
+    output.add_css_class("material-card");
+    details.append(&output);
+    let reason = entry("Reason for the decision");
+    reason.set_widget_name("reason");
+    details.append(&reason);
+    let decisions = horizontal(6);
+    details.append(&decisions);
+    let approve = gtk::Button::with_label("Approve");
+    let revise = gtk::Button::with_label("Request revision");
+    let archive = gtk::Button::with_label("Archive");
+    let retry = gtk::Button::with_label("Retry step");
+    let cancel = gtk::Button::with_label("Cancel task");
+    let allow = gtk::Button::with_label("Allow once");
+    allow.set_widget_name("allow-command");
+    let deny = gtk::Button::with_label("Deny");
+    for button in [&approve, &revise, &archive, &retry, &cancel, &allow, &deny] {
+        decisions.append(button);
+    }
+
+    let composer = vertical(8);
+    margins(&composer, 12);
+    composer.add_css_class("material-card");
+    stack.add_named(&composer, Some("compose"));
+    let title = entry("Job title");
+    title.set_widget_name("job-title");
+    let make_title = label("New local job", "detail-title");
+    composer.append(&make_title);
+    composer.append(&title);
+    let choices = horizontal(7);
+    let model = gtk::DropDown::from_strings(&["qwen3.5:4b", "qwen2.5-coder:7b"]);
+    let priority =
+        gtk::DropDown::from_strings(&["High priority", "Normal priority", "Low priority"]);
+    priority.set_selected(1);
+    choices.append(&model);
+    choices.append(&priority);
+    composer.append(&choices);
+    let (edit, input) = editor(false);
+    input.set_widget_name("job-input");
+    edit.add_css_class("material-card");
+    composer.append(&edit);
+    let save_row = horizontal(7);
+    let submit = gtk::Button::with_label("Queue job");
+    submit.set_widget_name("submit-job");
+    submit.add_css_class("suggested-action");
+    let back = gtk::Button::with_label("Back");
+    save_row.append(&back);
+    save_row.append(&submit);
+    composer.append(&save_row);
+    let composing_json = Rc::new(Cell::new(false));
+
+    let appearance_view = vertical(10);
+    margins(&appearance_view, 17);
+    appearance_view.add_css_class("material-card");
+    stack.add_named(&appearance_view, Some("appearance"));
+    appearance_view.append(&label("Mineral Glass", "detail-title"));
+    appearance_view.append(&label("The window requests the compositor’s background effect. Choose the actual optical material in KDE. These palettes coordinate the entire GTK interface.", "muted"));
+    let material_names: Vec<_> = MATERIALS.iter().map(|material| material.name).collect();
+    let materials = gtk::DropDown::from_strings(&material_names);
+    materials.set_widget_name("material-picker");
+    materials.set_selected(appearance.borrow().material as u32);
+    labelled(&appearance_view, "Material palette", &materials);
+    let contrast = gtk::DropDown::from_strings(&["Automatic", "Light text", "Dark text"]);
+    contrast.set_selected(appearance.borrow().contrast);
+    labelled(&appearance_view, "Text contrast", &contrast);
+    let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 35.0, 100.0, 1.0);
+    opacity.set_value(appearance.borrow().opacity);
+    opacity.set_draw_value(true);
+    opacity.set_hexpand(true);
+    labelled(&appearance_view, "Window tint opacity (%)", &opacity);
+    let enabled = gtk::Switch::builder()
+        .active(appearance.borrow().glass)
+        .build();
+    labelled(&appearance_view, "Compositor glass", &enabled);
+    let appearance_state = label("Checking compositor support…", "muted");
+    appearance_state.set_widget_name("compositor-state");
+    appearance_view.append(&appearance_state);
+    let desktop_effects = gtk::Button::with_label("Open KDE Desktop Effects");
+    desktop_effects.set_halign(gtk::Align::Start);
+    appearance_view.append(&desktop_effects);
+
+    let appearance_signal = {
+        let appearance = Rc::clone(&appearance);
+        let store = store.clone();
+        let notice = notice.clone();
+        move |change: &dyn Fn(&mut Appearance)| {
+            let mut appearance = appearance.borrow_mut();
+            change(&mut appearance);
+            if let Err(error) = appearance.save(&store) {
+                show_notice(&notice, Err(error));
+            }
+        }
+    };
+    let apply_appearance = appearance_signal.clone();
+    materials.connect_selected_notify(move |widget| {
+        if let Ok(material) = usize::try_from(widget.selected())
+            && material < MATERIALS.len()
+        {
+            apply_appearance(&|state| state.material = material);
+        }
+    });
+    let apply_appearance = appearance_signal.clone();
+    contrast.connect_selected_notify(move |widget| {
+        apply_appearance(&|state| state.contrast = widget.selected().min(2))
+    });
+    let apply_appearance = appearance_signal.clone();
+    opacity.connect_value_changed(move |widget| {
+        apply_appearance(&|state| state.opacity = widget.value())
+    });
+    enabled.connect_active_notify(move |widget| {
+        appearance_signal(&|state| state.glass = widget.is_active())
+    });
+    let preview_notice = notice.clone();
+    desktop_effects.connect_clicked(move |_| {
+        let result = std::process::Command::new("/usr/bin/systemsettings")
+            .arg("kcm_kwin_effects")
+            .spawn()
+            .map(|_| "Opened KDE Desktop Effects.".into())
+            .context("could not open KDE Desktop Effects");
+        show_notice(&preview_notice, result);
+    });
+
+    for (page, item) in nav.iter().enumerate() {
+        let controls = Rc::clone(&controls);
+        let send = send.clone();
+        let stack = stack.clone();
+        let heading = heading.clone();
+        let path = path.clone();
+        let reason = reason.clone();
+        item.connect_toggled(move |item| {
+            if item.is_active()
+                && let Some(name) = item.label()
+            {
+                controls.borrow_mut().page = page as i32;
+                heading.set_text(&name);
+                path.set_text("");
+                reason.set_text("");
+                stack.set_visible_child_name(if page == 4 { "appearance" } else { "browser" });
+                let _ = send.send(Request::Navigate(page as i32));
+            }
+        });
+    }
+    nav[0].set_active(true);
+
+    let choose = send.clone();
+    let selecting = Rc::clone(&controls);
+    let key_box = handoff_key.clone();
+    let selected_reason = reason.clone();
+    list.connect_row_selected(move |_, row| {
+        if selecting.borrow().render_selection {
+            return;
+        }
+        if let Some(row) = row {
+            let key = row.widget_name().to_string();
+            selected_reason.set_text("");
+            if selecting.borrow().page == 1 {
+                key_box.set_text(&key);
+            }
+            let _ = choose.send(Request::Select(key));
+        }
+    });
+
+    let refresh_request = send.clone();
+    refresh.connect_clicked(move |_| {
+        let _ = refresh_request.send(Request::Refresh);
+    });
+    let dispatch = {
+        let controls = Rc::clone(&controls);
+        let notice = notice.clone();
+        move |action| enqueue(&send, &controls, &notice, action)
+    };
+    let send_action = dispatch.clone();
+    let state = Rc::clone(&controls);
+    service.connect_clicked(move |_| {
+        let online = state.borrow().view.online;
+        send_action(Action::Service(!online));
+    });
+    for (button, decision) in [
+        (&approve, "approve"),
+        (&revise, "revise"),
+        (&archive, "archive"),
+        (&retry, "resume"),
+        (&cancel, "cancel"),
+    ] {
+        let send_action = dispatch.clone();
+        let reason = reason.clone();
+        let state = Rc::clone(&controls);
+        button.connect_clicked(move |_| {
+            let key = state.borrow().view.selection.clone();
+            send_action(Action::TaskDecision {
+                key,
+                decision: decision.into(),
+                reason: reason.text().to_string(),
+            })
+        });
+    }
+    for (button, allowed) in [(&allow, true), (&deny, false)] {
+        let send_action = dispatch.clone();
+        let reason = reason.clone();
+        let state = Rc::clone(&controls);
+        button.connect_clicked(move |_| {
+            let key = state.borrow().view.selection.clone();
+            send_action(Action::Approval {
+                key,
+                allow: allowed,
+                reason: reason.text().to_string(),
+            })
+        });
+    }
+    let send_action = dispatch.clone();
+    let state = Rc::clone(&controls);
+    let report = path.clone();
+    attach.connect_clicked(move |_| {
+        let key = state.borrow().view.selection.clone();
+        send_action(Action::Attach {
+            key,
+            path: report.text().to_string(),
+        });
+    });
+    for (button, action) in [
+        (&import, Action::Import as fn(String) -> Action),
+        (&policy, Action::Policy),
+        (&open_checkpoint, Action::Session),
+    ] {
+        let send_action = dispatch.clone();
+        let field = if button == &open_checkpoint {
+            checkpoint.clone()
+        } else {
+            path.clone()
+        };
+        button.connect_clicked(move |_| send_action(action(field.text().to_string())));
+    }
+    let send_action = dispatch.clone();
+    let export_path = path.clone();
+    capture.connect_clicked(move |_| {
+        send_action(Action::Capture {
+            key: handoff_key.text().to_string(),
+            path: export_path.text().to_string(),
+        })
+    });
+
+    for (button, json) in [(&local, false), (&task_json, true)] {
+        let flags = Rc::clone(&composing_json);
+        let stack = stack.clone();
+        let choices = choices.clone();
+        let title = title.clone();
+        let make_title = make_title.clone();
+        let input = input.clone();
+        button.connect_clicked(move |_| {
+            if flags.replace(json) != json {
+                input.buffer().set_text("");
+            }
+            make_title.set_text(if json {
+                "Paste a task JSON definition"
+            } else {
+                "New local job"
+            });
+            title.set_visible(!json);
+            choices.set_visible(!json);
+            stack.set_visible_child_name("compose");
+            if json {
+                input.grab_focus();
+            } else {
+                title.grab_focus();
+            }
+        });
+    }
+    let back_stack = stack.clone();
+    back.connect_clicked(move |_| back_stack.set_visible_child_name("browser"));
+    let submit_input = input.clone();
+    let submit_title = title.clone();
+    submit.connect_clicked(move |_| {
+        let content = edit_text(&submit_input);
+        dispatch(if composing_json.get() {
+            Action::TaskJson(content)
+        } else {
+            Action::Local {
+                title: submit_title.text().to_string(),
+                prompt: content,
+                model: ["qwen3.5:4b", "qwen2.5-coder:7b"][model.selected().min(1) as usize].into(),
+                priority: priority.selected().min(2) as i32,
+            }
+        });
+    });
+    win.set_child(Some(&shell));
+
+    let widgets = Widgets {
+        list,
+        scroll,
+        detail_title,
+        detail_status,
+        progress,
+        output_view,
+        service_state,
+        service,
+        notice,
+        heading: summary,
+        files,
+        sessions,
+        reason,
+        attach,
+        import,
+        policy,
+        approve,
+        revise,
+        archive,
+        retry,
+        cancel,
+        allow,
+        deny,
+        local,
+        task_json,
+        submit,
+        stack,
+        title,
+        input,
+    };
+    widgets.clear();
+    let weak = win.downgrade();
+    let mut theme_key = None;
+    let mut starting = false;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Some(_win) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        for update in receive.try_iter() {
+            starting = update.starting;
+            if update.completed_action {
+                controls.borrow_mut().loading = false;
+            }
+            if let Some(message) = update.notice {
+                show_notice(&widgets.notice, message);
+            }
+            if update.close_composer {
+                widgets.stack.set_visible_child_name("browser");
+                widgets.title.set_text("");
+                widgets.input.buffer().set_text("");
+            }
+            if let Some(view) = update.view
+                && controls.borrow().page == update.page
+            {
+                widgets.update(&controls, view, starting);
+            }
+        }
+        widgets
+            .service
+            .set_sensitive(!starting && !controls.borrow().loading);
+        widgets.submit.set_sensitive(!controls.borrow().loading);
+        let appearance = appearance.borrow();
+        let key = (
+            appearance.material,
+            appearance.opacity,
+            appearance.contrast,
+            appearance.glass,
+            supported,
+        );
+        if theme_key != Some(key) {
+            theme::apply(&provider, &appearance, supported);
+            appearance_state.set_text(if supported && appearance.glass {
+                "Compositor backdrop enabled. The actual material follows KDE Desktop Effects."
+            } else if supported {
+                "Compositor backdrop disabled for AssCode."
+            } else {
+                "Compositor blur is unavailable. AssCode is using the selected solid palette."
+            });
+            theme_key = Some(key);
+        }
+        glib::ControlFlow::Continue
+    });
+    if let Some(path) = preview {
+        let app = app.clone();
+        let win = win.clone();
+        let shell = shell.clone();
+        glib::timeout_add_local_once(Duration::from_millis(1100), move || {
+            if let Err(error) = capture_view(&win, &shell, &path) {
+                eprintln!("Could not capture GTK preview: {error:#}");
+                std::process::exit(1);
+            }
+            app.quit();
+        });
+    }
+    win.present();
+    Ok(())
+}
+
+fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
+    let row = horizontal(10);
+    let caption = label(text, "muted");
+    caption.set_width_chars(22);
+    row.append(&caption);
+    row.append(widget);
+    parent.append(&row);
+}
+
+fn capture_view(
+    window: &gtk::ApplicationWindow,
+    shell: &gtk::Box,
+    path: &std::path::Path,
+) -> Result<()> {
+    let paint = gtk::WidgetPaintable::new(Some(shell));
+    let snapshot = gtk::Snapshot::new();
+    let (width, height) = (shell.width() as f32, shell.height() as f32);
+    paint.snapshot(&snapshot, width.into(), height.into());
+    let node = snapshot
+        .to_node()
+        .context("GTK has not rendered the preview")?;
+    let renderer = window.renderer().context("GTK has no active renderer")?;
+    let texture =
+        renderer.render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, width, height)));
+    texture.save_to_png(path)?;
+    println!("GTK preview saved: {} ({width}×{height})", path.display());
+    Ok(())
+}
+
+struct Widgets {
+    list: gtk::ListBox,
+    scroll: gtk::ScrolledWindow,
+    detail_title: gtk::Label,
+    detail_status: gtk::Label,
+    progress: gtk::ProgressBar,
+    output_view: gtk::TextView,
+    service_state: gtk::Label,
+    service: gtk::Button,
+    notice: gtk::Label,
+    heading: gtk::Label,
+    files: gtk::Box,
+    sessions: gtk::Box,
+    reason: gtk::Entry,
+    attach: gtk::Button,
+    import: gtk::Button,
+    policy: gtk::Button,
+    approve: gtk::Button,
+    revise: gtk::Button,
+    archive: gtk::Button,
+    retry: gtk::Button,
+    cancel: gtk::Button,
+    allow: gtk::Button,
+    deny: gtk::Button,
+    local: gtk::Button,
+    task_json: gtk::Button,
+    submit: gtk::Button,
+    stack: gtk::Stack,
+    title: gtk::Entry,
+    input: gtk::TextView,
+}
+
+impl Widgets {
+    fn clear(&self) {
+        self.visible(0, &View::default());
+        self.detail_title.set_text("Task details");
+    }
+
+    fn visible(&self, page: i32, view: &View) {
+        let queue = page == 0;
+        self.scroll.set_visible(page < 3);
+        self.local.set_visible(queue);
+        self.task_json.set_visible(queue);
+        self.files
+            .set_visible(page == 1 || page == 3 || queue && view.can_attach);
+        self.import.set_visible(page == 1);
+        self.sessions.set_visible(page == 1);
+        self.policy.set_visible(page == 3);
+        self.attach.set_visible(queue && view.can_attach);
+        self.approve.set_visible(queue && view.can_review);
+        self.revise.set_visible(queue && view.can_review);
+        self.archive.set_visible(queue && view.can_archive);
+        self.retry.set_visible(queue && view.can_resume);
+        self.cancel.set_visible(queue && view.can_cancel);
+        self.allow.set_visible(page == 2 && view.can_decide);
+        self.deny.set_visible(page == 2 && view.can_decide);
+        self.reason.set_visible(
+            (queue && (view.can_review || view.can_archive || view.can_resume || view.can_cancel))
+                || page == 2 && view.can_decide,
+        );
+        self.progress
+            .set_visible(queue && !view.selection.is_empty());
+    }
+
+    fn update(&self, controller: &RefCell<Controls>, view: View, starting: bool) {
+        let mut control = controller.borrow_mut();
+        if control.page != 4 {
+            self.visible(control.page, &view);
+        } else {
+            self.local.set_visible(false);
+            self.task_json.set_visible(false);
+        }
+        if control.view.rows != view.rows || control.view.selection != view.selection {
+            let replace = control.view.rows != view.rows;
+            control.render_selection = true;
+            drop(control);
+            if replace {
+                while let Some(child) = self.list.first_child() {
+                    self.list.remove(&child);
+                }
+                for row in &view.rows {
+                    self.list.append(&list_item(row));
+                }
+            }
+            let selected = view
+                .rows
+                .iter()
+                .position(|row| row.key == view.selection)
+                .and_then(|index| self.list.row_at_index(index as i32));
+            self.list.select_row(selected.as_ref());
+            control = controller.borrow_mut();
+            control.render_selection = false;
+        }
+        self.detail_title.set_text(&view.title);
+        self.detail_status.set_text(&view.subtitle);
+        if control.view.detail != view.detail {
+            self.output_view.buffer().set_text(&view.detail);
+        }
+        self.service.set_label(if view.online {
+            "Stop supervisor"
+        } else {
+            "Start supervisor"
+        });
+        self.service_state.set_text(if view.online {
+            "Supervisor online"
+        } else if starting {
+            "Supervisor starting"
+        } else {
+            "Supervisor stopped"
+        });
+        let heading = match control.page {
+            0 => format!(
+                "{} running  •  {} queued  •  {} ready for review",
+                view.running, view.queued, view.review
+            ),
+            1 => "Imported briefs and saved conversation checkpoints.".into(),
+            2 => "Allow or deny the exact sandbox command.".into(),
+            3 => "Read-only operator policy.".into(),
+            _ => "App-wide palettes, contrast, and GTK translucency.".into(),
+        };
+        self.heading.set_text(&heading);
+        if control.page == 0
+            && let Some(row) = view.rows.iter().find(|row| row.key == view.selection)
+        {
+            if row.state == "running" || row.state == "starting" {
+                self.progress.pulse();
+            } else if let Some((done, total)) = row
+                .subtitle
+                .split(' ')
+                .next()
+                .and_then(|steps| steps.split_once('/'))
+            {
+                let done = done.parse::<f64>().unwrap_or_default();
+                let total = total.parse::<f64>().unwrap_or(1.0);
+                self.progress
+                    .set_fraction((done / total.max(1.0)).clamp(0.0, 1.0));
+            }
+            self.progress.set_text(Some(&row.subtitle));
+        }
+        control.view = view;
+    }
+}
+
+fn list_item(row: &Row) -> gtk::ListBoxRow {
+    let item = gtk::ListBoxRow::new();
+    item.set_widget_name(&row.key);
+    let info = vertical(3);
+    info.append(&label(&row.title, "detail-title"));
+    info.append(&label(
+        &format!("{} · {}", row.state, row.subtitle),
+        "muted",
+    ));
+    item.set_child(Some(&info));
+    item
+}
+
+#[cfg(test)]
+#[path = "ui_test.rs"]
+mod tests;
