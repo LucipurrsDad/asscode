@@ -902,7 +902,45 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     if fixture.workspace.join("protected/new.txt").exists() {
         bail!("internal: protected write leaked");
     }
+    background_jobs(exe, fixture, suite).await?;
     several_folders(exe, fixture, suite).await
+}
+
+/// Background jobs: started by bash, checked (and applied) by bash_job, also from a later tool server.
+async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+    // Background jobs: started by bash, checked (and applied) by bash_job, also from a later tool server.
+    let ws = &fixture.workspace;
+    let (config, _) = write_config(fixture, "background", &crate::TOOLS)?;
+    let client = connect(exe, &config).await?;
+    let id_of = |result: &CallToolResult| text(result).split_whitespace().find(|word| word.starts_with('b') && word[1..].chars().all(|c| c.is_ascii_digit()) && word.len() > 5).map(String::from);
+    let started = call(&client, "bash", json!({"command": "echo first-line; sleep 3; echo made-in-background > bg-made.txt; echo last-line", "background": true})).await?;
+    let id = id_of(&started).unwrap_or_default();
+    let early = call(&client, "bash_job", json!({"id": id})).await?;
+    suite.check("bash_job", "a background job returns at once and reports running with its output so far",
+        started.is_error != Some(true) && !id.is_empty() && text(&early).contains("still running") && !ws.join("bg-made.txt").exists(),
+        format!("{} | {}", text(&started), text(&early)));
+    let stopper = call(&client, "bash", json!({"command": "sleep 120", "background": true})).await?;
+    let stop_id = id_of(&stopper).unwrap_or_default();
+    // This tool server goes away (as at the end of a chat turn); the jobs keep running.
+    client.cancel().await?;
+    let client = connect(exe, &config).await?;
+    let finished = call(&client, "bash_job", json!({"id": id, "wait_secs": 60})).await?;
+    suite.check("bash_job", "the job outlives the tool server that started it; once finished its changes are applied",
+        text(&finished).contains("exit status 0") && text(&finished).contains("last-line") && text(&finished).contains("A bg-made.txt")
+            && fs::read_to_string(ws.join("bg-made.txt")).unwrap_or_default() == "made-in-background\n",
+        text(&finished));
+    let again = call(&client, "bash_job", json!({"id": id})).await?;
+    suite.check("bash_job", "a later check repeats the report without applying twice", text(&again).contains("already applied"), text(&again));
+    let stop = call(&client, "bash_job", json!({"id": stop_id, "action": "stop"})).await?;
+    let stopped = call(&client, "bash_job", json!({"id": stop_id, "wait_secs": 20})).await?;
+    suite.check("bash_job", "stop ends a running job (it is reported as ended, not lost)",
+        text(&stop).contains("stopping") && text(&stopped).contains("finished") && !text(&stopped).contains("exit status 0"),
+        format!("{} | {}", text(&stop), text(&stopped)));
+    let bad = call(&client, "bash_job", json!({"id": "../../etc"})).await?;
+    suite.check("bash_job", "refuses an id that is not a job", bad.is_error == Some(true), text(&bad));
+    fs::remove_file(ws.join("bg-made.txt"))?;
+    client.cancel().await?;
+    Ok(())
 }
 
 /// Several folders in one policy: alpha (writable) and beta (read-only) under one parent, next to a sibling folder

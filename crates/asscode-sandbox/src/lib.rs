@@ -208,6 +208,8 @@ pub struct Overlay<'a> {
     /// The owner switched GPU access on: the GPU device nodes (/dev/dri, and /dev/kfd for HIP), a read-only /sys (Mesa
     /// reads the card's details there) and the ROCm runtime in /opt/rocm (Blender Cycles on AMD).
     pub gpu: bool,
+    /// A writable folder at /asscode-log (a background job's output log), if any.
+    pub log_dir: Option<&'a Path>,
 }
 
 /// A shell command over the workspace overlay. Same isolation as `run`: no network (its own namespace plus a
@@ -227,7 +229,7 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
         ensure!(!layer.at.as_os_str().is_empty() || overlay.layers.len() == 1, "only a single folder can be /workspace itself");
     }
     ensure!(script.len() <= 64 * 1024 && !script.contains('\0'), "command is too long or contains a NUL byte");
-    ensure!((Duration::from_millis(50)..=Duration::from_secs(1800)).contains(&timeout), "sandbox timeout out of range");
+    ensure!((Duration::from_millis(50)..=Duration::from_secs(6 * 3600)).contains(&timeout), "sandbox timeout out of range");
     ensure!(overlay.hidden_dirs.len() + overlay.hidden_files.len() <= 4096, "too many hidden paths");
     let filter = if overlay.network { filter_allowing_network()? } else { filter()? };
     let mut command = Command::new("/usr/bin/bwrap");
@@ -279,6 +281,10 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     for file in overlay.hidden_files {
         ensure!(file.is_relative() && file.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
         command.arg("--ro-bind").arg("/dev/null").arg(overlay.root.join(file));
+    }
+    if let Some(log) = overlay.log_dir {
+        ensure!(log.is_absolute() && log.is_dir(), "the log folder must exist");
+        command.arg("--bind").arg(log).arg("/asscode-log");
     }
     command.arg("--symlink").arg(overlay.root).arg("/workspace");
     command.arg("--chdir").arg(overlay.root);

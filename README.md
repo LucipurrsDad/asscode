@@ -100,7 +100,9 @@ model*, saved as `~/.config/asscode/AGENTS.md`), then the workspace's own
 notes. Models save notes with the `remember` tool; the **Memory** page lists
 them per workspace to edit, delete or add your own. With *Keep SESSION.md and
 FILETREE.md up to date* on, models with tools maintain those two files.
-Models can look at pictures (renders, screenshots) with `view_image`. bash runs at
+Models can look at pictures (renders, screenshots) with `view_image`. Long
+commands (renders, bakes, builds) can run as background jobs that keep going
+between chat turns (`bash` with `background`, checked with `bash_job`). bash runs at
 your folders' real paths (`/workspace` links there); **GPU for bash commands** in
 Settings lets it use the graphics card (Vulkan, Blender Cycles through HIP).
 

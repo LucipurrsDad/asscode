@@ -7,6 +7,7 @@
 //! job's audit log. Only tools that passed the conformance suite for this exact binary are offered
 //! (see `qualify`); the rest are disabled in the router, so they are neither listed nor callable.
 
+pub mod background;
 pub mod changes;
 pub mod qualify;
 pub mod scan;
@@ -32,9 +33,9 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 15] = [
+pub const TOOLS: [&str; 16] = [
     "read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands",
-    "run_command", "remember", "ask_owner", "web_search", "web_fetch", "open_path", "view_image",
+    "run_command", "remember", "ask_owner", "web_search", "web_fetch", "open_path", "view_image", "bash_job",
 ];
 
 /// view_image: images larger than this (pixels on the long side, or bytes) are scaled down before they are returned.
@@ -207,8 +208,80 @@ fn compile_glob(pattern: &str) -> std::result::Result<globset::GlobMatcher, Stri
 pub struct BashArgs {
     #[schemars(description = "The bash command line to run in the workspace (as with bash -c)")]
     pub command: String,
-    #[schemars(description = "Time limit in seconds (default 120, at most 1800)")]
+    #[schemars(description = "Time limit in seconds (default 120, at most 1800; in the background default 3600, at most 21600)")]
     pub timeout_secs: Option<u64>,
+    #[schemars(description = "Run it as a background job (renders, bakes, builds, long tests): returns a job id at once; check it with bash_job")]
+    #[serde(default)]
+    pub background: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JobArgs {
+    #[schemars(description = "The background job's id (from bash with background: true)")]
+    pub id: String,
+    #[schemars(description = "\"status\" (default) or \"stop\"")]
+    #[serde(default)]
+    pub action: Option<String>,
+    #[schemars(description = "Wait up to this many seconds for the job to finish before answering (at most 600)")]
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+/// One of the owner's folders in a sandbox plan: its place under the common parent, real path, overlay folders.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SandboxFolder {
+    root: PathBuf,
+    real: PathBuf,
+    upper: PathBuf,
+    work: PathBuf,
+    read_only: bool,
+}
+
+/// Everything a sandboxed command needs (see sandbox_plan); a background job keeps it in its spec.json.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SandboxPlan {
+    root: PathBuf,
+    folders: Vec<SandboxFolder>,
+    hidden_dirs: Vec<PathBuf>,
+    hidden_files: Vec<PathBuf>,
+    read_only: Vec<PathBuf>,
+    network: bool,
+    gpu: bool,
+    hidden_protected: Vec<String>,
+    hidden_secrets: usize,
+    hidden_links: usize,
+    named_links: Vec<String>,
+}
+
+impl SandboxPlan {
+    /// Run a command line in this plan's sandbox (`log_dir` writable at /asscode-log, for background jobs).
+    pub fn run(&self, command: &str, timeout: Duration, log_dir: Option<&Path>) -> anyhow::Result<asscode_sandbox::Output> {
+        let layers: Vec<asscode_sandbox::Layer<'_>> = self
+            .folders
+            .iter()
+            .map(|folder| asscode_sandbox::Layer {
+                lower: &folder.real,
+                upper: &folder.upper,
+                work: &folder.work,
+                at: &folder.root,
+                read_only: folder.read_only,
+            })
+            .collect();
+        asscode_sandbox::run_shell(
+            &asscode_sandbox::Overlay {
+                root: &self.root,
+                layers: &layers,
+                hidden_dirs: &self.hidden_dirs,
+                hidden_files: &self.hidden_files,
+                read_only: &self.read_only,
+                network: self.network,
+                gpu: self.gpu,
+                log_dir,
+            },
+            command,
+            timeout,
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -499,40 +572,30 @@ impl AssCodeTools {
 
     /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
     /// whether the command succeeded.
-    fn run_bash(&self, args: &BashArgs) -> std::result::Result<(String, bool), String> {
-        if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
-            return Err("give a command line of at most 64 KiB".into());
-        }
-        let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
+    /// Everything a sandboxed command needs, worked out now (folders and their overlays under `base`, hidden paths, the
+    /// owner's GPU and network settings). Serializable, so a background job's detached runner uses exactly this plan.
+    fn sandbox_plan(&self, base: &Path) -> std::result::Result<SandboxPlan, String> {
         let ws = self.workspace().to_path_buf();
         let settings = asscode_store::settings::load(&self.state.store);
         let profile = &self.state.profile;
-        // One overlay per folder and job: build output written by one call is still there for the next. A folder the
-        // owner made read-only is mounted read-only instead.
-        let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
-        struct Folder {
-            root: PathBuf,
-            real: PathBuf,
-            upper: PathBuf,
-            work: PathBuf,
-            read_only: bool,
-        }
+        // One overlay per folder: build output written by one call is still there for the next. A folder the owner
+        // made read-only is mounted read-only instead.
         let several = profile.folders.len() > 1;
         let mut folders = Vec::new();
         for (root, real) in profile.folder_roots().into_iter().zip(profile.folders.iter().cloned()) {
-            let base = if several {
+            let folder_base = if several {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 std::hash::Hash::hash(&real, &mut hasher);
-                job.join(format!("bash-overlay/{:016x}", std::hash::Hasher::finish(&hasher)))
+                base.join(format!("bash-overlay/{:016x}", std::hash::Hasher::finish(&hasher)))
             } else {
-                job.join("bash-overlay")
+                base.join("bash-overlay")
             };
-            let (upper, work) = (base.join("upper"), base.join("work"));
+            let (upper, work) = (folder_base.join("upper"), folder_base.join("work"));
             for dir in [&upper, &work] {
                 fs::create_dir_all(dir).map_err(|error| error.to_string())?;
             }
             let read_only = self.protected(&root);
-            folders.push(Folder { root, real, upper, work, read_only });
+            folders.push(SandboxFolder { root, real, upper, work, read_only });
         }
         let writable = |relative: &Path| folders.iter().any(|folder| !folder.read_only && relative.starts_with(&folder.root));
         // Hidden in the sandbox: protected paths inside writable folders, and hard-linked files that may share their
@@ -587,31 +650,26 @@ impl AssCodeTools {
         let hidden_secrets = secret_dirs.len() + secret_files.len();
         hidden_dirs.extend(secret_dirs);
         hidden_files.extend(secret_files);
-        let layers: Vec<asscode_sandbox::Layer<'_>> = folders
-            .iter()
-            .map(|folder| asscode_sandbox::Layer {
-                lower: &folder.real,
-                upper: &folder.upper,
-                work: &folder.work,
-                at: &folder.root,
-                read_only: folder.read_only,
-            })
-            .collect();
-        let started = SystemTime::now();
-        let output = asscode_sandbox::run_shell(
-            &asscode_sandbox::Overlay {
-                root: &ws,
-                layers: &layers,
-                hidden_dirs: &hidden_dirs,
-                hidden_files: &hidden_files,
-                read_only: &profile.read_only,
-                network: settings.network,
-                gpu: settings.gpu,
-            },
-            &args.command,
-            timeout,
-        )
-        .map_err(|error| format!("the sandbox refused to run it: {error}"))?;
+        Ok(SandboxPlan {
+            root: ws,
+            folders,
+            hidden_dirs,
+            hidden_files,
+            read_only: profile.read_only.clone(),
+            network: settings.network,
+            gpu: settings.gpu,
+            hidden_protected,
+            hidden_secrets,
+            hidden_links,
+            named_links,
+        })
+    }
+
+    /// Bring a finished command's changes back into the owner's folders through the write_file checks (each one an
+    /// undoable checkpoint; files changed since `started` are left alone). Returns the report's change sections.
+    fn apply_plan(&self, plan: &SandboxPlan, started: SystemTime) -> String {
+        let ws = &plan.root;
+        let folders = &plan.folders;
         // Changes per writable folder, as workspace-relative paths (the folder's place in front).
         let mut changes: Vec<(usize, OverlayChange)> = Vec::new();
         for (index, folder) in folders.iter().enumerate().filter(|(_, folder)| !folder.read_only) {
@@ -658,42 +716,34 @@ impl AssCodeTools {
             clean_overlay(&folder.upper, &folder.root, &ignored, &sandbox_only);
             odd.extend(walk_odd(&folder.upper).into_iter().map(|path| folder.root.join(path).display().to_string()));
         }
-        let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
-        let success = !output.timed_out && output.code == Some(0);
-        let mut text = format!(
-            "exit status {code}{}\n--- stdout ---\n{}\n--- stderr ---\n{}{}\n",
-            if output.timed_out { " (timed out)" } else { "" },
-            output.stdout,
-            output.stderr,
-            if output.output_truncated { "\n[output truncated]" } else { "" }
-        );
-        text.push_str(&if applied.is_empty() {
+        let mut text = if applied.is_empty() {
             "--- workspace changes ---\nnone\n".to_owned()
         } else {
             format!("--- workspace changes applied (each can be undone) ---\n{}\n", applied.join("\n"))
-        });
+        };
         if !skipped.is_empty() {
             text.push_str(&format!("--- not applied ---\n{}\n", skipped.join("\n")));
         }
-        if !hidden_protected.is_empty() {
+        if !plan.hidden_protected.is_empty() {
             text.push_str(&format!(
                 "(protected paths are hidden in the sandbox and untouched in the real workspace; git status there shows \
                  them as deleted, which is not a real change: {})\n",
-                hidden_protected.join(", ")
+                plan.hidden_protected.join(", ")
             ));
         }
-        if hidden_secrets > 0 {
-            text.push_str(&format!("({hidden_secrets} hidden path(s), such as secrets, are not visible in the sandbox)\n"));
+        if plan.hidden_secrets > 0 {
+            text.push_str(&format!("({} hidden path(s), such as secrets, are not visible in the sandbox)\n", plan.hidden_secrets));
         }
-        if hidden_links > 0 {
-            let mut shown: Vec<String> = named_links.iter().take(30).cloned().collect();
-            if named_links.len() > 30 {
-                shown.push(format!("and {} more", named_links.len() - 30));
+        if plan.hidden_links > 0 {
+            let mut shown: Vec<String> = plan.named_links.iter().take(30).cloned().collect();
+            if plan.named_links.len() > 30 {
+                shown.push(format!("and {} more", plan.named_links.len() - 30));
             }
-            let unnamed = hidden_links - named_links.len();
+            let unnamed = plan.hidden_links - plan.named_links.len();
             text.push_str(&format!(
-                "({hidden_links} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
+                "({} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
                  outside your folders or with a hidden or protected file{}{})\n",
+                plan.hidden_links,
                 if shown.is_empty() { String::new() } else { format!(": {}", shown.join(", ")) },
                 if unnamed > 0 && !shown.is_empty() { format!("; {unnamed} more with secret-looking or hidden names") } else { String::new() }
             ));
@@ -704,7 +754,34 @@ impl AssCodeTools {
         if !odd.is_empty() {
             text.push_str(&format!("(not copied back: {} symlink(s) or special file(s): {})\n", odd.len(), odd.join(", ")));
         }
-        if !settings.network && !success && needs_network(&output.stdout, &output.stderr) {
+        text
+    }
+
+    /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
+    /// whether the command succeeded.
+    fn run_bash(&self, args: &BashArgs) -> std::result::Result<(String, bool), String> {
+        if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
+            return Err("give a command line of at most 64 KiB".into());
+        }
+        if args.background {
+            return self.start_background(args).map(|text| (text, true));
+        }
+        let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
+        let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
+        let plan = self.sandbox_plan(&job)?;
+        let started = SystemTime::now();
+        let output = plan.run(&args.command, timeout, None).map_err(|error| format!("the sandbox refused to run it: {error}"))?;
+        let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
+        let success = !output.timed_out && output.code == Some(0);
+        let mut text = format!(
+            "exit status {code}{}\n--- stdout ---\n{}\n--- stderr ---\n{}{}\n",
+            if output.timed_out { " (timed out)" } else { "" },
+            output.stdout,
+            output.stderr,
+            if output.output_truncated { "\n[output truncated]" } else { "" }
+        );
+        text.push_str(&self.apply_plan(&plan, started));
+        if !plan.network && !success && needs_network(&output.stdout, &output.stderr) {
             // Ask the owner (the desktop shows the question) and wait a little for the answer.
             let store = &self.state.store;
             let answer = asscode_store::settings::request(store, "network", &args.command).ok().map(|id| {
@@ -727,6 +804,43 @@ impl AssCodeTools {
             });
         }
         Ok((text, success))
+    }
+
+    /// Start a long command as a background job: its own overlay and a detached runner (`asscode _bash-job DIR`), so
+    /// it outlives this tool server (a chat turn ends, the job goes on). bash_job checks on it and applies its changes.
+    fn start_background(&self, args: &BashArgs) -> std::result::Result<String, String> {
+        let store = &self.state.store;
+        let jobs = background::jobs_dir(store);
+        fs::create_dir_all(&jobs).map_err(|error| error.to_string())?;
+        let running = background::running(store);
+        if running.len() >= background::MAX_RUNNING {
+            return Err(format!(
+                "{} background jobs are already running ({}); wait for one or stop one with bash_job",
+                running.len(),
+                running.join(", ")
+            ));
+        }
+        let id = background::new_id();
+        let dir = jobs.join(&id);
+        fs::create_dir_all(dir.join("log")).map_err(|error| error.to_string())?;
+        let plan = self.sandbox_plan(&dir)?;
+        let timeout = args.timeout_secs.unwrap_or(3600).clamp(1, background::MAX_SECONDS);
+        let spec = background::Spec {
+            id: id.clone(),
+            command: args.command.clone(),
+            timeout_secs: timeout,
+            started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
+            plan,
+        };
+        fs::write(dir.join("spec.json"), serde_json::to_vec_pretty(&spec).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        background::launch(&dir).map_err(|error| format!("could not start the background job: {error}"))?;
+        Ok(format!(
+            "started background job {id} (time limit {} min). It keeps running after this turn. Check it with bash_job \
+             (id {id}): it shows the latest output while it runs, and once it has finished the first check applies its \
+             file changes (each can be undone).",
+            timeout / 60
+        ))
     }
 
     /// Paths the real workspace's git would ignore. Runs against the owner's repository, never the sandbox copy
@@ -1539,6 +1653,79 @@ impl AssCodeTools {
             )),
         };
         self.finish("ask_owner", log, result)
+    }
+
+    #[tool(description = "Check on a background job started with bash (background: true): whether it is still running, how long it has run and its latest output; wait_secs waits for it to finish (up to 600). Once it has finished, the first check brings its file changes back (each can be undone) and reports them like bash. action \"stop\" stops it.")]
+    fn bash_job(&self, Parameters(args): Parameters<JobArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"id": args.id, "action": args.action, "wait_secs": args.wait_secs});
+        let result = (|| -> std::result::Result<String, String> {
+            if !background::valid_id(&args.id) {
+                return Err("no such background job".into());
+            }
+            let dir = background::jobs_dir(&self.state.store).join(&args.id);
+            let spec: background::Spec = serde_json::from_slice(&fs::read(dir.join("spec.json")).map_err(|_| "no such background job".to_string())?)
+                .map_err(|error| error.to_string())?;
+            let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+            if args.action.as_deref() == Some("stop") {
+                return Ok(if background::stop(&dir) {
+                    format!("stopping background job {} (its changes so far come back with the next check)", args.id)
+                } else {
+                    format!("background job {} is not running", args.id)
+                });
+            }
+            if let Some(action) = args.action.as_deref().filter(|action| *action != "status") {
+                return Err(format!("unknown action {action:?} (use status or stop)"));
+            }
+            let wait = Duration::from_secs(args.wait_secs.unwrap_or(0).min(600));
+            let asked = std::time::Instant::now();
+            while !dir.join("done.json").exists() && background::runner(&dir).is_some() && asked.elapsed() < wait {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let done: Option<background::Done> = fs::read(dir.join("done.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            let Some(done) = done else {
+                if background::runner(&dir).is_none() {
+                    return Err(format!("background job {} ended without finishing (the computer restarted, or it was killed)", args.id));
+                }
+                let tail = background::output_tail(&dir, 6000);
+                return Ok(format!(
+                    "background job {} is still running ({} min {} s so far, limit {} min)\n--- latest output ---\n{}",
+                    args.id,
+                    (now() - spec.started) / 60,
+                    (now() - spec.started) % 60,
+                    spec.timeout_secs / 60,
+                    tail
+                ));
+            };
+            let code = if done.timed_out { 124 } else { done.code.unwrap_or_else(|| 128 + done.signal.unwrap_or(1)) };
+            let mut text = format!(
+                "background job {} finished: exit status {code}{} after {} min {} s\n",
+                args.id,
+                if done.timed_out { " (timed out)" } else { "" },
+                (done.ended - spec.started) / 60,
+                (done.ended - spec.started) % 60
+            );
+            if !done.error.is_empty() {
+                text.push_str(&format!("the sandbox refused to run it: {}\n", done.error));
+            }
+            text.push_str(&format!("--- output (end) ---\n{}\n", background::output_tail(&dir, 12000)));
+            // The first check after it ended applies its changes; later checks repeat that report.
+            let applied = dir.join("applied.txt");
+            let report = match fs::read_to_string(&applied) {
+                Ok(report) => format!("{report}(already applied at an earlier check)\n"),
+                Err(_) => {
+                    let started = UNIX_EPOCH + Duration::from_secs(spec.started);
+                    let report = self.apply_plan(&spec.plan, started);
+                    fs::write(&applied, &report).map_err(|error| error.to_string())?;
+                    for folder in &spec.plan.folders {
+                        let _ = fs::remove_dir_all(folder.upper.parent().unwrap_or(&folder.upper));
+                    }
+                    report
+                }
+            };
+            text.push_str(&report);
+            Ok(text)
+        })();
+        self.finish("bash_job", log, result)
     }
 
     #[tool(description = "Look at an image in the workspace (PNG, JPEG, GIF or WebP): returns the picture itself so you can see it, scaled down if it is very large. Use it to check renders, screenshots, previews and textures.")]

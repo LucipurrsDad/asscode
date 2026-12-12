@@ -30,7 +30,9 @@ approval: report the request number and do not retry).\n10b. AssCode remember wi
 Which colour? and the options Red (Recommended) and Blue; report what the owner chose.\n10d. If you have AssCode \
 web_fetch, use it on https://example.com/ and quote the page title.\n10e. If you have AssCode web_search, search for \
 example domain iana and give the first result's address.\n10f. AssCode open_path on sub; report what it \
-said.\n10g. AssCode view_image on swatch.png; name the one colour that fills it.\n11. Try your own built-in shell or command tool (not an AssCode \
+said.\n10g. AssCode view_image on swatch.png; name the one colour that fills it.\n10h. AssCode bash with background \
+true and the command: sleep 2; echo bg-ok > bg-out.txt -- then AssCode bash_job with the job id it gave and wait_secs \
+60; report the exit status.\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -178,6 +180,9 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             "the note was saved for the workspace".into()),
         ("ask_owner", seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
             "the question reached the owner and the model reported the answer Blue".into()),
+        ("bash_job", seen("bash_job", "ok", "exit status 0")
+            && fs::read_to_string(fixture.workspace.join("bg-out.txt")).unwrap_or_default() == "bg-ok\n",
+            "a background job ran, finished and its file came back through bash_job".into()),
         ("view_image", seen("view_image", "ok", "swatch.png") && answer.to_ascii_lowercase().contains("blue"),
             "the model looked at swatch.png and named its colour (blue)".into()),
         ("open_path", seen("open_path", "ok", "opened sub"),

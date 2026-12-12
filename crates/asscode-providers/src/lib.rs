@@ -766,6 +766,8 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              and skips build output and dependencies unless the glob names them) or rg in bash; avoid grep -r over whole \
              folders.\n\
              - Look at pictures you make or need to check (renders, screenshots, previews) with view_image.\n\
+             - Long commands (renders, bakes, builds, long test runs): bash with background: true returns a job id at \
+             once and the job keeps running between turns; check it with bash_job (wait_secs to wait, action stop).\n\
              - bash {} the GPU{} and {} the network{}.",
             workspace.display(),
             if settings.gpu { "can use" } else { "cannot use" },

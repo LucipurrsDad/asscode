@@ -7,6 +7,7 @@
 - view_image (15th tool): the picture itself, scaled to 1568 px when large; type from the bytes.
 - Settings "GPU for bash commands" (off by default): /dev/dri, /dev/kfd, read-only /sys and /opt/rocm. Verified in the sandbox: vulkaninfo sees the RX 9070 XT (Mesa 26.3.2); Blender Cycles renders a frame through HIP. Off: no GPU.
 - Instructions: read each project's AGENTS.md/CLAUDE.md/README and use its tooling; rg over grep -r; view_image; GPU and network state.
+- Background jobs: `bash` with `background: true` and `bash_job` (16th tool). Detached runner (`asscode _bash-job DIR`, own session) with the same sandbox plan, own overlay, output log readable while it runs; first check after it ends applies the changes; stop ends the sandbox and the runner records it; up to 6 h, 3 at once. Conformance shows a job outliving the tool server that started it.
 - Test gate fixed: it now also fails on compile errors (it had reported a pass over a test that did not compile).
 
 ## 2026-12-12 — open_path (asked for by an agent in the owner's AssCode)

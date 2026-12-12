@@ -105,6 +105,9 @@ fn run() -> Result<()> {
         [action, config] if action == "_mcp" => {
             return asscode_mcp::serve_stdio(Path::new(config));
         }
+        [action, dir] if action == "_bash-job" => {
+            return asscode_mcp::background::run_job(Path::new(dir));
+        }
         [action, config] if action == "_mcp-candidate" => {
             return asscode_mcp::qualify::serve_candidate(Path::new(config));
         }
