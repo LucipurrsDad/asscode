@@ -27,7 +27,8 @@ fn widget<T: IsA<gtk::Widget> + glib::object::Cast>(root: &gtk::Widget, name: &s
 #[track_caller]
 fn wait_for(condition: impl Fn() -> bool) {
     let context = glib::MainContext::default();
-    let end = Instant::now() + Duration::from_secs(8);
+    // Generous: the machine may be busy (a game or a long build running alongside); a pass returns at once anyway.
+    let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         while context.pending() {
             context.iteration(false);

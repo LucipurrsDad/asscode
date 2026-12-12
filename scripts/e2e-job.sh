@@ -3,13 +3,23 @@
 # the real desktop supervisor (notifications to a file, not the screen), a Claude haiku job with AssCode's tools,
 # then: review state, the fix on disk, tool calls, diff, evidence page, the "ready for review" notification,
 # approve (History) and undo. Costs one small model request on the owner's plan. Exit 0 when every stage passed.
-# Usage: scripts/e2e-job.sh [asscode-bin-dir]   (default ~/.local/bin, the installed build)
+# Usage: scripts/e2e-job.sh [claude|openai] [asscode-bin-dir]   (default: claude, ~/.local/bin = the installed build)
 set -u
-BIN="${1:-$HOME/.local/bin}"
-T=$(mktemp -d "${TMPDIR:-/tmp}/asscode-e2e.XXXXXX")
+PROVIDER="${1:-claude}"
+BIN="${2:-$HOME/.local/bin}"
+case "$PROVIDER" in
+    claude) MODEL='"haiku"' ;;
+    openai) MODEL=null ;;
+    *) echo "provider must be claude or openai" >&2; exit 2 ;;
+esac
+# Not under /tmp: Codex refuses a CODEX_HOME there.
+mkdir -p "$HOME/.cache/asscode-e2e"
+T=$(mktemp -d "$HOME/.cache/asscode-e2e/run.XXXXXX")
 S="$T/data/asscode"; P="$T/project"
 mkdir -p "$S/desktop-inputs" "$P"; chmod 700 "$T/data" "$S" "$S/desktop-inputs"
 cp "$HOME/.local/share/asscode/qualification.json" "$S/" 2>/dev/null
+# Codex signs in with the owner's AssCode Codex login (read as it is).
+[ "$PROVIDER" = openai ] && ln -s "$HOME/.local/share/asscode/codex" "$S/codex"
 printf 'def add(a, b):\n    return a - b\n' > "$P/calc.py"
 printf 'from calc import add\nassert add(2, 3) == 5, f"add(2, 3) gave {add(2, 3)}"\nprint("tests pass")\n' > "$P/test_calc.py"
 printf 'version = 1\nfolders = ["%s"]\n' "$P" > "$T/policy.toml"
@@ -28,11 +38,12 @@ sleep 3
 fail=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi; }
 "$BIN/asscode" queue add "$S" > /dev/null <<E
-{"key":"e2e-fix-calc","title":"E2E: fix the calc bug","priority":"normal","handoff_key":null,"steps":[{"kind":"provider","provider":"claude","model":"haiku","prompt":"$S/desktop-inputs/e2e.txt","timeout_secs":600,"policy":"$T/policy.toml"}]}
+{"key":"e2e-fix-calc","title":"E2E: fix the calc bug","priority":"normal","handoff_key":null,"steps":[{"kind":"provider","provider":"$PROVIDER","model":$MODEL,"prompt":"$S/desktop-inputs/e2e.txt","timeout_secs":600,"policy":"$T/policy.toml"}]}
 E
 state() { "$BIN/asscode" queue list "$S" | python3 -c "import json,sys
 d=json.load(sys.stdin); ts=d if isinstance(d,list) else d.get('tasks',[]); print(' '.join(t['state'] for t in ts if t['key']=='e2e-fix-calc'))"; }
 for _ in $(seq 1 120); do case "$(state)" in queued|starting|running) sleep 5;; *) break;; esac; done
+echo "provider: $PROVIDER"
 check "the job waits for review" '[ "$(state)" = waiting_review ]'
 check "the bug is fixed on disk" 'grep -q "return a + b" "$P/calc.py"'
 A=$(dirname "$(find "$S/attempts" -name tools.jsonl | head -1)")

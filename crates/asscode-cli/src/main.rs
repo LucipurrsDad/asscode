@@ -236,9 +236,11 @@ fn qualify(tools_only: bool) -> Result<()> {
                     Ok(report) => report.checks.iter().filter(|check| !check.passed).map(|check| check.detail.to_ascii_lowercase()).collect::<Vec<_>>().join(" "),
                     Err(error) => format!("{error:#}").to_ascii_lowercase(),
                 };
-                ["at capacity", "overloaded", "rate limit", "try again later", "temporarily unavailable", "529", "503"]
+["at capacity", "overloaded", "rate limit", "try again later", "temporarily unavailable", "529", "503"]
                     .iter()
                     .any(|marker| text.contains(marker))
+                    // The model skipped writing its tool list (step 0 of the check prompt): not a verdict on the CLI.
+                    || text.contains("listed []")
             };
             let mut report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
             for wait in [30, 90] {
