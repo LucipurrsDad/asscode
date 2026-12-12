@@ -230,9 +230,8 @@ pub fn build(
             let ollama = status.is_some_and(|status| Provider::parse(&status.provider).ok() == Some(Provider::Ollama));
             let folder = policy();
             use_tools.set_sensitive(folder.is_some() && !ollama);
-            if folder.is_none() || ollama {
-                use_tools.set_active(false);
-            }
+            // On whenever the chosen provider can use tools in an open policy's folder; the owner can untick it.
+            use_tools.set_active(folder.is_some() && !ollama);
             use_tools.set_label(Some(&match (&folder, ollama) {
                 (_, true) => "AssCode tools are not available for Ollama yet".to_owned(),
                 (None, _) => "Let it use AssCode tools (first make or open a policy on the Policy page)".to_owned(),
@@ -398,6 +397,7 @@ pub fn build(
         let rebuild_tabs = Rc::clone(&rebuild_tabs);
         let provider_pick = provider_pick.clone();
         let input = input.clone();
+        let use_tools = use_tools.clone();
         new_chat.connect_clicked(move |_| {
             {
                 let mut state = state.borrow_mut();
@@ -409,6 +409,8 @@ pub fn build(
             }
             provider_pick.set_selected(0);
             rebuild_tabs();
+            // Tools on by default whenever a policy is open (show_models has just set what is possible).
+            use_tools.set_active(use_tools.is_sensitive());
             input.grab_focus();
         });
     }

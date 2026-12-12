@@ -70,8 +70,9 @@ struct Settings {
     policy: Option<String>,
     /// Folder shown on the Handoffs page: its own brief files and subfolders.
     handoff_folder: Option<String>,
-    /// The owner's last choice for "Let it use AssCode tools" in New job.
-    use_tools: bool,
+    /// The owner switched "Let it use AssCode tools" off in New job (tools are on by default: they are what AssCode
+    /// is for). A new field name, so the old off-by-default value is not carried over.
+    tools_off: bool,
 }
 
 /// Work queue (active), Review (needs you) and History (done) are three views of the same task queue.
@@ -446,7 +447,7 @@ impl Backend {
                 ))
             }
             Action::RememberTools(on) => {
-                self.settings.use_tools = on;
+                self.settings.tools_off = !on;
                 self.save_settings()?;
                 Ok(String::new())
             }
@@ -566,7 +567,7 @@ impl Backend {
                 .and_then(|path| asscode_policy::profile::Profile::load(Path::new(path)).ok())
                 .map(|(profile, _)| profile.workspace.display().to_string())
                 .unwrap_or_default(),
-            use_tools: self.settings.use_tools,
+            use_tools: !self.settings.tools_off,
             ..View::default()
         };
         match self.page {

@@ -128,11 +128,14 @@ fn desktop_commits_real_operator_actions() {
     // With a policy open, the tools box names the workspace folder and remembers the owner's choice.
     let tools_box = widget::<gtk::CheckButton>(&root, "use-tools");
     wait_for(|| tools_box.is_sensitive() && tools_box.label().is_some_and(|text| text.contains(&project.canonicalize().unwrap().display().to_string())));
-    assert!(!tools_box.is_active(), "off until the owner ticks it");
-    tools_box.set_active(true);
-    wait_for(|| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| text.contains("\"use_tools\": true") || text.contains("\"use_tools\":true")));
+    assert!(tools_box.is_active(), "tools are on by default when a policy is open");
+    let saved = |off: bool| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| {
+        serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|settings| settings["tools_off"] == off)
+    });
     tools_box.set_active(false);
-    wait_for(|| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| text.contains("\"use_tools\": false") || text.contains("\"use_tools\":false")));
+    wait_for(|| saved(true));
+    tools_box.set_active(true);
+    wait_for(|| saved(false));
     let submit = widget::<gtk::Button>(&root, "submit-job");
     assert_eq!(submit.label().unwrap(), "Choose a provider first");
     submit.emit_clicked();
@@ -312,6 +315,7 @@ fn desktop_commits_real_operator_actions() {
     assert!(widget::<gtk::Label>(&root, "chat-about").text().contains("Claude · haiku · no tools"));
     assert_eq!(asscode_core::chat::open_tabs(&store), vec![earlier.id.clone()]);
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
+    assert!(widget::<gtk::CheckButton>(&root, "chat-tools").is_active(), "a new chat has tools on when a policy is open");
     let input = widget::<gtk::TextView>(&root, "chat-input");
     input.buffer().set_text("hello");
     widget::<gtk::Button>(&root, "chat-send").emit_clicked();
