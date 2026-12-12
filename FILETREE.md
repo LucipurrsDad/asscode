@@ -6,14 +6,14 @@ asscode/
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
-│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass
+│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision; chats that keep CLI sessions (chat.rs)
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, qualification suite
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama, admission, live transcripts
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
-│   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs)
+│   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Locked per-user CLI and GTK launcher installers

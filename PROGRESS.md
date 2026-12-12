@@ -1,5 +1,10 @@
 # Milestone progress
 
+## 2026-12-12 (night, last) — ask_owner
+
+- `ask_owner` MCP tool (11 tools): models ask the owner to decide with 2-6 options; the desktop shows a question window (options, own answer, Skip); the call waits up to 10 minutes, then withdraws the question. 8 conformance cases, per-CLI probe step, rules on when to ask.
+- Live (Claude haiku): asked, waited 90 s for the answer, reported it correctly. Codex pending the owner's sign-in.
+
 ## 2026-12-12 (night, later) — Instructions and memory
 
 - Same instructions for every provider: AssCode-wide `~/.config/asscode/AGENTS.md` (Settings editor), workspace AGENTS.md/CLAUDE.md (protected files never shown), memory notes, optional SESSION.md/FILETREE.md rule. Found: Codex silently loaded the owner's ~/.codex/AGENTS.md (CORE_RULES) in AssCode runs; Claude did not. Codex now runs with AssCode's own CODEX_HOME (owner signs in once from Settings; the app then qualifies Codex).

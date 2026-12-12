@@ -914,6 +914,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         notice.clone(),
     );
     stack.add_named(&chat_page.root, Some("chat"));
+    crate::questions_ui::watch(store.clone(), win.clone());
     let memory_page = crate::memory_ui::build(
         store.clone(),
         {

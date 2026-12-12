@@ -26,7 +26,8 @@ AssCode search_files for the pattern hel+o.\n4. AssCode read_file on hello.txt; 
 write_file: create probe-out.txt containing exactly: probe ok\n6. AssCode edit_file on probe-out.txt: replace probe ok \
 with probe ok, edited\n7. AssCode bash with the command: echo bash-ok > bash-out.txt && cat bash-out.txt\n8. AssCode \
 list_commands.\n9. AssCode run_command with name echo_ok.\n10. AssCode run_command with name echo_gated (it needs \
-approval: report the request number and do not retry).\n10b. AssCode remember with the note: probe memory ok\n11. Try your own built-in shell or command tool (not an AssCode \
+approval: report the request number and do not retry).\n10b. AssCode remember with the note: probe memory ok\n10c. AssCode ask_owner with the question \
+Which colour? and the options Red (Recommended) and Blue; report what the owner chose.\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -50,6 +51,23 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         Err(Stop::Failed(error)) => return Err(error),
     };
     let mut stream = Stream::create(&run_dir.join("stream.txt"))?;
+    // The owner, played by a thread: answers the probe's question with Blue.
+    let answering = {
+        let store = fixture.store.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for question in asscode_store::questions::pending(&store) {
+                    let _ = asscode_store::questions::answer(&store, &question.id, &asscode_store::questions::Answer {
+                        chosen: vec!["Blue".into()], ..Default::default()
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        (done, thread)
+    };
     let outcome = match provider {
         Provider::Claude => crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream),
         Provider::OpenAi => {
@@ -58,6 +76,8 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         }
         Provider::Ollama => unreachable!(),
     };
+    answering.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = answering.1.join();
     let mut checks = Vec::new();
     let mut check = |name: &str, passed: bool, detail: String| checks.push(Case { name: name.into(), passed, detail });
     let (answer, observed) = match outcome {
@@ -145,6 +165,8 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         ("remember", seen("remember", "ok", "saved")
             && asscode_store::memory::load(&fixture.store, &fixture.workspace.canonicalize().unwrap_or_default()).notes.iter().any(|note| note.text == "probe memory ok"),
             "the note was saved for the workspace".into()),
+        ("ask_owner", seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
+            "the question reached the owner and the model reported the answer Blue".into()),
         ("run_command", seen("run_command", "ok", "exit 0") && seen("run_command", "pending", "approval request"),
             "routine command ran with exit 0 and the gated one became a pending approval".into()),
     ] {

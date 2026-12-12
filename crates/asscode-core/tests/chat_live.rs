@@ -126,3 +126,38 @@ fn instructions_and_memory_reach_every_chat() {
     let reply = last(store, &second.id).text;
     assert!(reply.contains("staging-7"), "the new chat did not get the memory note: {reply}");
 }
+
+#[test]
+#[ignore = "uses the Claude plan and takes about two minutes"]
+fn a_chat_waits_for_the_owners_decision() {
+    let dir = store();
+    let store = dir.path();
+    let workspace = store.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let policy = store.join("policy.toml");
+    fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
+    let made = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
+    // The owner takes 90 seconds to answer.
+    let owner = {
+        let store = store.to_path_buf();
+        std::thread::spawn(move || {
+            for _ in 0..1200 {
+                if let Some(question) = asscode_store::questions::pending(&store).into_iter().next() {
+                    std::thread::sleep(std::time::Duration::from_secs(90));
+                    asscode_store::questions::answer(&store, &question.id, &asscode_store::questions::Answer {
+                        chosen: vec![question.options[1].label.clone()], ..Default::default() }).unwrap();
+                    return Some(question);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None
+        })
+    };
+    let turn = chat::send(store, &made.id, "I have not decided the colour of the start button yet. Ask me with ask_owner, \
+        offering exactly two options: Green (Recommended) and Purple. Then tell me in one sentence which colour I picked.").unwrap();
+    assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
+    let question = owner.join().unwrap().expect("the model asked");
+    assert_eq!(question.options.len(), 2);
+    let reply = last(store, &made.id).text;
+    assert!(reply.contains(&question.options[1].label.replace(" (Recommended)", "")), "the answer did not reach the model: {reply}");
+}

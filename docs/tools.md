@@ -17,6 +17,7 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 | `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
 | `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected or hard-linked files (hidden); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
+| `ask_owner` | asks the owner to decide: a question with 2-6 options (recommendation first), multiple choice if asked; waits up to 10 minutes for the answer from the desktop's question window (option, own words, or Skip) | waits forever: unanswered questions are withdrawn and the model is told to decide and state its assumption |
 | `list_commands` | lists the policy's registered commands | |
 | `run_command` | runs a registered command by name in the sandbox | runs an approval-required command before the owner allows it once |
 

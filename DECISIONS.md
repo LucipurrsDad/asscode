@@ -20,3 +20,4 @@
 - **.git is never writable by models:** hooks and config there run on the owner's machine outside the sandbox.
 - **Instructions and memory (owner, 2026-12-12):** AssCode-wide AGENTS.md plus workspace AGENTS.md/CLAUDE.md for every provider; the CLIs' own global files are not used. Codex gets its own CODEX_HOME and sign-in (owner's choice), since Codex always reads $CODEX_HOME/AGENTS.md. Memory notes per workspace via the remember tool; SESSION.md/FILETREE.md rule is a Settings toggle (off by default); Continue in chat for finished jobs.
 - **CLI qualification is per build:** a CLI result only counts for the asscode binary it was proven with.
+- **ask_owner (owner, 2026-12-12):** models can ask the owner for decisions the way the owner's own agents do: options with a recommendation, own answer, skip; 10-minute wait, then withdrawn.

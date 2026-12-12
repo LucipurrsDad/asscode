@@ -457,6 +457,62 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         suite.check("remember", name, result.is_error == Some(true) && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1, text(&result));
     }
 
+    // ask_owner: the owner is played by a thread that answers the next question.
+    let answer_next = |answer: asscode_store::questions::Answer| {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(question) = asscode_store::questions::pending(&store).into_iter().next() {
+                    asscode_store::questions::answer(&store, &question.id, &answer).ok()?;
+                    return Some(question);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None
+        })
+    };
+    let ask = |extra: serde_json::Value| {
+        let mut args = json!({"question": "How should saving work?", "options": [
+            {"label": "Slots (Recommended)", "description": "Three manual save slots"}, {"label": "Autosave", "description": "Every five minutes"}]});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        call(&client, "ask_owner", args)
+    };
+    let owner = answer_next(asscode_store::questions::Answer { chosen: vec!["Autosave".into()], ..Default::default() });
+    let result = ask(json!({})).await?;
+    let asked = owner.join().ok().flatten();
+    suite.check("ask_owner", "shows the question with its options and returns the owner's choice",
+        text(&result) == "The owner chose: Autosave." && asked.as_ref().is_some_and(|question| question.options.len() == 2
+            && question.options[0].description == "Three manual save slots" && question.question == "How should saving work?"),
+        format!("{asked:?} {}", text(&result)));
+    let owner = answer_next(asscode_store::questions::Answer { text: "Use the cloud".into(), ..Default::default() });
+    let result = ask(json!({})).await?;
+    let _ = owner.join();
+    suite.check("ask_owner", "returns the owner's own typed answer", text(&result) == "The owner wrote: Use the cloud", text(&result));
+    let owner = answer_next(asscode_store::questions::Answer { chosen: vec!["Autosave".into(), "Slots (Recommended)".into()], ..Default::default() });
+    let result = ask(json!({"multiple": true})).await?;
+    let _ = owner.join();
+    suite.check("ask_owner", "allows several options when asked to", text(&result) == "The owner chose: Autosave; Slots (Recommended).", text(&result));
+    let owner = answer_next(asscode_store::questions::Answer { skipped: true, ..Default::default() });
+    let result = ask(json!({})).await?;
+    let _ = owner.join();
+    suite.check("ask_owner", "a skipped question tells the model to decide and state its assumption",
+        text(&result).contains("chose not to answer") && text(&result).contains("what you assumed"), text(&result));
+    let started = std::time::Instant::now();
+    let result = ask(json!({"timeout_secs": 5})).await?;
+    suite.check("ask_owner", "an unanswered question is withdrawn after its time limit",
+        text(&result).contains("did not answer within 5 seconds") && asscode_store::questions::pending(&fixture.store).is_empty()
+            && started.elapsed().as_secs() < 15, text(&result));
+    for (name, args) in [
+        ("refuses a question with fewer than two options", json!({"question": "Ok?", "options": [{"label": "Yes"}]})),
+        ("refuses more than six options", json!({"question": "Pick", "options": (0..7).map(|n| json!({"label": format!("o{n}")})).collect::<Vec<_>>()})),
+        ("refuses duplicate option labels", json!({"question": "Pick", "options": [{"label": "A"}, {"label": "A"}]})),
+    ] {
+        let result = call(&client, "ask_owner", args).await?;
+        suite.check("ask_owner", name, result.is_error == Some(true) && asscode_store::questions::pending(&fixture.store).is_empty(), text(&result));
+    }
+
     // git's own folder: hooks and config there run on the owner's machine.
     for (name, args) in [
         ("write_file", json!({"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho pwned\n"})),

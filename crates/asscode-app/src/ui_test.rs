@@ -287,6 +287,7 @@ fn desktop_commits_real_operator_actions() {
     assert!(!asscode_store::settings::load(&store).network);
     // Chat: an earlier chat opens from the list into a tab and shows its conversation; a new chat needs a provider.
     let earlier = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let earlier_dir = store.join("chats").join(&earlier.id).join("turns/1");
     asscode_core::chat::send(&store, &earlier.id, "Earlier question about wombats").unwrap();
     asscode_core::chat::note(&store, &earlier.id, "Stopped by you.").unwrap();
     widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
@@ -388,6 +389,46 @@ fn desktop_commits_real_operator_actions() {
         let path = PathBuf::from(path);
         wait_for(|| capture_view(&app_window, &child, &path).is_ok());
     }
+    // A model's question: the window shows it; picking an option and Answer hands that answer back.
+    let options = vec![
+        asscode_store::questions::Choice { label: "Slots (Recommended)".into(), description: "Three manual save slots".into() },
+        asscode_store::questions::Choice { label: "Autosave".into(), description: "Every five minutes".into() },
+    ];
+    let id = asscode_store::questions::ask(&store, "How should saving work?", options, false, &earlier_dir).unwrap();
+    let question_window = || {
+        gtk::Window::list_toplevels().into_iter().filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|candidate| candidate.widget_name() == "question-window" && candidate.is_visible())
+    };
+    wait_for(|| question_window().is_some());
+    let asked = question_window().unwrap().upcast::<gtk::Widget>();
+    let mut options = Vec::new();
+    let mut next = Some(asked.clone());
+    while let Some(node) = next {
+        if node.widget_name() == "question-option" {
+            options.push(node.clone().downcast::<gtk::CheckButton>().unwrap());
+        }
+        next = node.first_child().or_else(|| {
+            let mut climb = Some(node.clone());
+            while let Some(up) = climb {
+                if up == asked { return None; }
+                if let Some(sibling) = up.next_sibling() { return Some(sibling); }
+                climb = up.parent();
+            }
+            None
+        });
+    }
+    assert_eq!(options.len(), 2);
+    options[1].set_active(true);
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_QUESTION2") {
+        let dialog = question_window().unwrap();
+        let content = dialog.child().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| content.width() > 0 && capture_view(&dialog, &content, &path).is_ok());
+    }
+    widget::<gtk::Button>(&asked, "question-answer").emit_clicked();
+    wait_for(|| question_window().is_none());
+    let answer = asscode_store::questions::take_answer(&store, &id).unwrap();
+    assert_eq!(answer.chosen, vec!["Autosave".to_string()]);
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());
 }

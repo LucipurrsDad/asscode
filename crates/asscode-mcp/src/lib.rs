@@ -30,9 +30,9 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands",
-    "run_command", "remember",
+    "run_command", "remember", "ask_owner",
 ];
 const READ_LIMIT: u64 = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
@@ -149,6 +149,28 @@ pub struct BashArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct NoArgs {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OwnerOption {
+    #[schemars(description = "Short label (1-5 words). Put your recommended option first and end its label with (Recommended)")]
+    pub label: String,
+    #[schemars(description = "One sentence on what this option means or what follows from it")]
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AskArgs {
+    #[schemars(description = "The decision you need, as one clear question")]
+    pub question: String,
+    #[schemars(description = "2 to 6 concrete options; the owner can also type their own answer")]
+    pub options: Vec<OwnerOption>,
+    #[schemars(description = "Whether the owner may pick more than one option (default false)")]
+    #[serde(default)]
+    pub multiple: bool,
+    #[schemars(description = "How long to wait for the answer in seconds (default and maximum 600)")]
+    pub timeout_secs: Option<u64>,
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RememberArgs {
@@ -1017,6 +1039,52 @@ impl AssCodeTools {
             })
             .map_err(|error| error.to_string());
         self.finish("remember", log, result)
+    }
+
+    #[tool(description = "Ask the owner to decide something, with 2-6 concrete options (recommended one first, marked (Recommended)); the owner can also type an answer or skip. Use it for genuine decisions that are the owner's to make (what something should do, look or feel like, which of several reasonable directions to take), not for things you can find out with the other tools. Waits up to 10 minutes for the answer.")]
+    fn ask_owner(&self, Parameters(args): Parameters<AskArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"question": args.question.chars().take(200).collect::<String>(), "options": args.options.len()});
+        let wait = Duration::from_secs(args.timeout_secs.unwrap_or(600).clamp(5, 600));
+        let store = &self.state.store;
+        let origin = self.state.undo.parent().map(Path::to_path_buf).unwrap_or_default();
+        let options = args
+            .options
+            .into_iter()
+            .map(|option| asscode_store::questions::Choice { label: option.label, description: option.description })
+            .collect();
+        let id = match asscode_store::questions::ask(store, &args.question, options, args.multiple, &origin) {
+            Ok(id) => id,
+            Err(error) => return self.finish("ask_owner", log, Err(error.to_string())),
+        };
+        let asked = std::time::Instant::now();
+        let answer = loop {
+            if let Some(answer) = asscode_store::questions::take_answer(store, &id) {
+                break Some(answer);
+            }
+            if asked.elapsed() >= wait {
+                break asscode_store::questions::withdraw(store, &id);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        let result = match answer {
+            Some(answer) if answer.skipped => Ok("The owner chose not to answer this. Decide yourself, and say clearly what you assumed.".to_owned()),
+            Some(answer) => {
+                let mut text = String::new();
+                if !answer.chosen.is_empty() {
+                    text.push_str(&format!("The owner chose: {}.", answer.chosen.join("; ")));
+                }
+                if !answer.text.trim().is_empty() {
+                    text.push_str(&format!("{}The owner wrote: {}", if text.is_empty() { "" } else { " " }, answer.text.trim()));
+                }
+                Ok(text)
+            }
+            None => Ok(format!(
+                "The owner did not answer within {} seconds, so the question was withdrawn. Carry on with what does not \
+                 depend on it, decide yourself where you must, and say clearly what you assumed.",
+                wait.as_secs()
+            )),
+        };
+        self.finish("ask_owner", log, result)
     }
 
     #[tool(description = "List the commands the operator registered for this workspace, and whether each needs the owner's approval.")]

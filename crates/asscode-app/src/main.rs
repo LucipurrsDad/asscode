@@ -2,6 +2,7 @@ mod backend;
 mod chat_ui;
 mod glass;
 mod memory_ui;
+mod questions_ui;
 mod theme;
 mod ui;
 
