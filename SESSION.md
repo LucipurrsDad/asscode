@@ -46,3 +46,4 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 
 **2026-12-12 (morning):** evidence pages in the browser; GPU hang investigation for ShrinkBallwood running separately (Saved/GPUHang-20261212).
 **2026-12-12 08:15:** fixed 'Starting supervisor…' stuck after launch (newer supervisor message now replaces the older one); desktop installed and checked by close/reopen.
+**2026-12-12 (late morning):** bash on bun workspaces fixed (hard links by inode); Folders page replaces policy files, several folders per policy (owner's: Documents + projects).
