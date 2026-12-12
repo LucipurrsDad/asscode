@@ -88,7 +88,8 @@ local Ollama model, and the model remembers it: AssCode keeps the CLI's own
 session (Claude `--resume`, Codex `exec resume`; Ollama gets the conversation
 with each message). **+ New chat** asks who to talk to, which model, and
 whether it may use AssCode tools in the open policy's folder; that stays fixed
-for the chat. **Open chat…** lists every chat to reopen in a tab; **×** closes
+for the chat. Local models get the file, search, shell and memory tools through
+a loop AssCode runs itself (see docs/providers.md). **Open chat…** lists every chat to reopen in a tab; **×** closes
 a tab without deleting the chat. Answers stream in; **Stop** ends the running
 answer. File changes made in a chat show under **Show file changes** and come
 back with **Undo file changes**. Ctrl+Enter sends.

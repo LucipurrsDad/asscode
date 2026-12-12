@@ -49,7 +49,28 @@ admission = "auto"            # "usage-meter": require the readings (fail closed
 min_remaining_percent = 5
 ollama_url = "http://127.0.0.1:11434"
 ollama_guard = "auto"         # "off": talk to Ollama directly even when the guard is installed
+ollama_allow_cpu = false      # through the guard: run on the CPU (slow) instead of refusing while the GPU is busy
 ```
+
+## Ollama with AssCode tools
+
+Local models have no CLI to drive tools, so AssCode runs the loop (`asscode-providers/src/local_tools.rs`). Each round
+the model replies with one JSON object, forced by a JSON schema that Ollama turns into a grammar: a short thought, then
+either a tool call or the answer. Tool calls go to the same `asscode _mcp` server the CLIs use (through
+`asscode-mcp/src/client.rs`), so the policy, sandbox, refusals, undo and audit log are identical. Through the guard,
+every round is one guarded request (lock, GPU check, unload afterwards).
+
+- **Tools offered:** read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands,
+  run_command, remember. Not offered: web search/fetch (results do not fit), view_image, open_path, ask_owner, bash_job.
+- **Context:** the guard leaves Ollama at its default 4,096 tokens (its VRAM check assumes that) and Ollama rejects a
+  longer prompt, so each prompt is built to 8,000 characters: compact tool list, the owner's instructions up to 2,400
+  characters (cut with a note), the newest tool results in full and older ones as a line, long chats cut from the front.
+- **Bounded replies:** every string in the schema has a maximum length (file content 2,400 characters, answer 2,000),
+  so a reply always ends. A call whose value hit its limit was cut mid-value and is refused back to the model, never run.
+- **Stops:** the same call three times in a row, three unusable replies, or 24 rounds.
+- **Verified 2026-12-12:** `scripts/e2e-job.sh ollama` (on the CPU while Unreal held the GPU) passes all 9 stages with
+  qwen2.5-coder:7b (3 min) and qwen3.5:4b (4 min): the model read the files, fixed the bug with edit_file, ran the test
+  with bash, and the job went through review, notification, approval and undo.
 
 The owner's machine uses `admission = "usage-meter"`.
 
