@@ -143,7 +143,8 @@ the first start.
 desktop's notification history) when a job is ready for review, failed or got
 blocked, a chat answer is ready, a model asks you something, a command waits
 for your approval, a model asks to switch network or web on, or a background job
-finished. Only changes are announced; turn them off per app in your desktop's
+finished. Clicking one opens what it is about (the job in Review, the chat,
+Approvals). Only changes are announced; turn them off per app in your desktop's
 notification settings.
 
 **More room.** The AssCode logo button at the top left (or F9) folds the side

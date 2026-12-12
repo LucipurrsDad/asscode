@@ -1367,6 +1367,30 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let _ = choose.send(Request::Select(key));
         }
     });
+    // A click on one of AssCode's notifications: the supervisor left a request; go to that page and open the job or
+    // chat it was about, and come to the front.
+    {
+        let store = store.clone();
+        let pages: Vec<(gtk::ToggleButton, i32)> = nav.iter().cloned().zip(nav_pages.iter().copied()).collect();
+        let open_chat = Rc::clone(&chat_page.open);
+        let select = send.clone();
+        let window = win.clone();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            if let Some(target) = crate::notify::take_open_request(&store) {
+                if let Some((button, _)) = pages.iter().find(|(_, page)| *page == target.page) {
+                    button.set_active(true);
+                }
+                if let Some(key) = target.key {
+                    let _ = select.send(Request::Select(key));
+                }
+                if let Some(chat) = target.chat {
+                    open_chat(chat);
+                }
+                window.present();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     let open_folder = send.clone();
     let activating = Rc::clone(&controls);
     list.connect_row_activated(move |_, row| {

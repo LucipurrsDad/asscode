@@ -13,6 +13,40 @@ use std::{
 /// How long the popup stays on screen (the notification itself stays in the history).
 const POPUP_MS: i32 = 10_000;
 
+/// What a click on a notification opens in the AssCode window (written to STORE/open-request.json).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Target {
+    /// The desktop page (backend page numbers).
+    pub page: i32,
+    /// A job to select there.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// A chat to open.
+    #[serde(default)]
+    pub chat: Option<String>,
+}
+
+fn job(key: &str) -> Target {
+    Target { page: crate::backend::PAGE_REVIEW, key: Some(key.to_owned()), chat: None }
+}
+
+fn page(page: i32) -> Target {
+    Target { page, key: None, chat: None }
+}
+
+/// Where the window is asked to go (the supervisor writes it on a click; the window takes it).
+fn request_path(store: &Path) -> PathBuf {
+    store.join("open-request.json")
+}
+
+/// The window's side: the pending request, if any (taken, so it is acted on once).
+pub fn take_open_request(store: &Path) -> Option<Target> {
+    let path = request_path(store);
+    let bytes = fs::read(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// What the notifier looks at, at one moment.
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Snapshot {
@@ -35,8 +69,8 @@ fn short(text: &str, length: usize) -> String {
     if line.chars().count() > length { format!("{}…", line.chars().take(length).collect::<String>()) } else { line.to_owned() }
 }
 
-/// The notifications for what changed between two snapshots: (title, body).
-pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String)> {
+/// The notifications for what changed between two snapshots: (title, body, what a click opens).
+pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target)> {
     let mut out = Vec::new();
     for (key, (state, title, reason)) in &now.jobs {
         let was = before.jobs.get(key).map(|(state, ..)| state.as_str());
@@ -44,35 +78,37 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String)> {
             continue;
         }
         match state.as_str() {
-            "waiting_review" => out.push(("Job ready for review".to_owned(), short(title, 120))),
-            "failed" => out.push(("Job failed".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)))),
-            "blocked" => out.push(("Job blocked".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)))),
+            "waiting_review" => out.push(("Job ready for review".to_owned(), short(title, 120), job(key))),
+            "failed" => out.push(("Job failed".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key))),
+            "blocked" => out.push(("Job blocked".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key))),
             _ => {}
         }
     }
     for (id, (answering, title)) in &now.chats {
         if !answering && before.chats.get(id).is_some_and(|(was, _)| *was) {
-            out.push(("Answer ready".to_owned(), format!("Chat: {}", short(title, 120))));
+            let target = Target { page: crate::backend::PAGE_CHAT, key: None, chat: Some(id.clone()) };
+            out.push(("Answer ready".to_owned(), format!("Chat: {}", short(title, 120)), target));
         }
     }
     for (id, question) in &now.questions {
         if !before.questions.contains_key(id) {
-            out.push(("A model asks you".to_owned(), short(question, 200)));
+            // The window shows waiting questions by itself: opening it is enough.
+            out.push(("A model asks you".to_owned(), short(question, 200), page(crate::backend::PAGE_CHAT)));
         }
     }
     for (id, name) in &now.approvals {
         if !before.approvals.contains_key(id) {
-            out.push(("Command waiting for your approval".to_owned(), short(name, 120)));
+            out.push(("Command waiting for your approval".to_owned(), short(name, 120), page(2)));
         }
     }
     for (id, setting) in &now.requests {
         if !before.requests.contains_key(id) {
-            out.push((format!("A model asks to switch on {setting}"), "Answer in AssCode's Settings question.".to_owned()));
+            out.push((format!("A model asks to switch on {setting}"), "Click to answer in AssCode.".to_owned(), page(crate::backend::PAGE_CHAT)));
         }
     }
     for (id, (command, status)) in &now.finished_jobs {
         if !before.finished_jobs.contains_key(id) {
-            out.push((format!("Background job finished ({status})"), short(command, 120)));
+            out.push((format!("Background job finished ({status})"), short(command, 120), page(crate::backend::PAGE_CHAT)));
         }
     }
     out
@@ -125,8 +161,9 @@ pub fn snapshot(store: &Path) -> Snapshot {
     now
 }
 
-/// One desktop notification: a 10-second popup that stays in the history (not transient), under AssCode's name.
-pub fn send(title: &str, body: &str) -> anyhow::Result<()> {
+/// One desktop notification: a 10-second popup that stays in the history (not transient), under AssCode's name;
+/// clicking it ("default" action) opens AssCode. Returns the notification's id.
+pub fn send(title: &str, body: &str) -> anyhow::Result<u32> {
     use gtk::{gio, glib};
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
     let hints = glib::VariantDict::new(None);
@@ -137,11 +174,11 @@ pub fn send(title: &str, body: &str) -> anyhow::Result<()> {
         "org.asscode.Desktop".to_variant(),
         title.to_variant(),
         body.to_variant(),
-        Vec::<String>::new().to_variant(),
+        vec!["default".to_owned(), "Open in AssCode".to_owned()].to_variant(),
         hints.end(),
         POPUP_MS.to_variant(),
     ]);
-    bus.call_sync(
+    let reply = bus.call_sync(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications",
@@ -152,7 +189,26 @@ pub fn send(title: &str, body: &str) -> anyhow::Result<()> {
         5000,
         gio::Cancellable::NONE,
     )?;
-    Ok(())
+    reply.get::<(u32,)>().map(|(id,)| id).ok_or_else(|| anyhow::anyhow!("unexpected reply from the notification service"))
+}
+
+/// A click: tell the window where to go, then open AssCode (an open window comes to the front; otherwise it starts).
+/// `token` is the desktop's activation token for this click, which lets the window take focus on Wayland.
+fn open(store: &Path, target: &Target, token: Option<&str>) {
+    use gtk::gio::{self, prelude::*};
+    if let Ok(bytes) = serde_json::to_vec(target) {
+        let temporary = store.join("open-request.json.new");
+        if fs::write(&temporary, bytes).is_ok() {
+            let _ = fs::rename(&temporary, request_path(store));
+        }
+    }
+    let Some(app) = gio::DesktopAppInfo::new("org.asscode.Desktop.desktop") else { return };
+    let context = gio::AppLaunchContext::new();
+    if let Some(token) = token {
+        context.setenv("XDG_ACTIVATION_TOKEN", token);
+        context.setenv("DESKTOP_STARTUP_ID", token);
+    }
+    let _ = app.launch(&[], Some(&context));
 }
 
 /// The owner's own store (notifications are for it; test stores stay quiet unless ASSCODE_NOTIFY=1).
@@ -170,20 +226,73 @@ fn is_owners_store(store: &Path) -> bool {
     }
 }
 
-/// Watch the store every 2 seconds and announce what changed.
+/// Watch the store every 2 seconds and announce what changed; a click on a notification opens what it is about.
+/// Runs its own GLib main loop (in this thread), which delivers the clicks.
 pub fn watch(store: PathBuf) {
+    use gtk::{gio, glib};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
     if !is_owners_store(&store) {
         return;
     }
-    let mut before = snapshot(&store);
-    loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let now = snapshot(&store);
-        for (title, body) in changes(&before, &now).into_iter().take(5) {
-            let _ = send(&title, &body);
-        }
-        before = now;
-    }
+    let context = glib::MainContext::new();
+    let _ = context.with_thread_default(|| {
+        let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+        let targets: Rc<RefCell<HashMap<u32, Target>>> = Rc::default();
+        let tokens: Rc<RefCell<HashMap<u32, String>>> = Rc::default();
+        // The desktop sends the click's activation token just before the click itself.
+        let token_sink = Rc::clone(&tokens);
+        let _tokens = bus.subscribe_to_signal(
+            Some("org.freedesktop.Notifications"),
+            Some("org.freedesktop.Notifications"),
+            Some("ActivationToken"),
+            Some("/org/freedesktop/Notifications"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |signal| {
+                if let Some((id, token)) = signal.parameters.get::<(u32, String)>() {
+                    token_sink.borrow_mut().insert(id, token);
+                }
+            },
+        );
+        let clicked = Rc::clone(&targets);
+        let click_store = store.clone();
+        let click_tokens = Rc::clone(&tokens);
+        let _clicks = bus.subscribe_to_signal(
+            Some("org.freedesktop.Notifications"),
+            Some("org.freedesktop.Notifications"),
+            Some("ActionInvoked"),
+            Some("/org/freedesktop/Notifications"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |signal| {
+                let Some((id, action)) = signal.parameters.get::<(u32, String)>() else { return };
+                if action != "default" {
+                    return;
+                }
+                if let Some(target) = clicked.borrow_mut().remove(&id) {
+                    let token = click_tokens.borrow_mut().remove(&id);
+                    open(&click_store, &target, token.as_deref());
+                }
+            },
+        );
+        let before = RefCell::new(snapshot(&store));
+        let _source = glib::timeout_add_local(Duration::from_secs(2), move || {
+            let now = snapshot(&store);
+            for (title, body, target) in changes(&before.borrow(), &now).into_iter().take(5) {
+                if let Ok(id) = send(&title, &body) {
+                    let mut targets = targets.borrow_mut();
+                    // Notifications closed long ago are not clicked any more: keep the map small.
+                    if targets.len() > 200 {
+                        targets.clear();
+                    }
+                    targets.insert(id, target);
+                }
+            }
+            *before.borrow_mut() = now;
+            glib::ControlFlow::Continue
+        });
+        glib::MainLoop::new(Some(&glib::MainContext::ref_thread_default()), false).run();
+    });
 }
 
 #[cfg(test)]
@@ -207,12 +316,16 @@ mod tests {
         now.requests.insert("r1".into(), "network".into());
         now.finished_jobs.insert("b1".into(), ("blender -b scene.blend".into(), "exit 0".into()));
         let said = changes(&before, &now);
-        let titles: Vec<&str> = said.iter().map(|(title, _)| title.as_str()).collect();
+        let titles: Vec<&str> = said.iter().map(|(title, ..)| title.as_str()).collect();
         assert_eq!(titles, vec![
             "Job ready for review", "Job failed", "Answer ready", "A model asks you", "Command waiting for your approval",
             "A model asks to switch on network", "Background job finished (exit 0)",
         ]);
         assert!(said[1].1.contains("time budget") && said[3].1 == "Which colour?");
+        // A click opens the thing: the job in Review, the chat, the Approvals page.
+        assert_eq!(said[0].2, Target { page: crate::backend::PAGE_REVIEW, key: Some("j1".into()), chat: None });
+        assert_eq!(said[2].2.chat.as_deref(), Some("c1"));
+        assert_eq!(said[4].2.page, 2);
         assert!(!titles.iter().any(|title| title.contains("Old")), "what was already there stays quiet");
     }
 }

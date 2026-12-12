@@ -523,6 +523,16 @@ fn desktop_commits_real_operator_actions() {
     // The rest of the app uses the managed policy (the policy it had moved over on start).
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(store.join("desktop-settings.json")).unwrap()).unwrap();
     assert_eq!(settings["policy"].as_str(), places.policy.to_str());
+    // A click on a notification: the supervisor leaves a request in the store; the window goes there by itself.
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    fs::write(store.join("open-request.json"), r#"{"page":2}"#).unwrap();
+    wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-2").is_active() && !store.join("open-request.json").exists());
+    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": earlier.id})).unwrap()).unwrap();
+    wait_for(|| {
+        let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer();
+        widget::<gtk::ToggleButton>(&root, "nav-8").is_active()
+            && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("Earlier question about wombats")
+    });
     // The logo button folds the side panel away and brings it back; the choice is remembered.
     let toggle = widget::<gtk::Button>(&root, "toggle-side-panel");
     widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
