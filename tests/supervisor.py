@@ -277,7 +277,9 @@ if __name__ == "__main__":
                 mock.shutdown()
                 thread.join()
     else:
-        binary = Path(__file__).resolve().parents[1] / "target/debug/asscode"
+        binary = Path(os.environ.get(
+            "ASSCODE_TEST_BINARY", Path(__file__).resolve().parents[1] / "target/debug/asscode",
+        )).resolve(strict=True)
         wrapper = Path.home() / ".config/agent-rules/bin/intern"
         ledger = Path.home() / ".config/agent-rules/bin/handoff"
         with tempfile.TemporaryDirectory(prefix="asscode-", dir="/tmp/opencode") as temp:

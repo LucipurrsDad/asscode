@@ -13,3 +13,8 @@
 
 - A native queue task declared as `gameplay` cannot be admitted without an explicit contract. Finishing its implementation steps leaves it blocked until a trusted bundle passes all six gates. Approval rechecks the bundle against the current clean Git revision.
 - The supervisor integration test verified that implementation success, a forced resume, a bundle missing runtime verification, and an approval after the workspace changed all fail to advance the task. A complete synthetic bundle on the correct revision reaches review, where an explicit operator approval is still required.
+
+### User-level CLI installation
+
+- `scripts/install.sh` built and staged the locked `0.1.0` release CLI. All six integration invocations passed against that installed executable: kernel policy, gameplay gates, OpenCode policy hooks, forced recovery and evidence forgery, supervisor, and conversation transfer.
+- Installed to `/home/gamer/.local/bin/asscode` and verified command lookup, version, and byte-for-byte equality with the staged executable. This installs the CLI only; it is not an AUR or desktop release.

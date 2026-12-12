@@ -17,6 +17,14 @@ python3 tests/opencode_transfer.py
 
 Native build requirements: Rust, system SQLite, Git, Python 3 and Bubblewrap with unprivileged user namespaces enabled. The compatibility tests also use OpenCode **2.5.0** and Python Pillow. On the owner's machine `tests/supervisor.py` also tests the installed handoff and intern guards in isolation. No test reaches an external model provider.
 
+## Install the CLI
+
+From this checkout, run `./scripts/install.sh` and then `asscode --version`.
+The installer uses the locked Rust dependencies and defaults to `~/.local/bin`;
+keep that directory on your `PATH`. Pass another install root as the first
+argument to stage a separate installation. Use `ASSCODE_TEST_BINARY` with the
+integration tests above to test a staged or installed executable.
+
 ## What runs today
 
 - Run operator-registered commands in a Linux namespace with read-only snapshots of selected files, private bounded scratch, and socket syscalls denied. A command requiring approval consumes one decision bound to the exact policy revision and command. Sandbox commands do not mutate the host, even after approval.

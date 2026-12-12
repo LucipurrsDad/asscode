@@ -7,3 +7,5 @@
 **Resume:** work from the native supervisor and typed evidence contracts. Add the durable standalone coding run and its provider boundary. For gameplay phase testing, the trusted Unreal collector must assemble the six independent receipts from the real production build and gameplay.
 
 The native queue now wires the six gameplay gates into review and approval. The official repository is private at `LucipurrsDad/asscode`. Hosted GitHub Actions are disabled while included-only execution is unverified; the workflow and reproduction commands are committed.
+
+The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full local integration suite passed against the identical staged install. No service was started.

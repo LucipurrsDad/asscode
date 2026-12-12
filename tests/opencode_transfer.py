@@ -230,7 +230,9 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--inside"]:
         isolated()
     else:
-        binary = Path(__file__).resolve().parents[1] / "target/debug/asscode"
+        binary = Path(os.environ.get(
+            "ASSCODE_TEST_BINARY", Path(__file__).resolve().parents[1] / "target/debug/asscode",
+        )).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="agentforge-", dir="/tmp/opencode") as temp:
             script = Path(temp) / "probe.py"
             shutil.copyfile(__file__, script)

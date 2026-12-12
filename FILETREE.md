@@ -13,5 +13,6 @@ asscode/
 │   └── asscode-store/         # SQLite handoffs, sessions and command approvals
 ├── docs/                      # Purpose, architecture, policy, providers
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
+├── scripts/install.sh         # Locked per-user CLI installer
 └── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions
 ```

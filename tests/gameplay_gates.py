@@ -3,12 +3,15 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 
-BINARY = Path(__file__).resolve().parents[1] / "target/debug/asscode"
+BINARY = Path(os.environ.get(
+    "ASSCODE_TEST_BINARY", Path(__file__).resolve().parents[1] / "target/debug/asscode",
+)).resolve(strict=True)
 GATES = ("implementation", "compilation", "integration", "activation", "runtime", "regression")
 
 

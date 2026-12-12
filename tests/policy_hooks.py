@@ -554,7 +554,9 @@ if __name__ == "__main__":
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                 "--dev", "/dev", "--proc", "/proc", "--bind", temp, "/work", "--tmpfs", "/tmp",
-                "--ro-bind", str(root / "target/debug/asscode"), "/asscode",
+                "--ro-bind", str(Path(os.environ.get(
+                    "ASSCODE_TEST_BINARY", root / "target/debug/asscode",
+                )).resolve(strict=True)), "/asscode",
                 "--setenv", "HOME", "/work", "--setenv", "PATH", "/usr/bin",
                 "--chdir", "/work", "/usr/bin/python3", "/work/test.py", "--inside", *sys.argv[1:],
             ], timeout=240)

@@ -6,7 +6,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-BINARY = Path(__file__).resolve().parents[1] / "target/debug/asscode"
+BINARY = Path(os.environ.get(
+    "ASSCODE_TEST_BINARY", Path(__file__).resolve().parents[1] / "target/debug/asscode",
+)).resolve(strict=True)
 
 
 def invoke(*args, code=0):
