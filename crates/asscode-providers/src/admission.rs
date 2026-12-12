@@ -30,8 +30,13 @@ pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result
         return Ok(());
     };
     let state: Value = serde_json::from_slice(&fs::read(&path)?).context("unreadable Usage Meter state")?;
-    let tools = state["ai"]["limits"]["tools"].as_array().context("the Usage Meter has no plan-limit readings")?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs_f64();
+    admit_reading(&state, now, config.min_remaining_percent, provider, model)
+}
+
+/// The admission verdict for one Usage Meter reading.
+fn admit_reading(state: &Value, now: f64, min_remaining_percent: f64, provider: Provider, model: Option<&str>) -> Result<()> {
+    let tools = state["ai"]["limits"]["tools"].as_array().context("the Usage Meter has no plan-limit readings")?;
     let key = match provider {
         Provider::Claude => "claude",
         Provider::OpenAi => "codex",
@@ -41,7 +46,7 @@ pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result
         .iter()
         .find(|tool| tool["key"] == key)
         .with_context(|| format!("the Usage Meter has no {} plan-limit reading; nothing was sent", provider.label()))?;
-    check(entry, provider.label(), now, config.min_remaining_percent)?;
+    check(entry, provider.label(), now, min_remaining_percent)?;
     if provider == Provider::Claude {
         match entry["credits_enabled"].as_bool() {
             Some(false) => {}
@@ -53,7 +58,7 @@ pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result
         for scoped in tools.iter().filter(|tool| tool["key"].as_str().is_some_and(|key| key.starts_with("claude_"))) {
             let name = scoped["key"].as_str().unwrap_or_default().trim_start_matches("claude_");
             if model.contains(name) {
-                check(scoped, scoped["name"].as_str().unwrap_or(name), now, config.min_remaining_percent)?;
+                check(scoped, scoped["name"].as_str().unwrap_or(name), now, min_remaining_percent)?;
             }
         }
     } else if let Some(reached) = entry["reached"].as_str() {
@@ -95,6 +100,30 @@ mod tests {
     fn pretend_tool_calls_are_recognised() {
         assert!(crate::pretend_tool_calls("I'll look.\n<invoke name=\"Bash\">\n<parameter name=\"command\">ls</parameter>"));
         assert!(!crate::pretend_tool_calls("Summary\n- plan the suite\n- run step 0 first"));
+    }
+
+    #[test]
+    fn a_model_with_its_own_limit_is_refused_only_when_that_limit_is_used_up() {
+        let now = 10_000.0;
+        let state = json!({"ai":{"limits":{"tools":[
+            entry(now - 60.0, 70.0),
+            {"key":"claude_fable","name":"Claude Fable","updated":now - 60.0,"windows":[{"label":"Week","remaining":0.0}]}]}}});
+        let fable = admit_reading(&state, now, 5.0, Provider::Claude, Some("fable")).unwrap_err().to_string();
+        assert!(fable.contains("Claude Fable") && fable.contains("0.0% left"), "{fable}");
+        assert!(admit_reading(&state, now, 5.0, Provider::Claude, Some("claude-fable-5-2")).is_err());
+        for other in [Some("opus"), Some("sonnet"), None] {
+            assert!(admit_reading(&state, now, 5.0, Provider::Claude, other).is_ok(), "{other:?}");
+        }
+    }
+
+    /// The owner's live Usage Meter reading (prints the verdicts; nothing is sent anywhere).
+    #[test]
+    #[ignore = "reads the owner's live Usage Meter state"]
+    fn live_verdicts() {
+        for model in [None, Some("fable"), Some("opus"), Some("sonnet"), Some("haiku")] {
+            let verdict = admit(&Config::load().unwrap(), Provider::Claude, model);
+            eprintln!("LIVE {model:?}: {}", verdict.map(|()| "admitted".to_owned()).unwrap_or_else(|error| format!("{error:#}")));
+        }
     }
 
     #[test]
