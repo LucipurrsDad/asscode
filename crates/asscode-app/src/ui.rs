@@ -250,6 +250,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let refresh = gtk::Button::with_label("Refresh");
     refresh.set_widget_name("refresh");
     titlebar.pack_end(&refresh);
+    // The AssCode logo, as a framed button: folds the side panel away for more room and brings it back.
+    let side_toggle = gtk::Button::new();
+    side_toggle.set_widget_name("toggle-side-panel");
+    side_toggle.add_css_class("logo-button");
+    let toggle_logo = gtk::Image::from_icon_name(APP_ID);
+    toggle_logo.set_pixel_size(22);
+    side_toggle.set_child(Some(&toggle_logo));
+    titlebar.pack_start(&side_toggle);
     win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
     let supported = glass::supported(&display);
@@ -264,9 +272,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     margins(&side, 14);
     sidebar.append(&side);
     let identity = horizontal(8);
-    let logo = gtk::Image::from_icon_name(APP_ID);
-    logo.set_pixel_size(25);
-    identity.append(&logo);
     identity.append(&label("AssCode", "detail-title"));
     side.append(&identity);
     side.append(&label("LOCAL WORKSPACE", "eyebrow"));
@@ -304,6 +309,37 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     provider_summary.set_widget_name("provider-summary");
     side.append(&provider_summary);
     shell.append(&sidebar);
+    {
+        let show = {
+            let sidebar = sidebar.clone();
+            let side_toggle = side_toggle.clone();
+            move |hidden: bool| {
+                sidebar.set_visible(!hidden);
+                side_toggle.set_tooltip_text(Some(if hidden { "Show the side panel (F9)" } else { "Hide the side panel for more room (F9)" }));
+                side_toggle.update_property(&[gtk::accessible::Property::Label(if hidden { "Show the side panel" } else { "Hide the side panel" })]);
+            }
+        };
+        show(appearance.borrow().side_panel_hidden);
+        let appearance = Rc::clone(&appearance);
+        let store = store.clone();
+        side_toggle.connect_clicked(move |_| {
+            let hidden = !appearance.borrow().side_panel_hidden;
+            appearance.borrow_mut().side_panel_hidden = hidden;
+            show(hidden);
+            let _ = appearance.borrow().save(&store);
+        });
+        let keys = gtk::ShortcutController::new();
+        keys.set_scope(gtk::ShortcutScope::Global);
+        let target = side_toggle.clone();
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("F9"),
+            Some(gtk::CallbackAction::new(move |_, _| {
+                target.emit_clicked();
+                glib::Propagation::Stop
+            })),
+        ));
+        win.add_controller(keys);
+    }
 
     let content = vertical(10);
     content.set_hexpand(true);

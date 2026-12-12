@@ -125,6 +125,9 @@ read, listed, searched or visible in bash). Files that look like secrets
 `.ssh`, `.gnupg`, keyrings, `.aws`) are hidden in every workspace automatically;
 a policy can let one through with `secrets_allowed = ["path"]`.
 
+**More room.** The AssCode logo button at the top left (or F9) folds the side
+panel away and brings it back; the window remembers it.
+
 **Pages.** *Work queue* lists active work only (queued, starting, running).
 *Review* holds what needs you: answers waiting for approval, and blocked,
 paused or failed tasks. *History* keeps approved, archived and cancelled tasks.

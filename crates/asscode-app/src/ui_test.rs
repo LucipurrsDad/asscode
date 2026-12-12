@@ -485,6 +485,27 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| question_window().is_none());
     let answer = asscode_store::questions::take_answer(&store, &id).unwrap();
     assert_eq!(answer.chosen, vec!["Autosave".to_string()]);
+    // The logo button folds the side panel away and brings it back; the choice is remembered.
+    let toggle = widget::<gtk::Button>(&root, "toggle-side-panel");
+    widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
+    wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
+    toggle.emit_clicked();
+    wait_for(|| !widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
+    assert!(Appearance::load(&store).unwrap().side_panel_hidden);
+    assert_eq!(toggle.tooltip_text().unwrap().as_str(), "Show the side panel (F9)");
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_FOLDED") {
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &app_window, &path).is_ok());
+    }
+    toggle.emit_clicked();
+    wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
+    assert!(!Appearance::load(&store).unwrap().side_panel_hidden);
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_UNFOLDED") {
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &app_window, &path).is_ok());
+    }
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());
 }

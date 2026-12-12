@@ -138,6 +138,8 @@ pub struct Appearance {
     pub opacity: f64,
     pub contrast: u32,
     pub glass: bool,
+    /// The side panel is folded away (logo button in the title bar, or F9).
+    pub side_panel_hidden: bool,
 }
 
 impl Default for Appearance {
@@ -147,6 +149,7 @@ impl Default for Appearance {
             opacity: 72.0,
             contrast: 0,
             glass: true,
+            side_panel_hidden: false,
         }
     }
 }
@@ -286,6 +289,7 @@ window.asscode {{
 .asscode button:hover {{ border-color: alpha({accent}, 0.74); }}
 .asscode entry:focus-visible, .asscode button:focus-visible {{ outline: 2px solid {accent}; outline-offset: -2px; }}
 .asscode button:disabled {{ opacity: 0.45; }}
+.asscode button.logo-button {{ padding: 3px 7px; min-height: 0; border: 1px solid alpha({edge}, 0.55); }}
 .asscode popover > contents {{ color: {ink}; background: {surface}; border: 1px solid alpha({edge}, 0.50); }}
 .asscode textview text selection, .asscode entry selection {{ background: alpha({accent}, 0.35); color: {ink}; }}
 .asscode dropdown arrow {{ -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); min-width: 16px; min-height: 16px; color: {ink}; opacity: 0.85; }}
