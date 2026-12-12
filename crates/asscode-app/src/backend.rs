@@ -629,6 +629,8 @@ impl Backend {
                 for change in &changes {
                     let state = if change.undone {
                         " (undone)"
+                    } else if change.checkpoint.deleted {
+                        " (deleted)"
                     } else if change.checkpoint.existed {
                         ""
                     } else {

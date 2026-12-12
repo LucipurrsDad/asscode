@@ -78,9 +78,10 @@ See [provider setup](docs/providers.md) for admission (quota checks) and
 
 ## Tools (MCP, stdio)
 
-With **Let it use AssCode tools** ticked, the model works in the workspace of the policy you opened: read, list
-and write files (never protected paths) and run the policy's registered commands in the sandbox; commands marked
-approval-required wait for you on the Approvals page. The CLIs' own tools stay off. Nothing is offered until it
+With **Let it use AssCode tools** ticked, the model works in the workspace of the policy you opened: read, find,
+search, write and edit files (never protected paths), run any bash command line in a sandboxed copy of the
+workspace (no network; its file changes come back for review), and run the policy's registered commands; commands
+marked approval-required wait for you on the Approvals page. Every file change is shown as a diff and can be undone. The CLIs' own tools stay off. Nothing is offered until it
 has passed `asscode qualify` for this exact build and this exact CLI version; after updating `claude` or `codex`,
 run `asscode qualify` again. Details: [docs/tools.md](docs/tools.md).
 

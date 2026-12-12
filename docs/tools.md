@@ -9,11 +9,20 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 
 | Tool | Does | Never |
 | --- | --- | --- |
-| `read_file` | reads a UTF-8 file in the policy workspace (256 KiB cap) | follows a path or symlink outside the workspace |
+| `read_file` | reads a UTF-8 file in the policy workspace (256 KiB cap) | follows a path or symlink outside the workspace; reads a hard-linked file |
 | `list_dir` | lists a workspace folder | leaves the workspace |
+| `find_files` | finds files by glob (`**/*.rs`) | lists symlinks; accepts `..` or absolute globs |
+| `search_files` | regex search with path:line results (200 cap), optional glob | follows symlinks; reads hard-linked or binary files |
 | `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected path, through a symlink, or a hard-linked file |
+| `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
+| `bash` | any command line, in a sandboxed copy of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network; home folder; protected or hard-linked files (hidden); symlinks back into the workspace; git-ignored build output back into the workspace; files changed meanwhile |
 | `list_commands` | lists the policy's registered commands | |
-| `run_command` | runs a registered command by name in the bwrap sandbox | runs an arbitrary command line; runs an approval-required command before the owner allows it once |
+| `run_command` | runs a registered command by name in the sandbox | runs an approval-required command before the owner allows it once |
+
+`bash` copies the workspace with the OS's `cp -a --reflink=auto` (instant on btrfs), runs `/usr/bin/bash -c` in
+bwrap (no network namespace route plus a seccomp socket filter, read-only `/usr`, private `/tmp`, no home, all
+capabilities dropped), then compares the copy with the workspace as it was when the command started. Git-ignored
+paths are decided by `git check-ignore` on the owner's real repository, never on the model's copy.
 
 Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the desktop task view).
 
@@ -31,7 +40,7 @@ TASK` prints the diffs.
 `asscode qualify` (the installer runs `--tools-only` automatically) writes
 `~/.local/share/asscode/qualification.json`:
 
-1. **Tool conformance** (35 cases): this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
+1. **Tool conformance** (69 cases): this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
    client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
    registered commands. 30 cases (traversal, absolute paths, symlinks, hard links, size caps, protected paths,
    failing commands report their real exit status, approval wait/allow/replay/reuse, unknown tools, a server limited

@@ -30,10 +30,18 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 5] = ["read_file", "list_dir", "write_file", "list_commands", "run_command"];
+pub const TOOLS: [&str; 9] = [
+    "read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands",
+    "run_command",
+];
 const READ_LIMIT: u64 = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
 const LIST_LIMIT: usize = 500;
+const SEARCH_LIMIT: usize = 200;
+const SEARCH_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const WALK_LIMIT: usize = 200_000;
+const BASH_CHANGE_LIMIT: usize = 500;
+const BASH_FILE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Written by the provider runner for one job, read by `asscode _mcp CONFIG`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -91,6 +99,53 @@ pub struct CommandArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditArgs {
+    #[schemars(description = "Path relative to the workspace root (\"..\" is not allowed)")]
+    pub path: String,
+    #[schemars(description = "Exact text to replace, copied from the file (include enough lines to be unique)")]
+    pub old_text: String,
+    #[schemars(description = "Replacement text")]
+    pub new_text: String,
+    #[schemars(description = "Replace every occurrence instead of requiring exactly one")]
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    #[schemars(description = "Regular expression to look for, line by line")]
+    pub pattern: String,
+    #[schemars(description = "Optional glob limiting the files searched, e.g. \"src/**/*.rs\"")]
+    pub glob: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindArgs {
+    #[schemars(description = "Glob relative to the workspace root, e.g. \"**/*.rs\"")]
+    pub glob: String,
+}
+
+/// A glob over workspace-relative paths; absolute paths and ".." are refused.
+fn compile_glob(pattern: &str) -> std::result::Result<globset::GlobMatcher, String> {
+    if pattern.is_empty() || pattern.len() > 500 || pattern.starts_with('/') || pattern.split('/').any(|part| part == "..") {
+        return Err("give a workspace-relative glob without \"..\"".into());
+    }
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| format!("invalid glob: {error}"))
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BashArgs {
+    #[schemars(description = "The bash command line to run in the workspace (as with bash -c)")]
+    pub command: String,
+    #[schemars(description = "Time limit in seconds (default 120, at most 1800)")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct NoArgs {}
 
 fn ok(text: impl Into<String>) -> Result<CallToolResult, McpError> {
@@ -130,6 +185,354 @@ impl AssCodeTools {
         })
     }
 
+    /// Audit a call and turn its outcome into a tool result.
+    fn finish(&self, tool: &str, args: Value, result: std::result::Result<String, String>) -> Result<CallToolResult, McpError> {
+        match result {
+            Ok(text) => {
+                let summary = if text.len() > 200 { format!("{} bytes of output", text.len()) } else { text.clone() };
+                self.record(tool, args, "ok", &summary);
+                ok(text)
+            }
+            Err(reason) => {
+                self.record(tool, args, "refused", &reason);
+                refused(reason)
+            }
+        }
+    }
+
+    /// The one safe way to change a file: workspace-only, never protected paths, symlinks or hard-linked files;
+    /// the checkpoint is saved first (or nothing is written); atomic replace keeping the file's permissions.
+    /// `make` gets the current bytes (None if the file does not exist) and returns the new bytes.
+    fn store_checked(
+        &self,
+        path: &str,
+        make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
+    ) -> std::result::Result<(String, usize, u32), String> {
+        self.store_checked_up_to(path, make, WRITE_LIMIT)
+    }
+
+    fn store_checked_up_to(
+        &self,
+        path: &str,
+        make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
+        limit: usize,
+    ) -> std::result::Result<(String, usize, u32), String> {
+        let relative = self.relative(path)?;
+        if relative.as_os_str().is_empty() {
+            return Err("name a file".into());
+        }
+        if self.protected(&relative) {
+            return Err("that path is protected by the operator policy".into());
+        }
+        let full = self.workspace().join(&relative);
+        let parent = full.parent().ok_or("invalid path")?;
+        let real_parent = parent.canonicalize().map_err(|_| "the folder does not exist in the workspace".to_string())?;
+        if !real_parent.starts_with(self.workspace()) {
+            return Err("that path leads outside the workspace".into());
+        }
+        let target = real_parent.join(full.file_name().ok_or("invalid path")?);
+        let target_relative = target.strip_prefix(self.workspace()).map_err(|_| "invalid path")?.to_path_buf();
+        if self.protected(&target_relative) {
+            return Err("that path is protected by the operator policy".into());
+        }
+        let mut before = None;
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to write through a symbolic link".into());
+            }
+            if !meta.is_file() {
+                return Err("not a regular file".into());
+            }
+            if meta.nlink() > 1 {
+                return Err("refusing to write a file with more than one hard link".into());
+            }
+            let mut bytes = Vec::new();
+            File::open(&target)
+                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .map_err(|error| format!("cannot read the current file to keep an undo copy: {error}"))?;
+            before = Some((bytes, meta.mode()));
+        }
+        let after = make(before.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
+        if after.len() > limit {
+            return Err(format!("content is larger than {} MiB", limit / (1024 * 1024)));
+        }
+        // No write without a way back: the checkpoint must be on disk first.
+        let seq = changes::record(&self.state.undo, &target_relative, before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)), &after)
+            .map_err(|error| format!("could not save an undo checkpoint, so nothing was written: {error}"))?;
+        let mode = before.as_ref().map_or(0o644, |(_, mode)| mode & 0o777);
+        let temporary = real_parent.join(format!(".asscode-write-{}", std::process::id()));
+        let _ = fs::remove_file(&temporary);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        file.write_all(&after).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
+        fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, &target).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            error.to_string()
+        })?;
+        Ok((target_relative.display().to_string(), after.len(), seq))
+    }
+
+    /// Every regular file in the workspace as (relative path, full path): symlinks are never followed, `.git` is
+    /// skipped, and the walk stops after a bounded number of entries.
+    fn walk(&self) -> std::result::Result<Vec<(String, PathBuf)>, String> {
+        walk_root(self.workspace())
+    }
+
+    /// The bash tool's work: copy, run, compare, apply. Returns the report and whether the command succeeded.
+    fn run_bash(&self, args: &BashArgs) -> std::result::Result<(String, bool), String> {
+        if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
+            return Err("give a command line of at most 64 KiB".into());
+        }
+        let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
+        let ws = self.workspace().to_path_buf();
+        // Baseline of the real workspace: what each file held when the command started.
+        let baseline: std::collections::HashMap<String, String> = self
+            .walk()?
+            .into_iter()
+            .filter(|(relative, _)| !self.protected(Path::new(relative)))
+            .filter_map(|(relative, path)| Some((relative, changes::sha(&fs::read(path).ok()?))))
+            .collect();
+        // A private copy through the OS: reflinks on btrfs/XFS make it instant and free; elsewhere a real copy.
+        let scratch_base = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
+        let scratch = tempfile::Builder::new().prefix("bash.").tempdir_in(&scratch_base).map_err(|error| error.to_string())?;
+        let copy = scratch.path().join("ws");
+        fs::create_dir(&copy).map_err(|error| error.to_string())?;
+        let status = std::process::Command::new("/usr/bin/cp")
+            .args(["-a", "--reflink=auto", "--no-target-directory", "--"])
+            .arg(&ws)
+            .arg(&copy)
+            .env_clear()
+            .status()
+            .map_err(|error| format!("could not copy the workspace: {error}"))?;
+        if !status.success() {
+            return Err("could not copy the workspace for the sandbox".into());
+        }
+        // Hard-linked files can share contents with protected files or files outside the workspace: left out.
+        let mut hidden_links = 0;
+        for (relative, path) in walk_root(&ws)? {
+            if fs::metadata(&path).is_ok_and(|meta| meta.nlink() > 1) {
+                fs::remove_file(copy.join(&relative)).map_err(|error| format!("could not hide a hard-linked file: {error}"))?;
+                hidden_links += 1;
+            }
+        }
+        let mut hidden_protected = Vec::new();
+        for protected in &self.state.profile.protected {
+            let relative = protected.strip_prefix(&ws).unwrap_or(protected);
+            let hidden = copy.join(relative);
+            if hidden.starts_with(&copy) && fs::symlink_metadata(&hidden).is_ok() {
+                hidden_protected.push(relative.display().to_string());
+                let removed = if hidden.is_dir() { fs::remove_dir_all(&hidden) } else { fs::remove_file(&hidden) };
+                removed.map_err(|error| format!("could not hide a protected path from the sandbox: {error}"))?;
+            }
+        }
+        let output = asscode_sandbox::run_shell(&copy, &args.command, timeout).map_err(|error| format!("the sandbox refused to run it: {error}"))?;
+        // Compare the copy with the baseline.
+        let after: std::collections::HashMap<String, PathBuf> = walk_root(&copy)?.into_iter().collect();
+        let mut candidates: Vec<(String, Option<PathBuf>)> = Vec::new();
+        for (relative, path) in &after {
+            if self.protected(Path::new(relative)) {
+                candidates.push((relative.clone(), Some(path.clone())));
+                continue;
+            }
+            let Ok(bytes) = fs::read(path) else { continue };
+            if baseline.get(relative) != Some(&changes::sha(&bytes)) {
+                candidates.push((relative.clone(), Some(path.clone())));
+            }
+        }
+        for relative in baseline.keys() {
+            if !after.contains_key(relative) {
+                candidates.push((relative.clone(), None));
+            }
+        }
+        candidates.sort();
+        let ignored = self.git_ignored(candidates.iter().map(|(relative, _)| relative.as_str()));
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        let mut held_back = 0usize;
+        for (relative, source) in candidates {
+            if ignored.contains(&relative) {
+                held_back += 1;
+                continue;
+            }
+            if applied.len() + skipped.len() >= BASH_CHANGE_LIMIT {
+                skipped.push(format!("{relative}: not applied, more than {BASH_CHANGE_LIMIT} changed files in one command"));
+                continue;
+            }
+            // Leave anything the owner (or another tool) changed while the command ran.
+            let now = fs::read(ws.join(&relative)).ok().map(|bytes| changes::sha(&bytes));
+            if now.as_ref() != baseline.get(&relative) {
+                skipped.push(format!("{relative}: not applied, the workspace copy changed while the command ran"));
+                continue;
+            }
+            let result = match source {
+                Some(path) => fs::read(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| self.store_checked_up_to(&relative, |_| Ok(bytes), BASH_FILE_LIMIT))
+                    .map(|(_, bytes, seq)| format!("{} {relative} ({bytes} bytes, checkpoint {seq})", if now.is_some() { "M" } else { "A" })),
+                None => self.delete_checked(&relative).map(|seq| format!("D {relative} (checkpoint {seq})")),
+            };
+            match result {
+                Ok(line) => applied.push(line),
+                Err(reason) => skipped.push(format!("{relative}: not applied, {reason}")),
+            }
+        }
+        // Symlinks, devices and the like are never copied back.
+        let odd = walk_odd(&copy);
+        let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
+        let mut text = format!(
+            "exit status {code}{}\n--- stdout ---\n{}\n--- stderr ---\n{}{}\n",
+            if output.timed_out { " (timed out)" } else { "" },
+            output.stdout,
+            output.stderr,
+            if output.output_truncated { "\n[output truncated]" } else { "" }
+        );
+        text.push_str(&if applied.is_empty() {
+            "--- workspace changes ---\nnone\n".to_owned()
+        } else {
+            format!("--- workspace changes applied (each can be undone) ---\n{}\n", applied.join("\n"))
+        });
+        if !skipped.is_empty() {
+            text.push_str(&format!("--- not applied ---\n{}\n", skipped.join("\n")));
+        }
+        if !hidden_protected.is_empty() {
+            text.push_str(&format!(
+                "(protected paths are hidden in the sandbox and untouched in the real workspace; git status there shows \
+                 them as deleted, which is not a real change: {})\n",
+                hidden_protected.join(", ")
+            ));
+        }
+        if hidden_links > 0 {
+            text.push_str(&format!("({hidden_links} hard-linked file(s) were not visible in the sandbox)\n"));
+        }
+        if held_back > 0 {
+            text.push_str(&format!("({held_back} git-ignored file(s), such as build output, stayed in the sandbox)\n"));
+        }
+        if !odd.is_empty() {
+            text.push_str(&format!("(not copied back: {} symlink(s) or special file(s): {})\n", odd.len(), odd.join(", ")));
+        }
+        Ok((text, !output.timed_out && output.code == Some(0)))
+    }
+
+    /// Paths the real workspace's git would ignore. Runs against the owner's repository, never the sandbox copy
+    /// (a model-controlled .git/config could otherwise run commands on the host).
+    fn git_ignored<'a>(&self, paths: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+        let ws = self.workspace();
+        if !ws.join(".git").exists() {
+            return Default::default();
+        }
+        let input: String = paths.map(|path| format!("{path}\0")).collect();
+        if input.is_empty() {
+            return Default::default();
+        }
+        let child = std::process::Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(ws)
+            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "check-ignore", "--stdin", "-z"])
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", "/nonexistent")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return Default::default() };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let Ok(output) = child.wait_with_output() else { return Default::default() };
+        String::from_utf8_lossy(&output.stdout).split('\0').filter(|path| !path.is_empty()).map(String::from).collect()
+    }
+
+    /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
+    fn delete_checked(&self, path: &str) -> std::result::Result<u32, String> {
+        let relative = self.relative(path)?;
+        if self.protected(&relative) {
+            return Err("that path is protected by the operator policy".into());
+        }
+        let full = self.workspace().join(&relative);
+        let real_parent = full.parent().ok_or("invalid path")?.canonicalize().map_err(|_| "no such folder".to_string())?;
+        if !real_parent.starts_with(self.workspace()) {
+            return Err("that path leads outside the workspace".into());
+        }
+        let target = real_parent.join(full.file_name().ok_or("invalid path")?);
+        let meta = fs::symlink_metadata(&target).map_err(|_| "no such file".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return Err("only a plain file with a single link can be deleted".into());
+        }
+        let bytes = fs::read(&target).map_err(|error| error.to_string())?;
+        let seq = changes::record_delete(&self.state.undo, &relative, (&bytes, meta.mode()))
+            .map_err(|error| format!("could not save an undo checkpoint, so nothing was deleted: {error}"))?;
+        fs::remove_file(&target).map_err(|error| error.to_string())?;
+        Ok(seq)
+    }
+}
+
+/// Symlinks and special files under `root` (relative paths), which bash results never copy back.
+fn walk_odd(root: &Path) -> Vec<String> {
+    let mut odd = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() && !kind.is_symlink() {
+                if entry.file_name() != ".git" {
+                    pending.push(path);
+                }
+            } else if !kind.is_file() && let Ok(relative) = path.strip_prefix(root) {
+                odd.push(relative.display().to_string());
+            }
+            if odd.len() >= 20 {
+                return odd;
+            }
+        }
+    }
+    odd
+}
+
+/// Every regular file under `root` as (relative path, full path): symlinks are never followed, `.git` is skipped,
+/// and the walk stops after a bounded number of entries.
+fn walk_root(root: &Path) -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    {
+        let mut files = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        let mut visited = 0usize;
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > WALK_LIMIT {
+                    return Err(format!("the workspace has more than {WALK_LIMIT} entries; narrow it with a glob on a subfolder"));
+                }
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() {
+                    if entry.file_name() != ".git" {
+                        pending.push(path);
+                    }
+                } else if kind.is_file()
+                    && let Ok(relative) = path.strip_prefix(root)
+                    && let Some(relative) = relative.to_str()
+                {
+                    files.push((relative.to_owned(), path));
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
+impl AssCodeTools {
     pub fn offered(&self) -> Vec<String> {
         self.tool_router.list_all().into_iter().map(|tool| tool.name.into_owned()).collect()
     }
@@ -196,6 +599,10 @@ impl AssCodeTools {
             if !meta.is_file() {
                 return Err("not a file".into());
             }
+            if meta.nlink() > 1 {
+                // A hard link can share its contents with a file anywhere on the disk (outside the workspace).
+                return Err("refusing to read a file with more than one hard link".into());
+            }
             let mut text = String::new();
             File::open(&real)
                 .and_then(|file| file.take(READ_LIMIT).read_to_string(&mut text))
@@ -253,80 +660,131 @@ impl AssCodeTools {
         }
     }
 
-    #[tool(description = "Create or replace a UTF-8 text file in the workspace. Protected paths, symlinks and hard-linked files are refused.")]
+    #[tool(description = "Create or replace a UTF-8 text file in the workspace. Protected paths, symlinks and hard-linked files are refused. Every write can be undone by the owner.")]
     fn write_file(&self, Parameters(args): Parameters<WriteArgs>) -> Result<CallToolResult, McpError> {
+        if args.content.len() > WRITE_LIMIT {
+            return self.finish("write_file", json!({"path": args.path, "bytes": args.content.len()}), Err("content is larger than 1 MiB".into()));
+        }
+        let result = self
+            .store_checked(&args.path, |_| Ok(args.content.clone().into_bytes()))
+            .map(|(path, bytes, seq)| format!("wrote {bytes} bytes to {path} (checkpoint {seq}, can be undone)"));
+        self.finish("write_file", json!({"path": args.path, "bytes": args.content.len()}), result)
+    }
+
+    #[tool(description = "Edit an existing UTF-8 text file: replace an exact piece of text (old_text) with new_text. old_text must occur exactly once unless replace_all is true. Same protections as write_file; every edit can be undone by the owner.")]
+    fn edit_file(&self, Parameters(args): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"path": args.path, "old_bytes": args.old_text.len(), "new_bytes": args.new_text.len(), "replace_all": args.replace_all});
+        if args.old_text.is_empty() {
+            return self.finish("edit_file", log, Err("old_text must not be empty (use write_file to create a file)".into()));
+        }
+        let mut replaced = 0;
+        let result = self
+            .store_checked(&args.path, |before| {
+                let before = before.ok_or("no such file in the workspace (use write_file to create it)")?;
+                let text = std::str::from_utf8(before).map_err(|_| "the file is not UTF-8 text")?;
+                let count = text.matches(args.old_text.as_str()).count();
+                if count == 0 {
+                    return Err("old_text was not found in the file; read it again and copy the text exactly".into());
+                }
+                if count > 1 && !args.replace_all {
+                    return Err(format!("old_text occurs {count} times; add surrounding lines to make it unique, or set replace_all"));
+                }
+                replaced = count;
+                let after = text.replace(args.old_text.as_str(), &args.new_text);
+                if after.len() > WRITE_LIMIT {
+                    return Err("the edited file would be larger than 1 MiB".into());
+                }
+                Ok(after.into_bytes())
+            })
+            .map(|(path, bytes, seq)| format!("replaced {replaced} occurrence(s) in {path}, now {bytes} bytes (checkpoint {seq}, can be undone)"));
+        self.finish("edit_file", log, result)
+    }
+
+    #[tool(description = "Search the workspace's text files for a regular expression (Rust regex syntax). Returns path:line: text for each match (at most 200). Optional glob limits which files are searched, e.g. \"src/**/*.rs\".")]
+    fn search_files(&self, Parameters(args): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"pattern": args.pattern, "glob": args.glob});
         let result = (|| -> std::result::Result<String, String> {
-            let relative = self.relative(&args.path)?;
-            if relative.as_os_str().is_empty() {
-                return Err("name a file".into());
+            if args.pattern.is_empty() || args.pattern.len() > 1000 {
+                return Err("give a pattern of 1 to 1000 characters".into());
             }
-            if self.protected(&relative) {
-                return Err("that path is protected by the operator policy".into());
-            }
-            if args.content.len() > WRITE_LIMIT {
-                return Err("content is larger than 1 MiB".into());
-            }
-            let full = self.workspace().join(&relative);
-            let parent = full.parent().ok_or("invalid path")?;
-            let real_parent = parent.canonicalize().map_err(|_| "the folder does not exist in the workspace".to_string())?;
-            if !real_parent.starts_with(self.workspace()) {
-                return Err("that path leads outside the workspace".into());
-            }
-            let target = real_parent.join(full.file_name().ok_or("invalid path")?);
-            let target_relative = target.strip_prefix(self.workspace()).map_err(|_| "invalid path")?;
-            if self.protected(target_relative) {
-                return Err("that path is protected by the operator policy".into());
-            }
-            let mut before = None;
-            if let Ok(meta) = fs::symlink_metadata(&target) {
-                if meta.file_type().is_symlink() {
-                    return Err("refusing to write through a symbolic link".into());
+            let regex = regex::RegexBuilder::new(&args.pattern)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|error| format!("invalid regular expression: {error}"))?;
+            let filter = args.glob.as_deref().map(compile_glob).transpose()?;
+            let mut lines = Vec::new();
+            let mut more = false;
+            for (relative, path) in self.walk()? {
+                if filter.as_ref().is_some_and(|glob| !glob.is_match(&relative)) {
+                    continue;
                 }
-                if !meta.is_file() {
-                    return Err("not a regular file".into());
+                let Ok(meta) = fs::metadata(&path) else { continue };
+                if meta.len() > SEARCH_FILE_LIMIT || meta.nlink() > 1 {
+                    continue;
                 }
-                if meta.nlink() > 1 {
-                    return Err("refusing to write a file with more than one hard link".into());
+                let Ok(bytes) = fs::read(&path) else { continue };
+                if bytes.contains(&0) {
+                    continue; // binary
                 }
-                let mut bytes = Vec::new();
-                File::open(&target)
-                    .and_then(|mut file| file.read_to_end(&mut bytes))
-                    .map_err(|error| format!("cannot read the current file to keep an undo copy: {error}"))?;
-                before = Some((bytes, meta.mode()));
+                let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+                for (number, line) in text.lines().enumerate() {
+                    if regex.is_match(line) {
+                        if lines.len() == SEARCH_LIMIT {
+                            more = true;
+                            break;
+                        }
+                        let line: String = line.chars().take(300).collect();
+                        lines.push(format!("{relative}:{}: {line}", number + 1));
+                    }
+                }
+                if more {
+                    break;
+                }
             }
-            // No write without a way back: the checkpoint must be on disk first.
-            let seq = changes::record(
-                &self.state.undo,
-                target_relative,
-                before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)),
-                args.content.as_bytes(),
-            )
-            .map_err(|error| format!("could not save an undo checkpoint, so nothing was written: {error}"))?;
-            // Atomic replace: a temporary file in the same folder, then rename (never follows links).
-            let temporary = real_parent.join(format!(".asscode-write-{}", std::process::id()));
-            let _ = fs::remove_file(&temporary);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&temporary)
-                .map_err(|error| error.to_string())?;
-            file.write_all(args.content.as_bytes()).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
-            fs::rename(&temporary, &target).map_err(|error| {
-                let _ = fs::remove_file(&temporary);
-                error.to_string()
-            })?;
-            Ok(format!("wrote {} bytes to {} (checkpoint {seq}, can be undone)", args.content.len(), target_relative.display()))
+            if lines.is_empty() {
+                return Ok("no matches".into());
+            }
+            if more {
+                lines.push(format!("[stopped at {SEARCH_LIMIT} matches; narrow the pattern or the glob]"));
+            }
+            Ok(lines.join("\n"))
         })();
-        let args_log = json!({"path": args.path, "bytes": args.content.len()});
-        match result {
-            Ok(text) => {
-                self.record("write_file", args_log, "ok", &text);
-                ok(text)
+        self.finish("search_files", log, result)
+    }
+
+    #[tool(description = "Find files in the workspace whose path matches a glob, e.g. \"**/*.rs\" or \"docs/*.md\". Returns at most 500 paths.")]
+    fn find_files(&self, Parameters(args): Parameters<FindArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"glob": args.glob});
+        let result = (|| -> std::result::Result<String, String> {
+            let glob = compile_glob(&args.glob)?;
+            let mut found: Vec<String> = self.walk()?.into_iter().map(|(relative, _)| relative).filter(|relative| glob.is_match(relative)).collect();
+            found.sort();
+            let total = found.len();
+            found.truncate(LIST_LIMIT);
+            if found.is_empty() {
+                return Ok("no files match".into());
+            }
+            let mut text = found.join("\n");
+            if total > LIST_LIMIT {
+                text.push_str(&format!("\n[{} more not shown; narrow the glob]", total - LIST_LIMIT));
+            }
+            Ok(text)
+        })();
+        self.finish("find_files", log, result)
+    }
+
+    #[tool(description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: a private copy of the workspace without protected paths, no network, no home folder, read-only system. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths, symlinks and links refused; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes.")]
+    fn bash(&self, Parameters(args): Parameters<BashArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"command": args.command.chars().take(500).collect::<String>(), "timeout_secs": args.timeout_secs});
+        let outcome = self.run_bash(&args);
+        match outcome {
+            Ok((text, success)) => {
+                let first = text.lines().next().unwrap_or_default().to_owned();
+                self.record("bash", log, if success { "ok" } else { "failed" }, &first);
+                if success { ok(text) } else { Ok(CallToolResult::error(vec![ContentBlock::text(text)])) }
             }
             Err(reason) => {
-                self.record("write_file", args_log, "refused", &reason);
+                self.record("bash", log, "refused", &reason);
                 refused(reason)
             }
         }

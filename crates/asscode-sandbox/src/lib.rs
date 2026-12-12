@@ -181,6 +181,81 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
     })
 }
 
+/// A shell command over a writable private copy of the workspace (`root`, bound at /workspace). Same isolation as
+/// `run`: no network (its own namespace plus a seccomp filter on sockets), read-only /usr, private /tmp, no home,
+/// all capabilities dropped, its own PID namespace torn down with it. The caller decides what of the copy, if
+/// anything, goes back to the real workspace.
+pub fn run_shell(root: &Path, script: &str, timeout: Duration) -> Result<Output> {
+    ensure!(root.is_absolute() && root.is_dir(), "shell root must be an existing absolute folder");
+    ensure!(script.len() <= 64 * 1024 && !script.contains('\0'), "command is too long or contains a NUL byte");
+    ensure!((Duration::from_millis(50)..=Duration::from_secs(1800)).contains(&timeout), "sandbox timeout out of range");
+    let filter = filter()?;
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
+        .env_clear()
+        .args([
+            "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv",
+            "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/sbin",
+            "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+            "--ro-bind-try", "/etc/ssl", "/etc/ssl",
+            "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+            "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--proc", "/proc", "--dev", "/dev",
+            "--size", "268435456", "--tmpfs", "/tmp",
+        ])
+        .arg("--bind")
+        .arg(root)
+        .arg("/workspace")
+        .args([
+            "--chdir", "/workspace",
+            "--setenv", "HOME", "/tmp",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "LANG", "C.UTF-8",
+            "--setenv", "TERM", "dumb",
+            "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+            "--seccomp",
+        ])
+        .arg(filter.as_raw_fd().to_string())
+        .args(["--remount-ro", "/", "--", "/usr/bin/bash", "--noprofile", "--norc", "-c"])
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let fd = filter.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let mut child = command.spawn().context("could not start kernel sandbox")?;
+    let stdout = child.stdout.take().context("missing shell stdout")?;
+    let stderr = child.stderr.take().context("missing shell stderr")?;
+    let out = thread::spawn(move || collect(stdout));
+    let err = thread::spawn(move || collect(stderr));
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            child.kill()?;
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let (stdout, out_truncated) = out.join().map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
+    let (stderr, err_truncated) = err.join().map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    Ok(Output { code: status.code(), signal: status.signal(), timed_out, stdout, stderr, output_truncated: out_truncated || err_truncated })
+}
+
 fn collect(mut reader: impl Read) -> std::io::Result<(String, bool)> {
     let mut captured = Vec::new();
     let mut bytes = [0u8; 8192];

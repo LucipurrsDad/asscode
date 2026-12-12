@@ -1,5 +1,12 @@
 # Milestone progress
 
+## 2026-12-12 (evening) — Full bash, search, find, edit
+
+- New tools: `bash` (any command line in a reflinked sandbox copy; created/changed/deleted files applied back through the write checks, each checkpointed and undoable; git-ignored output stays out; protected and hard-linked files hidden), `search_files`, `find_files`, `edit_file`. Deletion checkpoints in undo.
+- Found by the suite: a hard link to a protected file leaked its contents into the bash copy; read_file and search_files had the same hole for hard links to outside files. All three now refuse multi-link files.
+- 69 conformance cases; all nine tools proven through Claude Code 2.1.337 and Codex 0.176.0.
+- Real bug-fix jobs (Claude haiku and Codex): ran failing tests with bash, fixed with edit_file, re-ran green, checked git; diff exact; undo restored.
+
 ## 2026-12-12 (later) — Diff view and undo; every tool qualified through every CLI
 
 - Checkpoint before every `write_file` (no checkpoint, no write); coloured diffs in the task view; Undo (desktop button with confirmation, `asscode undo`) newest first, refuses and changes nothing after an outside edit. Five new conformance cases (35 total).

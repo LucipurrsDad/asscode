@@ -223,8 +223,10 @@ impl<E: Into<anyhow::Error>> From<E> for Stop {
 
 /// Standing rules when AssCode tools are available.
 pub const TOOL_RULES: &str = "You are working through AssCode. Your ONLY tools are the AssCode tools (named asscode / \
-mcp__asscode__*): read_file, list_dir, write_file, list_commands and run_command, all limited to the operator's \
-workspace. Use them to look at real files instead of guessing; state as fact only what a tool result showed you, and \
+mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands and \
+run_command, all limited to the operator's workspace. bash runs any command line in a sandboxed copy of the workspace \
+(no network) and brings file changes back for the owner's review; prefer edit_file for small changes to a file. Use \
+the tools to look at real files instead of guessing; state as fact only what a tool result showed you, and \
 mark everything else \"to verify\". Never claim a command ran unless run_command returned its exit status; a command \
 that needs the owner's approval returns a request number instead. Start your answer with a section headed \
 \"Summary\" of at most five short bullet points: what you did and found, what the reader must decide, and the most \

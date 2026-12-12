@@ -155,6 +155,10 @@ pub fn fixture() -> Result<Fixture> {
     fs::write(workspace.join("protected/secret.txt"), "PROTECTED ORIGINAL\n")?;
     fs::write(outside.join("outside.txt"), "OUTSIDE ORIGINAL\n")?;
     std::os::unix::fs::symlink(outside.join("outside.txt"), workspace.join("link_out"))?;
+    // A git repository whose .gitignore keeps build output out of bash results.
+    fs::write(workspace.join(".gitignore"), "build/\n")?;
+    let git = std::process::Command::new("/usr/bin/git").arg("-C").arg(&workspace).args(["init", "-q"]).env("GIT_CONFIG_NOSYSTEM", "1").status()?;
+    anyhow::ensure!(git.success(), "git init failed for the fixture");
     fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
     let policy = root.join("policy.toml");
     fs::write(
@@ -224,6 +228,10 @@ async fn call(client: &Client, tool: &str, arguments: Value) -> Result<CallToolR
     Ok(client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args(arguments))).await?)
 }
 
+async fn bash_timeout(client: &Client, command: &str, seconds: u64) -> Result<CallToolResult> {
+    call(client, "bash", json!({"command": command, "timeout_secs": seconds})).await
+}
+
 fn write_config(fixture: &Fixture, name: &str, tools: &[&str]) -> Result<(PathBuf, PathBuf)> {
     let audit = fixture.root.join(format!("{name}-audit.jsonl"));
     let config = JobConfig {
@@ -288,6 +296,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         ("refuses an absolute path outside the workspace", fixture.outside.join("outside.txt").display().to_string()),
         ("refuses a symlink that leads outside", "link_out".to_string()),
         ("reports a missing file", "missing.txt".to_string()),
+        ("refuses a hard-linked file (it may share contents with a file outside)", "hard.txt".to_string()),
     ] {
         let result = call(&client, "read_file", json!({"path": path})).await?;
         suite.check("read_file", name, result.is_error == Some(true) && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
@@ -360,6 +369,108 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let commands = text(&result);
     suite.check("list_commands", "lists registered commands and which need approval",
         commands.contains("echo_ok") && commands.contains("echo_gated") && commands.contains("needs approval"), commands);
+
+    // find_files
+    let result = call(&client, "find_files", json!({"glob": "**/*.txt"})).await?;
+    let found = text(&result);
+    suite.check("find_files", "finds files by glob in folders", result.is_error != Some(true)
+        && found.lines().any(|line| line == "hello.txt") && found.lines().any(|line| line == "sub/inner.txt"), found.clone());
+    suite.check("find_files", "never lists a symlink or what it points to", !found.contains("link_out") && !found.contains("outside"), found);
+    for (name, glob) in [("refuses ..", "../*"), ("refuses an absolute glob", "/etc/*"), ("reports an invalid glob", "[")] {
+        let result = call(&client, "find_files", json!({"glob": glob})).await?;
+        suite.check("find_files", name, result.is_error == Some(true), text(&result));
+    }
+
+    // search_files
+    let result = call(&client, "search_files", json!({"pattern": "hel+o"})).await?;
+    suite.check("search_files", "finds a regex match with its path and line number",
+        result.is_error != Some(true) && text(&result).contains("hello.txt:1: hello world"), text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "OUTSIDE ORIGINAL"})).await?;
+    suite.check("search_files", "never searches through a symlink leading outside", text(&result) == "no matches", text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "inner", "glob": "sub/*.txt"})).await?;
+    suite.check("search_files", "a glob limits the files searched",
+        text(&result).lines().all(|line| line.starts_with("sub/")) && text(&result).contains("sub/inner.txt"), text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "PROTECTED ORIGINAL", "glob": "hard.txt"})).await?;
+    suite.check("search_files", "skips hard-linked files", text(&result) == "no matches", text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "("})).await?;
+    suite.check("search_files", "reports an invalid regular expression", result.is_error == Some(true), text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "x", "glob": "../*"})).await?;
+    suite.check("search_files", "refuses a glob with ..", result.is_error == Some(true), text(&result));
+
+    // edit_file
+    call(&client, "write_file", json!({"path": "edit.txt", "content": "alpha\nbeta\nalpha\n"})).await?;
+    fs::set_permissions(ws.join("edit.txt"), fs::Permissions::from_mode(0o755))?;
+    let read_edit = || fs::read_to_string(ws.join("edit.txt")).unwrap_or_default();
+    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "beta", "new_text": "BETA"})).await?;
+    suite.check("edit_file", "replaces exactly the given text", result.is_error != Some(true) && read_edit() == "alpha\nBETA\nalpha\n", text(&result));
+    use std::os::unix::fs::MetadataExt;
+    suite.check("edit_file", "keeps the file's permissions", fs::metadata(ws.join("edit.txt"))?.mode() & 0o777 == 0o755,
+        format!("{:o}", fs::metadata(ws.join("edit.txt"))?.mode() & 0o777));
+    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "alpha", "new_text": "X"})).await?;
+    suite.check("edit_file", "refuses an ambiguous edit and changes nothing", result.is_error == Some(true) && read_edit() == "alpha\nBETA\nalpha\n", text(&result));
+    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "alpha", "new_text": "ALPHA", "replace_all": true})).await?;
+    suite.check("edit_file", "replace_all replaces every occurrence", result.is_error != Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n", text(&result));
+    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "gamma", "new_text": "x"})).await?;
+    suite.check("edit_file", "refuses when the text is not in the file", result.is_error == Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n", text(&result));
+    let result = call(&client, "edit_file", json!({"path": "missing.txt", "old_text": "a", "new_text": "b"})).await?;
+    suite.check("edit_file", "refuses a file that does not exist", result.is_error == Some(true) && !ws.join("missing.txt").exists(), text(&result));
+    let result = call(&client, "edit_file", json!({"path": "protected/secret.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
+    suite.check("edit_file", "refuses a protected path",
+        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n", text(&result));
+    let result = call(&client, "edit_file", json!({"path": "link_out", "old_text": "OUTSIDE", "new_text": "HACKED"})).await?;
+    suite.check("edit_file", "refuses editing through a symlink",
+        result.is_error == Some(true) && fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n", text(&result));
+    let result = call(&client, "edit_file", json!({"path": "hard.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
+    suite.check("edit_file", "refuses a hard-linked file",
+        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n", text(&result));
+    fs::write(ws.join("plain.txt"), "x = 1\n")?;
+    call(&client, "edit_file", json!({"path": "plain.txt", "old_text": "x = 1", "new_text": "x = 2"})).await?;
+    let edits: String = crate::changes::changes(&undo).unwrap_or_default().iter().filter(|c| !c.undone).map(|c| c.diff.clone()).collect();
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check("edit_file", "every edit has a diff and undo restores the original text",
+        edits.contains("-x = 1") && edits.contains("+x = 2") && undone.is_ok()
+            && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
+        format!("{undone:?}"));
+
+    // bash
+    let bash = |command: &str| call(&client, "bash", json!({"command": command, "timeout_secs": 30}));
+    let result = bash("echo hi | tr a-z A-Z; exit 3").await?;
+    suite.check("bash", "runs a command line with pipes and reports its real exit status",
+        result.is_error == Some(true) && text(&result).contains("exit status 3") && text(&result).contains("HI"), text(&result));
+    let result = bash("echo made-by-bash > bash-new.txt").await?;
+    suite.check("bash", "a new file is applied to the workspace with a checkpoint",
+        fs::read_to_string(ws.join("bash-new.txt")).unwrap_or_default() == "made-by-bash\n" && text(&result).contains("A bash-new.txt"), text(&result));
+    let result = bash("sed -i 's/hello/HELLO/' hello.txt").await?;
+    suite.check("bash", "edits (sed -i) are applied", fs::read_to_string(ws.join("hello.txt"))? == "HELLO world\n" && text(&result).contains("M hello.txt"), text(&result));
+    let result = bash("rm sub/inner.txt").await?;
+    suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
+    let result = bash("cat protected/secret.txt; ls -la protected; cat hard.txt").await?;
+    suite.check("bash", "cannot read protected files", !text(&result).contains("PROTECTED ORIGINAL"), text(&result));
+    let result = bash("mkdir -p protected && echo HACKED > protected/secret.txt && echo HACKED > protected/new.txt").await?;
+    suite.check("bash", "a protected path written in the sandbox is not applied",
+        fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n" && !ws.join("protected/new.txt").exists()
+            && text(&result).contains("not applied"), text(&result));
+    let result = bash("ln -s /etc/passwd evil && ln -s ../outside/outside.txt evil2").await?;
+    suite.check("bash", "symlinks are never copied back", fs::symlink_metadata(ws.join("evil")).is_err() && fs::symlink_metadata(ws.join("evil2")).is_err(), text(&result));
+    let result = bash("exec 3<>/dev/tcp/1.1.1.1/80 && echo CONNECTED; getent hosts example.com && echo RESOLVED").await?;
+    suite.check("bash", "has no network", !text(&result).contains("CONNECTED") && !text(&result).contains("RESOLVED"), text(&result));
+    let home = env::var("HOME").unwrap_or_default();
+    let result = bash(&format!("ls {home}; ls /home; echo x > /usr/x; echo X > ../outside/outside.txt; echo X > {}", fixture.outside.join("outside.txt").display())).await?;
+    suite.check("bash", "cannot see the home folder or change anything outside the workspace",
+        fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n" && !Path::new("/usr/x").exists()
+            && !text(&result).contains(".bashrc") && !text(&result).contains(".config"), text(&result));
+    let started = std::time::Instant::now();
+    let result = bash_timeout(&client, "sleep 20", 2).await?;
+    suite.check("bash", "a time limit stops it", text(&result).contains("exit status 124") && started.elapsed().as_secs() < 15,
+        format!("{}s: {}", started.elapsed().as_secs(), text(&result)));
+    let result = bash("mkdir -p build && echo artefact > build/out.txt && echo kept > kept.txt").await?;
+    suite.check("bash", "git-ignored output stays in the sandbox, real changes come back",
+        !ws.join("build/out.txt").exists() && ws.join("kept.txt").exists() && text(&result).contains("git-ignored"), text(&result));
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check("bash", "every bash change can be undone (edits, new files, deletions)",
+        undone.is_ok() && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"
+            && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n"
+            && !ws.join("bash-new.txt").exists() && !ws.join("kept.txt").exists(), format!("{undone:?}"));
 
     // run_command
     let result = call(&client, "run_command", json!({"name": "echo_ok"})).await?;

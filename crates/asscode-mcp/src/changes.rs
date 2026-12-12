@@ -29,6 +29,9 @@ pub struct Checkpoint {
     /// Permission bits of the file before the write (restored by undo).
     #[serde(default = "default_mode")]
     pub mode: u32,
+    /// The change deleted the file (undo puts it back).
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 fn default_mode() -> u32 {
@@ -56,6 +59,17 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Record a checkpoint before a write. `before` is None when the file does not exist yet.
 pub fn record(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: &[u8]) -> Result<u32> {
+    record_change(undo, relative, before, Some(after))
+}
+
+/// Record a checkpoint before deleting a file.
+pub fn record_delete(undo: &Path, relative: &Path, before: (&[u8], u32)) -> Result<u32> {
+    record_change(undo, relative, Some(before), None)
+}
+
+fn record_change(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: Option<&[u8]>) -> Result<u32> {
+    let deleted = after.is_none();
+    let after = after.unwrap_or_default();
     let (before, mode) = match before {
         Some((bytes, mode)) => (Some(bytes), mode),
         None => (None, default_mode()),
@@ -71,11 +85,14 @@ pub fn record(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after:
         after_sha: sha(after),
         time: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
         mode,
+        deleted,
     };
     if let Some(before) = before {
         write_new(&undo.join(format!("{seq}.before")), before)?;
     }
-    write_new(&undo.join(format!("{seq}.after")), after)?;
+    if !deleted {
+        write_new(&undo.join(format!("{seq}.after")), after)?;
+    }
     // The metadata is written last: a checkpoint only counts once all its parts are on disk.
     write_new(&undo.join(format!("{seq}.json")), &serde_json::to_vec(&checkpoint)?)?;
     Ok(seq)
@@ -204,7 +221,8 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
             Some(state) => state.clone(),
             None => current_sha(&path).with_context(|| format!("cannot undo {}", checkpoint.path))?,
         };
-        if now.as_deref() != Some(checkpoint.after_sha.as_str()) {
+        let wanted = (!checkpoint.deleted).then(|| checkpoint.after_sha.clone());
+        if now != wanted {
             bail!(
                 "{} was changed after the model wrote it; nothing was undone (undo would overwrite those changes)",
                 checkpoint.path
@@ -215,6 +233,12 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
     let mut report = UndoReport::default();
     for change in &pending {
         let checkpoint = &change.checkpoint;
+        if checkpoint.deleted
+            && let Some(parent) = Path::new(&checkpoint.path).parent()
+        {
+            // The deleted file's folder may be gone too; recreate it inside the workspace.
+            fs::create_dir_all(workspace.join(parent))?;
+        }
         let path = target(&workspace, &checkpoint.path)?;
         if checkpoint.existed {
             let before = fs::read(undo.join(format!("{}.before", checkpoint.seq)))?;
