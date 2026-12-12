@@ -399,10 +399,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let archive = gtk::Button::with_label("Archive");
     let retry = gtk::Button::with_label("Retry step");
     let cancel = gtk::Button::with_label("Cancel task");
+    let undo = gtk::Button::with_label("Undo file changes");
+    undo.set_widget_name("undo-changes");
+    undo.add_css_class("destructive-action");
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &allow, &deny] {
+    for button in [&approve, &revise, &archive, &retry, &cancel, &undo, &allow, &deny] {
         decisions.append(button);
     }
 
@@ -674,6 +677,30 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             })
         });
     }
+    let send_action = dispatch.clone();
+    let state = Rc::clone(&controls);
+    let parent = win.clone();
+    undo.connect_clicked(move |_| {
+        let (key, count) = {
+            let state = state.borrow();
+            (state.view.selection.clone(), state.view.undoable)
+        };
+        let send_action = send_action.clone();
+        let dialog = gtk::AlertDialog::builder()
+            .modal(true)
+            .message(format!("Undo {count} file change(s) made by this task?"))
+            .detail("Files are put back exactly as they were before the model wrote them, and files it created are removed. \
+                     If you edited any of them since, nothing is undone and you are told which file.")
+            .buttons(["Cancel", "Undo changes"])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+            if choice == Ok(1) {
+                send_action(Action::Undo { key: key.clone() });
+            }
+        });
+    });
     for (button, allowed) in [(&allow, true), (&deny, false)] {
         let send_action = dispatch.clone();
         let reason = reason.clone();
@@ -893,6 +920,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         archive,
         retry,
         cancel,
+        undo,
         allow,
         deny,
         local,
@@ -1102,6 +1130,7 @@ struct Widgets {
     archive: gtk::Button,
     retry: gtk::Button,
     cancel: gtk::Button,
+    undo: gtk::Button,
     allow: gtk::Button,
     deny: gtk::Button,
     local: gtk::Button,
@@ -1138,6 +1167,7 @@ impl Widgets {
         self.archive.set_visible(queue && view.can_archive);
         self.retry.set_visible(queue && view.can_resume);
         self.cancel.set_visible(queue && view.can_cancel);
+        self.undo.set_visible(queue && view.undoable > 0);
         self.allow.set_visible(page == 2 && view.can_decide);
         self.deny.set_visible(page == 2 && view.can_decide);
         self.reason.set_visible(
@@ -1181,7 +1211,9 @@ impl Widgets {
         self.detail_title.set_text(&view.title);
         self.detail_status.set_text(&view.subtitle);
         if control.view.detail != view.detail {
-            self.output_view.buffer().set_text(&view.detail);
+            let buffer = self.output_view.buffer();
+            buffer.set_text(&view.detail);
+            colour_diff(&buffer);
         }
         self.service.set_label(if view.online {
             "Stop supervisor"
@@ -1225,6 +1257,42 @@ impl Widgets {
             self.progress.set_text(Some(&row.subtitle));
         }
         control.view = view;
+    }
+}
+
+/// Colour unified-diff lines in the detail view: additions green, removals red, hunk headers blue.
+fn colour_diff(buffer: &gtk::TextBuffer) {
+    let table = buffer.tag_table();
+    for (name, colour) in [("diff-add", "#3fb950"), ("diff-del", "#f85149"), ("diff-hunk", "#58a6ff")] {
+        if table.lookup(name).is_none() {
+            table.add(&gtk::TextTag::builder().name(name).foreground(colour).build());
+        }
+    }
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+    let mut in_diff = false;
+    for (index, line) in text.lines().enumerate() {
+        if line.starts_with("── ") || line.starts_with("--- a/") {
+            in_diff = true;
+        }
+        if line.starts_with("Tool calls (") || line.starts_with("Stopped: ") {
+            in_diff = false;
+        }
+        if !in_diff || line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        let tag = if line.starts_with('+') {
+            "diff-add"
+        } else if line.starts_with('-') {
+            "diff-del"
+        } else if line.starts_with("@@") {
+            "diff-hunk"
+        } else {
+            continue;
+        };
+        let Some(start) = buffer.iter_at_line(index as i32) else { continue };
+        let mut end = start;
+        end.forward_to_line_end();
+        buffer.apply_tag_by_name(tag, &start, &end);
     }
 }
 

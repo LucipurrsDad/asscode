@@ -245,8 +245,18 @@ pub struct Mcp {
 }
 
 pub fn prepare_mcp(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>) -> std::result::Result<Mcp, Stop> {
+    prepare_mcp_for(access, dir, requested, None)
+}
+
+/// Like `prepare_mcp`, offering only the tools that also worked through this provider's CLI version.
+pub fn prepare_mcp_for(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>, provider: Option<Provider>) -> std::result::Result<Mcp, Stop> {
     let exe = asscode_exe().ok_or_else(|| Stop::Blocked("the asscode CLI (which serves the tools) is not installed".into()))?;
-    let qualified = asscode_mcp::qualify::qualified_tools_for(&exe).map_err(Stop::Failed)?;
+    let mut qualified = asscode_mcp::qualify::qualified_tools_for(&exe).map_err(Stop::Failed)?;
+    if let Some(provider) = provider {
+        let record = asscode_mcp::qualify::load().unwrap_or_default();
+        let through = record.clis.get(provider.id()).map(|report| report.tools.clone()).unwrap_or_default();
+        qualified.retain(|tool| through.get(tool).copied().unwrap_or(false));
+    }
     let tools: Vec<String> = qualified
         .into_iter()
         .filter(|tool| requested.is_none_or(|requested| requested.contains(&tool.as_str())))
@@ -299,7 +309,7 @@ fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<()
     let version = cli_version(provider).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
     let record = asscode_mcp::qualify::load().unwrap_or_default();
     match record.clis.get(provider.id()) {
-        Some(report) if report.version == version && report.passed && (!with_tools || report.tools_through_mcp) => Ok(()),
+        Some(report) if report.version == version && report.passed && (!with_tools || report.tools.values().any(|works| *works)) => Ok(()),
         Some(report) if report.version == version && report.passed => Err(Stop::Blocked(format!(
             "{} {version} keeps its built-in tools off, but AssCode's tools did not work through it in the check; run `asscode qualify`",
             provider.label()
@@ -330,7 +340,7 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
         (Some(_), Provider::Ollama) => {
             return Err(Stop::Blocked("AssCode tools are not available for Ollama jobs yet".into()));
         }
-        (Some(access), _) => Some(prepare_mcp(access, dir, None)?),
+        (Some(access), provider) => Some(prepare_mcp_for(access, dir, None, Some(provider))?),
         (None, _) => None,
     };
     let mut stream = Stream::create(&dir.join("stream.txt"))?;

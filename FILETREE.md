@@ -9,7 +9,7 @@ asscode/
 │   ├── asscode-app/           # GTK desktop: supervisor autostart, provider jobs, dialogs, Mineral Glass
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
 │   ├── asscode-core/          # Lifecycle, task scheduling, worker supervision and case outcomes
-│   ├── asscode-mcp/           # stdio MCP tool server and the qualification suite
+│   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, qualification suite
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama, admission, live transcripts
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation

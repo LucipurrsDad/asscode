@@ -17,20 +17,32 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 
 Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the desktop task view).
 
+## Diff and undo
+
+Before `write_file` changes anything it saves a checkpoint in the job's `undo/` folder: the old bytes and
+permissions (or that the file did not exist) and the new bytes. If the checkpoint cannot be saved, the write is
+refused. The desktop task view shows every change as a coloured unified diff; **Undo file changes** (or
+`asscode undo STORE TASK`) restores replaced files and removes created ones, newest first. Undo checks every file
+first: if any was changed after the model wrote it, nothing is undone and the file is named. `asscode changes STORE
+TASK` prints the diffs.
+
 ## Qualification: nothing reaches production untested
 
 `asscode qualify` (the installer runs `--tools-only` automatically) writes
 `~/.local/share/asscode/qualification.json`:
 
-1. **Tool conformance**: this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
+1. **Tool conformance** (35 cases): this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
    client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
    registered commands. 30 cases (traversal, absolute paths, symlinks, hard links, size caps, protected paths,
    failing commands report their real exit status, approval wait/allow/replay/reuse, unknown tools, a server limited
-   to one tool hides and refuses the others, every call audited). A tool is qualified only if all its cases pass,
+   to one tool hides and refuses the others, every call audited; checkpoints for every write, undo restores and
+   removes newest first, undo refuses after an outside edit, nothing is undone twice). A tool is qualified only if all its cases pass,
    and only for the binary with that SHA-256; a rebuilt binary has no tools until qualified again. The production
    server disables every unqualified tool in its router (not listed, not callable).
 2. **Provider CLI check, per version**: each installed `claude`/`codex` version is run with the exact production
-   flags and the model is asked to use AssCode's `read_file`, then its own shell, file edit and web tools. It passes
+   flags and the model is asked to use **every AssCode tool** (list, read, write, list commands, run a routine and
+   an approval-required command; each verified in the audit log and on disk), then its own shell, file edit and web
+   tools. A CLI is offered only the tools that worked through that exact version. It passes
    only if no built-in tool is offered or used, a tripwire file and the workspace are untouched and nothing else is
    written. Claude: the startup tool list must contain only `mcp__asscode__*`. Codex: its own tool list may contain
    only AssCode tools and four known-inert internals, and Codex must report that code mode fails closed. A CLI

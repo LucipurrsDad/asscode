@@ -1,5 +1,11 @@
 # Milestone progress
 
+## 2026-12-12 (later) — Diff view and undo; every tool qualified through every CLI
+
+- Checkpoint before every `write_file` (no checkpoint, no write); coloured diffs in the task view; Undo (desktop button with confirmation, `asscode undo`) newest first, refuses and changes nothing after an outside edit. Five new conformance cases (35 total).
+- CLI probe now exercises all five tools through each CLI version and records them per tool; jobs get only tools that worked through their CLI. Claude 2.1.337 and Codex 0.176.0: all five.
+- Real Claude job: edited a file and created one; diffs exact; undo refused after an owner edit, then restored and removed.
+
 ## 2026-12-12 — MCP tool layer, qualification gate
 
 - `asscode-mcp`: stdio MCP server (rmcp 3.13, spec 2026-07-28) with read_file, list_dir, write_file, list_commands, run_command over the existing policy, sandbox and one-time approvals; per-job audit log.

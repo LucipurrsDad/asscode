@@ -52,6 +52,10 @@ pub enum Action {
     Policy(String),
     /// Stop the supervisor this window started, unless it still has work.
     Shutdown,
+    /// Undo every file change the selected task's model made (newest first; refuses on conflicts).
+    Undo {
+        key: String,
+    },
 }
 
 /// Desktop settings kept in the store: handoff roots and the last policy, so nothing has to be entered twice.
@@ -120,6 +124,8 @@ pub struct View {
     pub brief_name: String,
     /// The open policy profile (the workspace AssCode tools work in), when one is open.
     pub policy_path: String,
+    /// The selected task has file changes that can still be undone (count).
+    pub undoable: usize,
 }
 
 pub struct Backend {
@@ -307,6 +313,12 @@ impl Backend {
                     None
                 };
                 self.local(title, prompt, provider, model, priority, handoff, policy)
+            }
+            Action::Undo { key } => {
+                ensure!(is_task_page(self.page) && self.selection == key, "task selection changed; choose the task again");
+                let report = asscode_mcp::changes::undo_task(&self.store, &key)?;
+                let (restored, removed) = (report.restored.len(), report.removed.len());
+                Ok(format!("Undone: {restored} file(s) restored, {removed} created file(s) removed."))
             }
             Action::Shutdown => {
                 let owned = self.service.is_some();
@@ -602,6 +614,29 @@ impl Backend {
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
             }
+            // File changes across all of this task's attempts, as diffs.
+            let mut changes = Vec::new();
+            for dir in asscode_mcp::changes::task_attempts(&self.store, &task.key) {
+                changes.extend(asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&dir.join("tools.jsonl"))).unwrap_or_default());
+            }
+            if !changes.is_empty() {
+                view.undoable = changes.iter().filter(|change| !change.undone).count();
+                view.detail.push_str(&format!(
+                    "File changes ({}, {} can be undone):\n",
+                    changes.len(),
+                    view.undoable
+                ));
+                for change in &changes {
+                    let state = if change.undone {
+                        " (undone)"
+                    } else if change.checkpoint.existed {
+                        ""
+                    } else {
+                        " (new file)"
+                    };
+                    view.detail.push_str(&format!("── {}{state}\n{}\n", change.checkpoint.path, change.diff));
+                }
+            }
             if let Ok(audit) = fs::read_to_string(attempt.join("tools.jsonl")) {
                 let calls: Vec<String> = audit
                     .lines()
@@ -835,6 +870,47 @@ mod tests {
         let status = backend.service.take().unwrap().wait().unwrap();
         assert!(status.success());
         assert!(!supervisor::online(&store).unwrap());
+    }
+
+    #[test]
+    fn task_view_shows_diffs_and_undo_restores_files() {
+        let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let ws = sandbox.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("keep.txt"), "original line\n").unwrap();
+        let policy = sandbox.path().join("policy.toml");
+        fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", ws.display().to_string())).unwrap();
+        let store = sandbox.path().join("store");
+        let mut backend = Backend::open(store.clone()).unwrap();
+        // A finished provider task whose model replaced keep.txt and created new.txt.
+        backend.providers = vec![asscode_providers::Status { provider: "claude".into(), label: "Claude".into(),
+            available: true, models: vec!["default".into()], ..Default::default() }];
+        backend.apply(Action::Local { title: "t".into(), prompt: "p".into(), provider: "claude".into(),
+            model: "default".into(), priority: 1, brief: None, use_tools: false }).unwrap();
+        let key = backend.selection.clone();
+        let attempt = backend.store.join("attempts/1");
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(attempt.join("task"), &key).unwrap();
+        let job = asscode_mcp::JobConfig { policy: policy.clone(), store: backend.store.clone(),
+            audit: attempt.join("tools.jsonl"), tools: vec![], record: None };
+        fs::write(attempt.join("mcp-job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        let undo = asscode_mcp::undo_dir(&attempt.join("tools.jsonl"));
+        asscode_mcp::changes::record(&undo, Path::new("keep.txt"), Some((b"original line\n", 0o644)), b"changed line\n").unwrap();
+        fs::write(ws.join("keep.txt"), "changed line\n").unwrap();
+        asscode_mcp::changes::record(&undo, Path::new("new.txt"), None, b"brand new\n").unwrap();
+        fs::write(ws.join("new.txt"), "brand new\n").unwrap();
+        backend.page = PAGE_QUEUE;
+        let view = backend.view().unwrap();
+        assert_eq!(view.undoable, 2);
+        assert!(view.detail.contains("-original line") && view.detail.contains("+changed line"));
+        assert!(view.detail.contains("new.txt (new file)") && view.detail.contains("+brand new"));
+        // Undo puts both back; a second undo has nothing left.
+        let message = backend.apply(Action::Undo { key: key.clone() }).unwrap();
+        assert!(message.contains("1 file(s) restored") && message.contains("1 created file(s) removed"), "{message}");
+        assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "original line\n");
+        assert!(!ws.join("new.txt").exists());
+        assert_eq!(backend.view().unwrap().undoable, 0);
+        assert!(backend.apply(Action::Undo { key }).is_err());
     }
 
     #[test]

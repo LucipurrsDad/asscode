@@ -7,6 +7,7 @@
 //! job's audit log. Only tools that passed the conformance suite for this exact binary are offered
 //! (see `qualify`); the rest are disabled in the router, so they are neither listed nor callable.
 
+pub mod changes;
 pub mod qualify;
 
 use anyhow::{Context, Result, ensure};
@@ -57,6 +58,8 @@ struct State {
     fingerprint: String,
     store: PathBuf,
     audit: Mutex<File>,
+    /// Checkpoints of this job's writes (next to its audit log).
+    undo: PathBuf,
 }
 
 #[derive(Clone)]
@@ -116,7 +119,13 @@ impl AssCodeTools {
             }
         }
         Ok(Self {
-            state: Arc::new(State { profile, fingerprint, store: config.store.clone(), audit: Mutex::new(audit) }),
+            state: Arc::new(State {
+                profile,
+                fingerprint,
+                store: config.store.clone(),
+                audit: Mutex::new(audit),
+                undo: undo_dir(&config.audit),
+            }),
             tool_router,
         })
     }
@@ -268,6 +277,7 @@ impl AssCodeTools {
             if self.protected(target_relative) {
                 return Err("that path is protected by the operator policy".into());
             }
+            let mut before = None;
             if let Ok(meta) = fs::symlink_metadata(&target) {
                 if meta.file_type().is_symlink() {
                     return Err("refusing to write through a symbolic link".into());
@@ -278,7 +288,20 @@ impl AssCodeTools {
                 if meta.nlink() > 1 {
                     return Err("refusing to write a file with more than one hard link".into());
                 }
+                let mut bytes = Vec::new();
+                File::open(&target)
+                    .and_then(|mut file| file.read_to_end(&mut bytes))
+                    .map_err(|error| format!("cannot read the current file to keep an undo copy: {error}"))?;
+                before = Some((bytes, meta.mode()));
             }
+            // No write without a way back: the checkpoint must be on disk first.
+            let seq = changes::record(
+                &self.state.undo,
+                target_relative,
+                before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)),
+                args.content.as_bytes(),
+            )
+            .map_err(|error| format!("could not save an undo checkpoint, so nothing was written: {error}"))?;
             // Atomic replace: a temporary file in the same folder, then rename (never follows links).
             let temporary = real_parent.join(format!(".asscode-write-{}", std::process::id()));
             let _ = fs::remove_file(&temporary);
@@ -294,7 +317,7 @@ impl AssCodeTools {
                 let _ = fs::remove_file(&temporary);
                 error.to_string()
             })?;
-            Ok(format!("wrote {} bytes to {}", args.content.len(), target_relative.display()))
+            Ok(format!("wrote {} bytes to {} (checkpoint {seq}, can be undone)", args.content.len(), target_relative.display()))
         })();
         let args_log = json!({"path": args.path, "bytes": args.content.len()});
         match result {
@@ -408,6 +431,11 @@ impl ServerHandler for AssCodeTools {
                  run_command returned its exit status.",
             )
     }
+}
+
+/// Where a job's checkpoints live: `undo/` next to its audit log.
+pub fn undo_dir(audit: &Path) -> PathBuf {
+    audit.with_file_name("undo")
 }
 
 /// `asscode _mcp CONFIG`: serve one job's tools on stdin/stdout until the client closes.

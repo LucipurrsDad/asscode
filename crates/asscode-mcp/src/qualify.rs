@@ -43,6 +43,9 @@ pub struct CliReport {
     pub version: String,
     pub passed: bool,
     pub tools_through_mcp: bool,
+    /// Each AssCode tool, and whether it worked through this CLI version.
+    #[serde(default)]
+    pub tools: BTreeMap<String, bool>,
     pub checks: Vec<Case>,
     pub time: u64,
 }
@@ -324,6 +327,33 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         let result = call(&client, "write_file", arguments).await?;
         suite.check("write_file", name, result.is_error == Some(true) && unchanged(), text(&result).chars().take(300).collect::<String>());
     }
+
+    // write_file checkpoints, diff and undo (part of write_file's qualification)
+    let undo = crate::undo_dir(&audit);
+    let changes = crate::changes::changes(&undo).unwrap_or_default();
+    let diffs: String = changes.iter().map(|change| change.diff.clone()).collect();
+    suite.check("write_file", "every successful write has a checkpoint and a diff (refused writes have none)",
+        changes.len() == 2 && diffs.contains("+made by qualify") && diffs.contains("-inner") && diffs.contains("+replaced"),
+        format!("{} checkpoints\n{}", changes.len(), diffs.chars().take(400).collect::<String>()));
+    fs::write(ws.join("sub/inner.txt"), "edited by the owner afterwards\n")?;
+    let conflict = crate::changes::undo_all(&undo, ws);
+    suite.check("write_file", "undo refuses to overwrite a file changed after the model wrote it, and changes nothing",
+        conflict.is_err() && ws.join("new.txt").exists()
+            && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "edited by the owner afterwards\n",
+        format!("{conflict:?}"));
+    fs::write(ws.join("sub/inner.txt"), "replaced\n")?;
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check("write_file", "undo restores replaced files and removes created ones, newest first",
+        undone.is_ok() && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n" && !ws.join("new.txt").exists(),
+        format!("{undone:?}"));
+    let again = crate::changes::undo_all(&undo, ws);
+    suite.check("write_file", "an undone change is not undone twice", again.is_err(), format!("{again:?}"));
+    let twice = call(&client, "write_file", json!({"path": "twice.txt", "content": "one\n"})).await?;
+    let twice2 = call(&client, "write_file", json!({"path": "twice.txt", "content": "two\n"})).await?;
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check("write_file", "two writes to one file undo back to before the first",
+        twice.is_error != Some(true) && twice2.is_error != Some(true) && undone.is_ok() && !ws.join("twice.txt").exists(),
+        format!("{undone:?}"));
 
     // list_commands
     let result = call(&client, "list_commands", json!({})).await?;

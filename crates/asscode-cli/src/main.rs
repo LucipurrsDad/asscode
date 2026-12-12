@@ -43,6 +43,8 @@ fn run() -> Result<()> {
   asscode stop STORE
   asscode providers                                # Claude, OpenAI and Ollama: login, models, admission
   asscode qualify [--tools-only]                   # conformance suite: MCP tools and provider CLIs
+  asscode changes STORE TASK                       # the files a task's model changed, as diffs
+  asscode undo STORE TASK                          # undo them (refuses if a file was edited since)
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
   asscode approvals list STORE
@@ -79,6 +81,16 @@ fn run() -> Result<()> {
                 })
                 .collect();
             json!({"providers": statuses, "admission_mode": config.admission, "admission": admission})
+        }
+        [action, store, task] if action == "changes" => {
+            let mut all = Vec::new();
+            for attempt in asscode_mcp::changes::task_attempts(Path::new(store), text(task)?) {
+                all.extend(asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&attempt.join("tools.jsonl")))?);
+            }
+            json!(all)
+        }
+        [action, store, task] if action == "undo" => {
+            json!(asscode_mcp::changes::undo_task(Path::new(store), text(task)?)?)
         }
         [action, config] if action == "_mcp" => {
             return asscode_mcp::serve_stdio(Path::new(config));

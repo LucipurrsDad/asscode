@@ -15,3 +15,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-11 night:** providers crate and provider queue step, Usage Meter admission (`~/.config/asscode/providers.toml` = usage-meter on this machine), desktop provider/model pickers with live streaming, supervisor autostart and stop-on-close-when-idle, folder/file dialogs and remembered handoff root. Verified: real Claude and Codex answers through the supervisor, Fable refused, Ollama blocked by the guard while Unreal ran, GTK test, all suites. Resume: AUR optdepends/release, Diff and Usage views, real gameplay receipts.
 
 **2026-12-12:** MCP tool layer (stdio, rmcp) with qualification gate per binary and per CLI version; Codex profile hardened after the probe found built-ins left on; real tool jobs verified for Claude and Codex. Resume: Diff view and checkpoint rollback for tool writes, Ollama tool loop (guard needs multi-turn), AUR packaging.
+
+**2026-12-12 (later):** diff view and undo for model writes (checkpoint-or-refuse, conflict-safe undo), and the CLI gate now proves every tool through every CLI version. Resume: Ollama tool loop, AUR packaging.
