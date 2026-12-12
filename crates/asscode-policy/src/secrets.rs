@@ -51,6 +51,14 @@ fn secret_name(name: &str) -> bool {
     if name.starts_with(".env.") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") {
         return true;
     }
+    // Source code and documentation *about* keys (apiKeyIdentity.js, load-api-key-error.ts, private_key.rs) is not a key.
+    let code = [
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".map", ".py", ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".rb", ".php", ".swift", ".lua", ".dart", ".scala", ".vue", ".svelte", ".html", ".css", ".md",
+    ];
+    if code.iter().any(|extension| name.ends_with(extension)) {
+        return false;
+    }
     let words = ["recovery-codes", "recovery_codes", "recoverycodes", "backup-codes", "backup_codes", "recovery-key", "recovery_key", "seed-phrase", "seed_phrase", "private-key", "private_key", "api-key", "api_key", "apikey"];
     words.iter().any(|word| name.contains(word))
 }
@@ -65,13 +73,16 @@ mod tests {
         for secret in [
             "github-recovery-codes.txt", ".env", ".env.local", "config/.env.production", "certs/server-key.pem", "private.pem", "tls.key",
             "id_rsa", "id_ed25519", ".ssh/config", "home/.gnupg/pubring.kbx", "auth.json", ".git-credentials",
-            "Backup_Codes.txt", "steam-api-key.txt", "vault.kdbx", ".aws/credentials",
+            "Backup_Codes.txt", "steam-api-key.txt", "vault.kdbx", ".aws/credentials", "api_key.txt", "openai-api-key",
+            "private_key", "api_key.json", "recovery-codes.md.txt",
         ] {
             assert!(looks_secret(Path::new(secret)), "{secret} should be hidden");
         }
         for plain in [
             ".env.example", "id_rsa.pub", "README.md", "src/keyboard.rs", "keys/README.md", "Cargo.toml", "monkey.png",
             "token_bucket.rs", "docs/environment.md", "SESSION.md", "certifi/cacert.pem", "ssl_cert.pem", "trustedroots/codesignctl.pem",
+            "@smithy/types/dist-es/identity/apiKeyIdentity.js", "src/errors/load-api-key-error.ts", "auth/HttpApiKeyAuth.d.ts",
+            "httpApiKeyAuth.js.map", "src/private_key.rs", "docs/api-key-setup.md",
         ] {
             assert!(!looks_secret(Path::new(plain)), "{plain} should be visible");
         }
