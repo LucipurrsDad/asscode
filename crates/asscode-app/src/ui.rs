@@ -631,7 +631,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let settings_view = vertical(10);
     margins(&settings_view, 17);
     settings_view.add_css_class("material-card");
-    stack.add_named(&settings_view, Some("settings"));
+    // Settings scroll: the page is longer than a small window.
+    let settings_scroll = gtk::ScrolledWindow::builder()
+        .child(&settings_view)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    stack.add_named(&settings_scroll, Some("settings"));
     settings_view.append(&label("Settings", "detail-title"));
     settings_view.append(&label("Everything here starts switched off. A change applies to the next tool call, also in running jobs.", "muted"));
     let toggles: Vec<(gtk::CheckButton, &str)> = [
@@ -641,6 +647,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         ("external_mcp", "My own MCP servers (for example Unreal EngineWire)",
          "Gives the model the MCP servers listed under [mcp_servers] in the open policy, limited to the tools listed there. \
           They act outside AssCode's sandbox (for example in the Unreal editor), so AssCode cannot undo what they do."),
+        ("web", "Web search and pages for models",
+         "Lets models search the web and read public web pages (web_search, web_fetch) through a private SearXNG on this \
+          machine. Pages on this computer or your home network are never fetched, and models are told web content is \
+          untrusted. While it is off, AssCode asks you when a model needs it."),
         ("session_logs", "Keep SESSION.md and FILETREE.md up to date",
          "Models with tools keep two files in the workspace root current when they change files: SESSION.md (stage, what was \
           done, next steps) and FILETREE.md (the file tree with a line per file), so the next session can pick up from there."),
@@ -669,7 +679,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let current = asscode_store::settings::load(&store);
             loading.set(true);
             for (switch, key) in &toggles {
-                switch.set_active(match *key { "network" => current.network, "session_logs" => current.session_logs, _ => current.external_mcp });
+                switch.set_active(match *key {
+                    "network" => current.network,
+                    "session_logs" => current.session_logs,
+                    "web" => current.web,
+                    _ => current.external_mcp,
+                });
             }
             loading.set(false);
         }
@@ -687,6 +702,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             match key {
                 "network" => current.network = switch.is_active(),
                 "session_logs" => current.session_logs = switch.is_active(),
+                "web" => current.web = switch.is_active(),
                 _ => current.external_mcp = switch.is_active(),
             }
             show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));
@@ -742,6 +758,93 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     // Codex runs with AssCode's own Codex home (so its global AGENTS.md stays out); it needs its own sign-in once.
     // Claude: Claude Code's own sign-in (Claude plan); the page may show a code to paste back.
+    // Web search: SearXNG, installed separately (it is AGPL-3.0 and not part of AssCode), then the tools are proven.
+    settings_view.append(&label("Web search (SearXNG)", "detail-title"));
+    let web_state = label("", "muted");
+    web_state.set_widget_name("web-search-state");
+    web_state.set_wrap(true);
+    settings_view.append(&web_state);
+    let web_setup = gtk::Button::with_label("Set up web search");
+    web_setup.set_widget_name("web-search-setup");
+    web_setup.set_halign(gtk::Align::Start);
+    web_setup.set_tooltip_text(Some("Installs SearXNG for this user (about 150 MB, no server, no open port) and checks the web tools"));
+    settings_view.append(&web_setup);
+    let show_web_state: Rc<dyn Fn()> = {
+        let web_state = web_state.clone();
+        let web_setup = web_setup.clone();
+        Rc::new(move || {
+            let installed = asscode_mcp::web_helper().is_some();
+            web_state.set_text(if installed {
+                "SearXNG is installed for AssCode. Models can search the web when the setting above is on."
+            } else {
+                "Not set up yet. Set up web search installs SearXNG (free, runs only on this machine) for AssCode."
+            });
+            web_setup.set_label(if installed { "Update web search" } else { "Set up web search" });
+        })
+    };
+    show_web_state();
+    {
+        let web_state = web_state.clone();
+        let show_web_state = Rc::clone(&show_web_state);
+        let refresh = refresh.clone();
+        web_setup.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            web_state.set_text("Installing SearXNG… this can take a few minutes.");
+            let (send, receive) = mpsc::channel::<std::result::Result<String, String>>();
+            thread::spawn(move || {
+                let install = std::process::Command::new("/usr/bin/bash")
+                    .arg("-c")
+                    .arg(include_str!("../../../scripts/install-web-search.sh"))
+                    .stdin(std::process::Stdio::null())
+                    .output();
+                let result = match install {
+                    Ok(output) if output.status.success() => {
+                        // Prove the web tools with this build before they are offered.
+                        let _ = send.send(Ok("Installed. Checking the web tools…".into()));
+                        match asscode_providers::asscode_exe().map(|exe| std::process::Command::new(exe).arg("qualify").output()) {
+                            Some(Ok(checked)) => {
+                                let summary: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap_or_default();
+                                if summary["tools"]["web_search"] == true && summary["tools"]["web_fetch"] == true {
+                                    Ok("Web search is set up and checked.".to_owned())
+                                } else {
+                                    Err(format!("SearXNG is installed, but the web tools did not pass AssCode's check: {}", summary["failed_cases"]))
+                                }
+                            }
+                            _ => Err("SearXNG is installed, but the check could not run (is the asscode command installed?)".into()),
+                        }
+                    }
+                    Ok(output) => Err(format!(
+                        "The installation failed: {}",
+                        String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("unknown error")
+                    )),
+                    Err(error) => Err(format!("The installation could not start: {error}")),
+                };
+                let _ = send.send(result.map(|text| format!("done:{text}")));
+            });
+            let (web_state, button, show_web_state, refresh) = (web_state.clone(), button.clone(), Rc::clone(&show_web_state), refresh.clone());
+            glib::timeout_add_local(Duration::from_millis(300), move || {
+                for message in receive.try_iter() {
+                    match message {
+                        Ok(text) if text.starts_with("done:") => {
+                            button.set_sensitive(true);
+                            show_web_state();
+                            web_state.set_text(&format!("{} {}", text.trim_start_matches("done:"), web_state.text()));
+                            refresh.emit_clicked();
+                            return glib::ControlFlow::Break;
+                        }
+                        Ok(text) => web_state.set_text(&text),
+                        Err(error) => {
+                            button.set_sensitive(true);
+                            web_state.set_text(&error);
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
     settings_view.append(&label("Claude sign-in", "detail-title"));
     let claude_state = label("Checking…", "muted");
     claude_state.set_widget_name("claude-login-state");
@@ -1032,20 +1135,30 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let Some(request) = asscode_store::settings::pending(&store).into_iter().next() else {
                 return glib::ControlFlow::Continue;
             };
-            if request.setting != "network" {
+            let web = request.setting == "web";
+            if request.setting != "network" && !web {
                 let _ = asscode_store::settings::answer(&store, &request.id);
                 return glib::ControlFlow::Continue;
             }
             asking.set(true);
             let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .message("A command needs network access")
-                .detail(format!(
-                    "A job's bash command seems to need the internet, and network is switched off:\n\n{}\n\nTurn network on \
-                     for bash commands? The job is waiting for your answer. You can switch it off again under Settings.",
-                    request.reason
-                ))
-                .buttons(["Keep it off", "Turn network on"])
+                .message(if web { "A model wants to use the web" } else { "A command needs network access" })
+                .detail(if web {
+                    format!(
+                        "A model wants to search the web or read a web page, and web access is switched off:\n\n{}\n\nTurn \
+                         web search and pages on for models? The model is waiting for your answer. You can switch it off \
+                         again under Settings.",
+                        request.reason
+                    )
+                } else {
+                    format!(
+                        "A job's bash command seems to need the internet, and network is switched off:\n\n{}\n\nTurn network on \
+                         for bash commands? The job is waiting for your answer. You can switch it off again under Settings.",
+                        request.reason
+                    )
+                })
+                .buttons(if web { ["Keep it off", "Turn web on"] } else { ["Keep it off", "Turn network on"] })
                 .cancel_button(0)
                 .default_button(0)
                 .build();
@@ -1055,7 +1168,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
                 if choice == Ok(1) {
                     let mut current = asscode_store::settings::load(&store);
-                    current.network = true;
+                    if web { current.web = true } else { current.network = true }
                     let _ = asscode_store::settings::save(&store, &current);
                     show_settings();
                 }

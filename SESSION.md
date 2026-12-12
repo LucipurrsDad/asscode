@@ -41,3 +41,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night, scan cache 2):** find_files/search_files list files from the scan cache (0.7 s warm for 521k files).
 
 **2026-12-12 (night, multithreaded):** parallel scan + multithreaded search replace the cache (bash scan 0.25 s, find 0.23 s, search 0.73 s warm on ~/Documents). Open: web search source for models (free, e.g. self-hosted SearXNG) if the owner wants it.
+
+**2026-12-12 (night, web):** web_search/web_fetch via SearXNG; both CLIs 13/13; live chat verified.

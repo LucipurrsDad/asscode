@@ -212,3 +212,26 @@ fn the_owners_rules_reach_the_model() {
     let reply = last(store, &made.id).text;
     assert!(reply.contains("Owner rules for AssCode sessions"), "{reply}");
 }
+
+#[test]
+#[ignore = "uses the Claude plan and the internet (needs SearXNG set up)"]
+fn a_chat_uses_the_web() {
+    if asscode_mcp::web_helper().is_none() {
+        return;
+    }
+    let dir = store();
+    let store = dir.path();
+    let workspace = store.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let policy = store.join("policy.toml");
+    fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
+    asscode_store::settings::save(store, &asscode_store::settings::Settings { web: true, ..Default::default() }).unwrap();
+    let made = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
+    let turn = chat::send(store, &made.id, "Use web_search to find the official ripgrep repository, then web_fetch its GitHub page and tell me in one sentence what ripgrep is, with the address you read.").unwrap();
+    assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
+    let log = fs::read_to_string(store.join("chats").join(&made.id).join("turns/1/tools.jsonl")).unwrap();
+    let reply = last(store, &made.id).text;
+    println!("TOOLS:\n{log}\nREPLY: {reply}");
+    assert!(log.contains("\"web_search\"") && log.contains("\"web_fetch\""), "{log}");
+    assert!(reply.contains("github.com/BurntSushi/ripgrep"), "{reply}");
+}

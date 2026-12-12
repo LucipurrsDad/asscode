@@ -23,3 +23,4 @@
 - **ask_owner (owner, 2026-12-12):** models can ask the owner for decisions the way the owner's own agents do: options with a recommendation, own answer, skip; 10-minute wait, then withdrawn.
 - **Secrets (owner, 2026-12-12):** built-in secret guard in every workspace plus a policy `hidden` list (never seen) next to `protected` (read, never changed); `secrets_allowed` for exceptions. Run-later files (Makefile, .envrc...) keep undo-only, no approval step (owner's choice).
 - **Scans are fresh parallel walks, not caches (2026-12-12):** measured faster (0.22 s vs 0.68 s warm on 522k files) and never stale for security decisions. Search is multithreaded (owner: a must).
+- **Web search (owner, 2026-12-12):** self-hosted SearXNG as a library per search (no listener), installed separately (AGPL-3.0); web_fetch only reaches public addresses; web content is untrusted; a Settings toggle off by default with the owner asked on demand.

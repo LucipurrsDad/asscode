@@ -37,6 +37,13 @@ computer; the ones it cannot use are listed with the reason, and **Refresh** loo
 The `claude` and `codex` commands must be on your `PATH` or in `~/.local/bin`. A CLI signed in with an API key is
 refused, because that bills per token.
 
+**Optional: web search for models.** Settings → **Set up web search** installs
+[SearXNG](https://github.com/searxng/searxng) (AGPL-3.0, not part of AssCode)
+for your user in `~/.local/share/asscode/searxng` (needs `git` and `python3`;
+`uv` is used if present), or run `scripts/install-web-search.sh`. AssCode uses
+it as a library for one search at a time: no server, no open port. Then switch
+on **Web search and pages for models**.
+
 **Optional:** KDE Plasma's blur effect (or any compositor offering Wayland background blur) with GTK 4.24 for the
 glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.

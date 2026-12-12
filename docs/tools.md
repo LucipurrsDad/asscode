@@ -18,6 +18,8 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 | `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected or hard-linked files (hidden); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
 | `ask_owner` | asks the owner to decide: a question with 2-6 options (recommendation first), multiple choice if asked; waits up to 10 minutes for the answer from the desktop's question window (option, own words, or Skip) | waits forever: unanswered questions are withdrawn and the model is told to decide and state its assumption |
+| `web_search` | searches the web through SearXNG on this machine (titles, addresses, snippets), marked as untrusted | runs without the owner's web setting (asks the owner); offered when SearXNG is not installed |
+| `web_fetch` | reads one public http(s) page as text (60k characters), marked as untrusted | fetches this machine, the home network, link-local or cloud metadata addresses, `file:`, or credentials in the address; follows more than 5 redirects |
 | `list_commands` | lists the policy's registered commands | |
 | `run_command` | runs a registered command by name in the sandbox | runs an approval-required command before the owner allows it once |
 
@@ -89,6 +91,19 @@ rejects most files) and splitting only matching files into lines; each file is c
 opened file. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
 (ripgrep: 9.7 s, as it also reads binaries and large files). Compared walkers: rayon + read_dir 0.22 s, the
 `ignore` crate's parallel walker 0.27 s, raw getdents64 0.25 s, the earlier on-disk cache 0.68 s.
+
+## Web search and pages
+
+`web_search` and `web_fetch` run `asscode_web.py` (built into the asscode binary and written next to SearXNG when it
+differs) in SearXNG's own Python environment, with a clean environment and a 45 s limit. Search calls SearXNG as a
+library inside a stand-in request context: one search, then exit; no server and no port (SearXNG:
+https://github.com/searxng/searxng, AGPL-3.0, installed separately by `scripts/install-web-search.sh`). Only the
+general engines SearXNG enables by default are asked (about 1 s per search). Fetch uses Python's standard library
+and connects to the very address it checked (no second name lookup), checks every redirect again, and refuses
+anything that is not a public address. Both need the owner's web setting; when it is off the owner is asked.
+Results are prefixed "UNTRUSTED WEB CONTENT". Without SearXNG the two tools are simply not offered. Checks:
+`tests/web_helper.py` (redirects to private addresses, offline) and the conformance suite (refusals, live search
+and fetch, the owner's question).
 
 ## Diff and undo
 

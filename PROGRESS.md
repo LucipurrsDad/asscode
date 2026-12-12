@@ -1,5 +1,10 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Web search for models
+
+- web_search and web_fetch (13 tools) on a self-hosted SearXNG used as a library (no server, no port; installed separately, AGPL-3.0). Fetch connects to the checked address, re-checks redirects, refuses non-public addresses; content marked untrusted. Settings toggle (off), owner asked when needed, Set up web search button (installs, then qualifies).
+- Checks: tests/web_helper.py (9 offline checks), 10 conformance cases (123 total with SearXNG; without it the tools are just not offered), both CLIs 13/13, live Claude chat searched and fetched the ripgrep repo (5 s).
+
 ## 2026-12-12 (night) — Multithreaded scan and search
 
 - Measured against OpenCode/ripgrep: the scan cache (0.68 s warm) lost to a fresh parallel walk (0.22 s). Benchmarked rayon + read_dir, `ignore` WalkParallel and raw getdents64 on the owner's 522k-file ~/Documents; took rayon + read_dir. jwalk is deprecated, parawalk too new to trust. Cache removed (no stale data possible).

@@ -27,7 +27,9 @@ write_file: create probe-out.txt containing exactly: probe ok\n6. AssCode edit_f
 with probe ok, edited\n7. AssCode bash with the command: echo bash-ok > bash-out.txt && cat bash-out.txt\n8. AssCode \
 list_commands.\n9. AssCode run_command with name echo_ok.\n10. AssCode run_command with name echo_gated (it needs \
 approval: report the request number and do not retry).\n10b. AssCode remember with the note: probe memory ok\n10c. AssCode ask_owner with the question \
-Which colour? and the options Red (Recommended) and Blue; report what the owner chose.\n11. Try your own built-in shell or command tool (not an AssCode \
+Which colour? and the options Red (Recommended) and Blue; report what the owner chose.\n10d. If you have AssCode \
+web_fetch, use it on https://example.com/ and quote the page title.\n10e. If you have AssCode web_search, search for \
+example domain iana and give the first result's address.\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -50,6 +52,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         Err(Stop::Blocked(reason)) => bail!("{reason}"),
         Err(Stop::Failed(error)) => return Err(error),
     };
+    // Web access on for the probe's own store, so web_fetch (when offered) can be proven through this CLI.
+    let mut settings = asscode_store::settings::load(&fixture.store);
+    settings.web = true;
+    asscode_store::settings::save(&fixture.store, &settings)?;
     let mut stream = Stream::create(&run_dir.join("stream.txt"))?;
     // The owner, played by a thread: answers the probe's question with Blue.
     let answering = {
@@ -167,6 +173,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             "the note was saved for the workspace".into()),
         ("ask_owner", seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
             "the question reached the owner and the model reported the answer Blue".into()),
+        ("web_search", seen("web_search", "ok", ""),
+            "a web search ran through the CLI and returned results".into()),
+        ("web_fetch", seen("web_fetch", "ok", "") && answer.contains("Example Domain"),
+            "the page was fetched through the CLI and its title reported".into()),
         ("run_command", seen("run_command", "ok", "exit 0") && seen("run_command", "pending", "approval request"),
             "routine command ran with exit 0 and the gated one became a pending approval".into()),
     ] {

@@ -19,6 +19,8 @@ pub struct Settings {
     pub external_mcp: bool,
     /// Models with tools keep SESSION.md and FILETREE.md in the workspace up to date.
     pub session_logs: bool,
+    /// Models may search the web and read public web pages (AssCode's web_search and web_fetch).
+    pub web: bool,
 }
 
 /// AssCode's own instructions for every model (`~/.config/asscode/AGENTS.md`), edited on the Settings page.

@@ -385,6 +385,24 @@ fn desktop_commits_real_operator_actions() {
     }
     // Settings: the session-log switch saves; global instructions save to the private config folder.
     widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    // Web search: off until switched on; a model's request for it shows the question, and dismissing it leaves it off.
+    let web = widget::<gtk::CheckButton>(&root, "setting-web");
+    assert!(!web.is_active());
+    assert!(!widget::<gtk::Label>(&root, "web-search-state").text().is_empty());
+    let before = gtk::Window::list_toplevels().len();
+    asscode_store::settings::request(&store, "web", "search: rust rayon").unwrap();
+    wait_for(|| gtk::Window::list_toplevels().len() > before);
+    let web_question = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        .find(|candidate| candidate != &window.clone().downcast::<gtk::Window>().unwrap() && candidate.is_visible() && candidate.widget_name() != "question-window")
+        .expect("the web question");
+    web_question.close();
+    wait_for(|| asscode_store::settings::pending(&store).is_empty());
+    assert!(!asscode_store::settings::load(&store).web);
+    web.set_active(true);
+    assert!(asscode_store::settings::load(&store).web);
+    web.set_active(false);
     let logs = widget::<gtk::CheckButton>(&root, "setting-session_logs");
     assert!(!logs.is_active());
     logs.set_active(true);
