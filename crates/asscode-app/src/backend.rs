@@ -52,6 +52,8 @@ pub enum Action {
     Policy(String),
     /// Make a policy for a project folder (chosen in a folder dialog) and open it.
     NewPolicy(String),
+    /// Remember the "Let it use AssCode tools" choice for the next job.
+    RememberTools(bool),
     /// Stop the supervisor this window started, unless it still has work.
     Shutdown,
     /// Undo every file change the selected task's model made (newest first; refuses on conflicts).
@@ -68,6 +70,8 @@ struct Settings {
     policy: Option<String>,
     /// Folder shown on the Handoffs page: its own brief files and subfolders.
     handoff_folder: Option<String>,
+    /// The owner's last choice for "Let it use AssCode tools" in New job.
+    use_tools: bool,
 }
 
 /// Work queue (active), Review (needs you) and History (done) are three views of the same task queue.
@@ -129,6 +133,10 @@ pub struct View {
     pub brief_name: String,
     /// The open policy profile (the workspace AssCode tools work in), when one is open.
     pub policy_path: String,
+    /// The open policy's workspace folder (empty without a policy).
+    pub workspace: String,
+    /// The owner's last choice for "Let it use AssCode tools".
+    pub use_tools: bool,
     /// The selected task has file changes that can still be undone (count).
     pub undoable: usize,
     /// A finished model job that can be continued as a chat.
@@ -437,6 +445,11 @@ impl Backend {
                      To protect files, list them under protected in {path}."
                 ))
             }
+            Action::RememberTools(on) => {
+                self.settings.use_tools = on;
+                self.save_settings()?;
+                Ok(String::new())
+            }
             Action::Policy(path) => {
                 self.open_policy(path.clone())?;
                 self.settings.policy = Some(path);
@@ -546,6 +559,14 @@ impl Backend {
             online,
             selection: self.selection.clone(),
             policy_path: self.settings.policy.clone().unwrap_or_default(),
+            workspace: self
+                .settings
+                .policy
+                .as_deref()
+                .and_then(|path| asscode_policy::profile::Profile::load(Path::new(path)).ok())
+                .map(|(profile, _)| profile.workspace.display().to_string())
+                .unwrap_or_default(),
+            use_tools: self.settings.use_tools,
             ..View::default()
         };
         match self.page {

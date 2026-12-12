@@ -585,6 +585,12 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
         && let Ok((profile, _)) = asscode_policy::profile::Profile::load(&access.policy)
     {
         let workspace = &profile.workspace;
+        text.push_str(&format!(
+            "\n\n# Your workspace\nThe workspace is {}. Every tool path is relative to it (\".\" is its root). The folder \
+             your CLI runs in is a private, empty AssCode folder and not the workspace: never point the owner there; name \
+             files by their workspace path or their full path above.",
+            workspace.display()
+        ));
         let hidden = |name: &str| profile.protected.iter().any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
         for name in ["AGENTS.md", "CLAUDE.md"] {
             if !hidden(name) {
@@ -1102,6 +1108,7 @@ mod launch_tests {
         let access = ToolAccess { policy, store: store.clone() };
         let text = instructions_from(Some(root.join("global.md")), Some(&access));
         assert!(text.contains("Always answer in English.") && text.contains("Run make test."));
+        assert!(text.contains(&format!("The workspace is {}.", ws.display())));
         assert!(!text.contains("Prefer small commits."), "a protected file is never shown to the model");
         assert!(text.contains("- The game uses Unreal 5.7") && !text.contains("SESSION.md"));
         asscode_store::settings::save(&store, &asscode_store::settings::Settings { session_logs: true, ..Default::default() }).unwrap();

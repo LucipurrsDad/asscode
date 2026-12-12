@@ -79,6 +79,13 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 }
                 true
             }
+            // Remembering a checkbox is not an operator action: no notice, and it never holds up other actions.
+            Ok(Request::Act(Action::RememberTools(on))) => {
+                if let Err(error) = backend.apply(Action::RememberTools(on)) {
+                    notice = Some(Err(error));
+                }
+                true
+            }
             Ok(Request::Act(action)) => {
                 let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
                 let result = backend.apply(action);
@@ -472,6 +479,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          Only tools that passed `asscode qualify` for this build are offered.",
     ));
     composer.append(&use_tools);
+    // Set while AssCode itself changes the box (so only the owner's clicks are remembered).
+    let remembering_tools = Rc::new(Cell::new(false));
+    let seen_tools: Rc<Cell<Option<bool>>> = Rc::default();
     // Only providers AssCode found working on this computer are offered; the others are named with the reason.
     let providers: Rc<RefCell<Vec<asscode_providers::Status>>> = Rc::default();
     let missing: Rc<RefCell<Vec<String>>> = Rc::default();
@@ -1011,11 +1021,22 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     refresh.connect_clicked(move |_| {
         let _ = refresh_request.send(Request::Refresh);
     });
+    let remember_send = send.clone();
     let dispatch = {
         let controls = Rc::clone(&controls);
         let notice = notice.clone();
         move |action| enqueue(&send, &controls, &notice, action)
     };
+    {
+        let remembering_tools = Rc::clone(&remembering_tools);
+        let seen_tools = Rc::clone(&seen_tools);
+        use_tools.connect_toggled(move |button| {
+            if !remembering_tools.get() {
+                seen_tools.set(Some(button.is_active()));
+                let _ = remember_send.send(Request::Act(Action::RememberTools(button.is_active())));
+            }
+        });
+    }
     let send_action = dispatch.clone();
     let state = Rc::clone(&controls);
     service.connect_clicked(move |_| {
@@ -1387,10 +1408,16 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 use_tools.set_label(Some(&if view.policy_path.is_empty() {
                     "Let it use AssCode tools (first make or open a policy on the Policy page)".to_owned()
                 } else {
-                    format!("Let it use AssCode tools in the workspace of {}", view.policy_path)
+                    format!("Let it use AssCode tools in {}", if view.workspace.is_empty() { &view.policy_path } else { &view.workspace })
                 }));
-                if view.policy_path.is_empty() {
-                    use_tools.set_active(false);
+                // The owner's last choice, as long as a policy is open (applied when it changes, so a view that
+                // was on its way while the owner clicked does not flip the box back).
+                let wanted = !view.policy_path.is_empty() && view.use_tools;
+                if seen_tools.get() != Some(wanted) {
+                    seen_tools.set(Some(wanted));
+                    remembering_tools.set(true);
+                    use_tools.set_active(wanted);
+                    remembering_tools.set(false);
                 }
                 widgets.capture.set_sensitive(!view.handoff_key.is_empty());
                 widgets.update(&controls, view, starting);

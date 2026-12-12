@@ -29,3 +29,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night, later):** instructions for all providers, remember tool + Memory page, Continue in chat, own Codex home. Owner must press Log in to Codex in Settings (Codex unavailable until then). Resume: Ollama tool loop.
 
 **2026-12-12 (night, last):** ask_owner tool + question window. Resume: Codex sign-in by owner, then qualify; Ollama tool loop.
+
+**2026-12-12 (night, review):** fixed new-folder writes, workspace path in instructions, remembered tools checkbox; Codex signed in and qualified (11/11).

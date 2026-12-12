@@ -256,7 +256,19 @@ impl AssCodeTools {
         }
         let full = self.workspace().join(&relative);
         let parent = full.parent().ok_or("invalid path")?;
-        let real_parent = parent.canonicalize().map_err(|_| "the folder does not exist in the workspace".to_string())?;
+        let created_dirs = self.make_parents(&relative)?;
+        let undo_dirs = |created: &[String]| {
+            for dir in created.iter().rev() {
+                let _ = fs::remove_dir(self.workspace().join(dir));
+            }
+        };
+        let real_parent = match parent.canonicalize() {
+            Ok(real) => real,
+            Err(_) => {
+                undo_dirs(&created_dirs);
+                return Err("the folder does not exist in the workspace".to_string());
+            }
+        };
         if !real_parent.starts_with(self.workspace()) {
             return Err("that path leads outside the workspace".into());
         }
@@ -287,8 +299,18 @@ impl AssCodeTools {
             return Err(format!("content is larger than {} MiB", limit / (1024 * 1024)));
         }
         // No write without a way back: the checkpoint must be on disk first.
-        let seq = changes::record(&self.state.undo, &target_relative, before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)), &after)
-            .map_err(|error| format!("could not save an undo checkpoint, so nothing was written: {error}"))?;
+        let recorded = if created_dirs.is_empty() {
+            changes::record(&self.state.undo, &target_relative, before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)), &after)
+        } else {
+            changes::record_in_new_folders(&self.state.undo, &target_relative, &after, &created_dirs)
+        };
+        let seq = match recorded {
+            Ok(seq) => seq,
+            Err(error) => {
+                undo_dirs(&created_dirs);
+                return Err(format!("could not save an undo checkpoint, so nothing was written: {error}"));
+            }
+        };
         let mode = before.as_ref().map_or(0o644, |(_, mode)| mode & 0o777);
         let temporary = real_parent.join(format!(".asscode-write-{}", std::process::id()));
         let _ = fs::remove_file(&temporary);
@@ -791,6 +813,43 @@ impl AssCodeTools {
             }
         }
         Ok(relative)
+    }
+
+    /// Create the missing folders above a file to be written, one level at a time: never through a symlink, never
+    /// a protected path or inside `.git`. Returns the folders made (outermost first) so undo can remove them.
+    fn make_parents(&self, relative: &Path) -> std::result::Result<Vec<String>, String> {
+        let mut created: Vec<String> = Vec::new();
+        let Some(parent) = relative.parent() else { return Ok(created) };
+        let mut so_far = PathBuf::new();
+        for part in parent.components() {
+            so_far.push(part);
+            let fail = |message: String, created: &[String]| {
+                for dir in created.iter().rev() {
+                    let _ = fs::remove_dir(self.workspace().join(dir));
+                }
+                Err(message)
+            };
+            if let Some(refusal) = self.write_refusal(&so_far) {
+                return fail(refusal.into(), &created);
+            }
+            let full = self.workspace().join(&so_far);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(meta) if meta.file_type().is_symlink() => return fail(format!("{} is a symbolic link; refusing to write through it", so_far.display()), &created),
+                Ok(_) => return fail(format!("{} is a file, not a folder", so_far.display()), &created),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if created.len() >= 16 {
+                        return fail("refusing to create more than 16 nested folders at once".into(), &created);
+                    }
+                    if let Err(error) = fs::create_dir(&full) {
+                        return fail(format!("could not create the folder {}: {error}", so_far.display()), &created);
+                    }
+                    created.push(so_far.to_string_lossy().into_owned());
+                }
+                Err(error) => return fail(error.to_string(), &created),
+            }
+        }
+        Ok(created)
     }
 
     /// Writes, edits and deletions are also refused anywhere inside a `.git` folder, whatever the policy says: git

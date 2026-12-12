@@ -1,5 +1,10 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Owner's first tool runs, fixes
+
+- Reviewed the owner's runs: the queued brief ran without tools (checkbox was unticked); a Codex chat's bash file in a new folder was dropped ("the folder does not exist"); another reply linked AssCode's private chat folder.
+- Fixed: write_file and bash create missing folders safely (no symlinks, protected paths or .git; undo removes them when empty); models are told the real workspace path; the tools checkbox remembers the owner's choice and names the workspace folder. 96 conformance cases; Claude and Codex pass all 11 tools; the wiggly request replayed with Codex succeeds and undoes cleanly.
+
 ## 2026-12-12 (night, last) — ask_owner
 
 - `ask_owner` MCP tool (11 tools): models ask the owner to decide with 2-6 options; the desktop shows a question window (options, own answer, Skip); the call waits up to 10 minutes, then withdraws the question. 8 conformance cases, per-CLI probe step, rules on when to ask.

@@ -32,6 +32,9 @@ pub struct Checkpoint {
     /// The change deleted the file (undo puts it back).
     #[serde(default)]
     pub deleted: bool,
+    /// Folders AssCode created for this file (outermost first); undo removes them again when they are empty.
+    #[serde(default)]
+    pub created_dirs: Vec<String>,
 }
 
 fn default_mode() -> u32 {
@@ -59,15 +62,20 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Record a checkpoint before a write. `before` is None when the file does not exist yet.
 pub fn record(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: &[u8]) -> Result<u32> {
-    record_change(undo, relative, before, Some(after))
+    record_change(undo, relative, before, Some(after), &[])
+}
+
+/// Like `record`, for a new file whose folders AssCode created (outermost first).
+pub fn record_in_new_folders(undo: &Path, relative: &Path, after: &[u8], created_dirs: &[String]) -> Result<u32> {
+    record_change(undo, relative, None, Some(after), created_dirs)
 }
 
 /// Record a checkpoint before deleting a file.
 pub fn record_delete(undo: &Path, relative: &Path, before: (&[u8], u32)) -> Result<u32> {
-    record_change(undo, relative, Some(before), None)
+    record_change(undo, relative, Some(before), None, &[])
 }
 
-fn record_change(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: Option<&[u8]>) -> Result<u32> {
+fn record_change(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: Option<&[u8]>, created_dirs: &[String]) -> Result<u32> {
     let deleted = after.is_none();
     let after = after.unwrap_or_default();
     let (before, mode) = match before {
@@ -86,6 +94,7 @@ fn record_change(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, aft
         time: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
         mode,
         deleted,
+        created_dirs: created_dirs.to_vec(),
     };
     if let Some(before) = before {
         write_new(&undo.join(format!("{seq}.before")), before)?;
@@ -263,6 +272,15 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
         } else {
             fs::remove_file(&path)?;
             report.removed.push(checkpoint.path.clone());
+            // Folders made for this file go too, innermost first, but only while empty and still real folders.
+            for dir in checkpoint.created_dirs.iter().rev() {
+                let relative = Path::new(dir);
+                if relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && fs::symlink_metadata(workspace.join(relative)).is_ok_and(|meta| meta.is_dir())
+                {
+                    let _ = fs::remove_dir(workspace.join(relative));
+                }
+            }
         }
         write_new(&undo.join(format!("{}.undone", checkpoint.seq)), b"")?;
     }

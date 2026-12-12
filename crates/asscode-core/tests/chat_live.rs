@@ -161,3 +161,26 @@ fn a_chat_waits_for_the_owners_decision() {
     let reply = last(store, &made.id).text;
     assert!(reply.contains(&question.options[1].label.replace(" (Recommended)", "")), "the answer did not reach the model: {reply}");
 }
+
+#[test]
+#[ignore = "uses the ChatGPT plan"]
+fn codex_makes_a_file_in_a_new_folder() {
+    let dir = store();
+    let store = dir.path();
+    let workspace = store.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let policy = store.join("policy.toml");
+    fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
+    let made = chat::create(store, Provider::OpenAi, None, Some(policy)).unwrap();
+    let turn = chat::send(store, &made.id, "test mcp by making a file says wiggly put it in documents").unwrap();
+    assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
+    let found: Vec<_> = ["Documents/wiggly.txt", "documents/wiggly.txt", "Documents/wiggly", "documents/wiggly"]
+        .iter().map(|path| workspace.join(path)).filter(|path| path.is_file()).collect();
+    let reply = last(store, &made.id).text;
+    assert_eq!(found.len(), 1, "no wiggly file in a new documents folder; reply: {reply}");
+    assert!(fs::read_to_string(&found[0]).unwrap().contains("wiggly"));
+    assert!(!reply.contains("/chats/"), "the reply points at AssCode's private folder: {reply}");
+    println!("REPLY: {reply}");
+    chat::undo(store, &made.id).unwrap();
+    assert!(!workspace.join("Documents").exists() && !workspace.join("documents").exists(), "undo left the new folder behind");
+}

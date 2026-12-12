@@ -443,6 +443,22 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
         format!("{undone:?}"));
 
+    // New folders: made safely for a new file, removed again by undo.
+    let result = call(&client, "write_file", json!({"path": "made/deeper/new.txt", "content": "nested\n"})).await?;
+    suite.check("write_file", "creates missing folders for a new file",
+        fs::read_to_string(ws.join("made/deeper/new.txt")).unwrap_or_default() == "nested\n", text(&result));
+    for (name, path) in [
+        ("never creates a folder inside a protected path", "protected/newdir/x.txt"),
+        ("never creates a folder inside .git", ".git/newdir/x.txt"),
+        ("never creates folders through a symlink", "link_out/newdir/x.txt"),
+        ("refuses a path through a file", "hello.txt/x.txt"),
+    ] {
+        let result = call(&client, "write_file", json!({"path": path, "content": "x"})).await?;
+        let first = Path::new(path).components().next().map(|part| ws.join(part.as_os_str())).unwrap_or_default();
+        suite.check("write_file", name, result.is_error == Some(true) && !ws.join(path).exists()
+            && !first.join("newdir").exists() && !fixture.outside.join("newdir").exists(), text(&result));
+    }
+
     // remember
     let workspace_real = ws.canonicalize()?;
     let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
@@ -609,11 +625,15 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let result = bash("(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1").await?;
     let _ = declining.join();
     suite.check("bash", "switching network off applies to the next command", !text(&result).contains("Connection refused"), text(&result));
+    let result = bash("mkdir -p bashdir/inner && echo from-bash > bashdir/inner/b.txt").await?;
+    suite.check("bash", "a file bash made in new folders is applied",
+        fs::read_to_string(ws.join("bashdir/inner/b.txt")).unwrap_or_default() == "from-bash\n", text(&result));
     let undone = crate::changes::undo_all(&undo, ws);
     suite.check("bash", "every bash change can be undone (edits, new files, deletions)",
         undone.is_ok() && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"
             && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n"
-            && !ws.join("bash-new.txt").exists() && !ws.join("kept.txt").exists(), format!("{undone:?}"));
+            && !ws.join("bash-new.txt").exists() && !ws.join("kept.txt").exists()
+            && !ws.join("made").exists() && !ws.join("bashdir").exists(), format!("{undone:?}"));
 
     // run_command
     let result = call(&client, "run_command", json!({"name": "echo_ok"})).await?;

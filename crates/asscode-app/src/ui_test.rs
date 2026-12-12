@@ -70,7 +70,11 @@ fn desktop_commits_real_operator_actions() {
     fs::create_dir_all(&store).unwrap();
     std::os::unix::fs::PermissionsExt::set_mode(&mut fs::metadata(&store).unwrap().permissions(), 0o700);
     fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    fs::write(store.join("desktop-settings.json"), serde_json::to_vec(&json!({"handoff_roots":[root]})).unwrap()).unwrap();
+    let project = sandbox.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let policy_file = sandbox.path().join("project-policy.toml");
+    fs::write(&policy_file, format!("version = 1\nworkspace = {project:?}\nprotected = []\n[commands]\n")).unwrap();
+    fs::write(store.join("desktop-settings.json"), serde_json::to_vec(&json!({"handoff_roots":[root], "policy": policy_file})).unwrap()).unwrap();
     let approval = Approvals::open(&store, true)
         .unwrap()
         .add(
@@ -121,6 +125,14 @@ fn desktop_commits_real_operator_actions() {
         wait_for(|| capture_view(&app_window, &child, &composer).is_ok());
         popover.popdown();
     }
+    // With a policy open, the tools box names the workspace folder and remembers the owner's choice.
+    let tools_box = widget::<gtk::CheckButton>(&root, "use-tools");
+    wait_for(|| tools_box.is_sensitive() && tools_box.label().is_some_and(|text| text.contains(&project.canonicalize().unwrap().display().to_string())));
+    assert!(!tools_box.is_active(), "off until the owner ticks it");
+    tools_box.set_active(true);
+    wait_for(|| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| text.contains("\"use_tools\": true") || text.contains("\"use_tools\":true")));
+    tools_box.set_active(false);
+    wait_for(|| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| text.contains("\"use_tools\": false") || text.contains("\"use_tools\":false")));
     let submit = widget::<gtk::Button>(&root, "submit-job");
     assert_eq!(submit.label().unwrap(), "Choose a provider first");
     submit.emit_clicked();
@@ -378,6 +390,10 @@ fn desktop_commits_real_operator_actions() {
     fs::create_dir_all(&workspace).unwrap();
     asscode_store::memory::add(&store, &workspace, "Build with make", "model").unwrap();
     widget::<gtk::ToggleButton>(&root, "nav-9").set_active(true);
+    let memory_pick = widget::<gtk::DropDown>(&root, "memory-workspace");
+    wait_for(|| memory_pick.model().is_some_and(|model| model.n_items() == 2));
+    let game = (0..2).find(|index| memory_pick.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == workspace.display().to_string()).unwrap();
+    memory_pick.set_selected(game);
     wait_for(|| widget::<gtk::Entry>(&root, "memory-note").text() == "Build with make");
     widget::<gtk::Entry>(&root, "memory-new").set_text("Ship on Fridays");
     widget::<gtk::Button>(&root, "memory-add").emit_clicked();
