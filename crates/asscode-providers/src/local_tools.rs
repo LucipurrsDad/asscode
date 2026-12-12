@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 pub const TOOLS: [&str; 10] =
     ["read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands", "run_command", "remember"];
 
-/// Characters per prompt (about 3,000 tokens for code and JSON), leaving room for the answer in 4,096 tokens.
-pub const PROMPT_BUDGET: usize = 9_000;
+/// Characters per prompt (under 3,000 tokens for code and JSON), leaving room for the longest reply in 4,096 tokens.
+pub const PROMPT_BUDGET: usize = 8_000;
 /// The owner's instructions and workspace notes, at most (the rest is cut with a note).
 pub const INSTRUCTIONS_BUDGET: usize = 2_400;
 /// One tool result as shown to the model, at most.
@@ -28,12 +28,13 @@ const RESULT_LIMIT: usize = 1_400;
 pub const MAX_ROUNDS: usize = 24;
 
 pub const RULES: &str = "You are a local assistant working through AssCode, one step per reply. Reply with exactly one \
-JSON object. To use a tool: {\"action\":\"tool\",\"tool\":\"<name>\",\"arguments\":{...},\"answer\":\"\"}. When you are \
-done: {\"action\":\"answer\",\"tool\":\"none\",\"arguments\":{},\"answer\":\"<your answer to the owner>\"}. You only see \
+JSON object. To use a tool: {\"action\":\"tool\",\"tool\":\"<name>\",\"arguments\":{...}}. When you are done: \
+{\"action\":\"answer\",\"answer\":\"<your answer to the owner>\"}. You only see \
 the owner's folders through these tools; paths are relative to the workspace (\".\" is its root). Look at real files \
 instead of guessing; state as fact only what a tool result showed you. Never say a command ran unless a tool returned \
 its exit status. Prefer edit_file for small changes; every change can be undone by the owner. Rule files (AGENTS.md, \
-CLAUDE.md) change only with the owner's approval: never work around that. If a tool refuses, do not retry the same \
+CLAUDE.md) change only with the owner's approval: never work around that. A file's content in one call is at most 2,400 \
+characters: change big files with edit_file in pieces. If a tool refuses, do not retry the same \
 call; say what was refused. Keep the answer short and to the point.";
 
 pub enum Action {
@@ -47,20 +48,74 @@ pub struct Step {
     pub reply: Reply,
 }
 
-/// The JSON schema every reply must follow (Ollama constrains its output to it; the guard checks it again).
+/// The JSON schema every reply must follow. Ollama turns it into a grammar the output must match, so it also bounds
+/// the reply: each tool's arguments have their own shape with no extra fields, and every string a maximum length. A
+/// free-form reply could run on until the context was full (seen live: a 7B model wrote for 15 minutes).
 pub fn schema(tools: &[Tool]) -> Value {
-    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    names.push("none");
-    json!({
+    let mut variants: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "object",
+                "properties": {"action": {"const": "tool"}, "tool": {"const": tool.name}, "arguments": bounded_arguments(&tool.input_schema)},
+                "required": ["action", "tool", "arguments"],
+                "additionalProperties": false
+            })
+        })
+        .collect();
+    variants.push(json!({
         "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["tool", "answer"]},
-            "tool": {"type": "string", "enum": names},
-            "arguments": {"type": "object"},
-            "answer": {"type": "string"}
-        },
-        "required": ["action", "tool", "arguments", "answer"]
+        "properties": {"action": {"const": "answer"}, "answer": {"type": "string", "minLength": 1, "maxLength": ANSWER_LIMIT}},
+        "required": ["action", "answer"],
+        "additionalProperties": false
+    }));
+    json!({"type": "object", "anyOf": variants})
+}
+
+/// Characters in the final answer, at most.
+const ANSWER_LIMIT: usize = 2_000;
+
+/// Characters a string argument may have: file content and edits get the most room, names and paths little.
+fn string_limit(name: &str) -> usize {
+    match name {
+        "content" | "new_text" => 2_400,
+        "old_text" | "command" => 800,
+        "note" => 600,
+        _ => 300,
+    }
+}
+
+/// An argument that reached its limit was cut off by the grammar mid-value: running the call would act on half of it
+/// (half a file written). Names the first such argument.
+fn cut_argument(arguments: &Value) -> Option<String> {
+    arguments.as_object()?.iter().find_map(|(name, value)| {
+        let limit = string_limit(name);
+        value.as_str().filter(|text| text.chars().count() >= limit).map(|_| format!("{name} (limit {limit} characters)"))
     })
+}
+
+/// A tool's argument schema with every value bounded: file content and edits get the most room, names and paths little.
+fn bounded_arguments(schema: &Value) -> Value {
+    let mut properties = serde_json::Map::new();
+    for (name, spec) in schema["properties"].as_object().into_iter().flatten() {
+        let kinds: Vec<&str> = match &spec["type"] {
+            Value::String(kind) => vec![kind.as_str()],
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let bounded = match kinds.iter().find(|kind| **kind != "null") {
+            Some(&"string") => {
+                json!({"type": "string", "maxLength": string_limit(name)})
+            }
+            Some(&"integer") => json!({"type": "integer", "minimum": 0, "maximum": 1_000_000}),
+            Some(&"boolean") => json!({"type": "boolean"}),
+            // Nothing the local tools take; left out rather than offered unbounded.
+            _ => continue,
+        };
+        properties.insert(name.clone(), bounded);
+    }
+    let required: Vec<&Value> = schema["required"].as_array().into_iter().flatten().filter(|name| name.as_str().is_some_and(|name| properties.contains_key(name))).collect();
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
 }
 
 /// One line per tool: its name, parameters (`?` = optional) and the first sentence of its description.
@@ -205,7 +260,10 @@ pub fn run(
     for _ in 0..MAX_ROUNDS {
         let reply = complete(&prompt(rules, &catalog, task, &steps), &schema)?;
         match parse(&reply) {
-            Ok(Action::Answer(answer)) => {
+            Ok(Action::Answer(mut answer)) => {
+                if answer.chars().count() >= ANSWER_LIMIT {
+                    answer.push_str("… [cut: a local model's answer is limited to 2,000 characters]");
+                }
                 stream.push(&format!("\n{answer}"))?;
                 return Ok(answer);
             }
@@ -216,7 +274,13 @@ pub fn run(
                     return Err(Stop::Failed(anyhow!("stopped: the local model made the same {name} call three times in a row")));
                 }
                 stream.push(&format!("\n[tool: {name} {arguments}]\n"))?;
-                let reply = if tools.iter().any(|tool| tool.name == name) {
+                let reply = if let Some(argument) = cut_argument(&arguments) {
+                    Reply {
+                        text: format!("not run: {argument} was cut off at its limit. Split the work into smaller calls \
+                                       (for example several edit_file calls instead of one large write_file)."),
+                        is_error: true,
+                    }
+                } else if tools.iter().any(|tool| tool.name == name) {
                     call(&name, arguments.clone())?
                 } else {
                     Reply { text: format!("{name} is not one of your tools"), is_error: true }
@@ -273,8 +337,29 @@ mod tests {
     }
 
     #[test]
+    fn the_schema_bounds_every_reply() {
+        let schema = schema(&[tool("read_file")]);
+        let variants = schema["anyOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        let arguments = &variants[0]["properties"]["arguments"];
+        assert_eq!(arguments["additionalProperties"], false);
+        assert_eq!(arguments["properties"]["path"]["maxLength"], 300);
+        assert_eq!(arguments["properties"]["limit"]["type"], "integer", "optional integers lose their null");
+        assert_eq!(variants[1]["properties"]["answer"]["maxLength"], ANSWER_LIMIT);
+        // Every string anywhere in the schema has a maximum length.
+        fn strings_bounded(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => (map.get("type") != Some(&json!("string")) || map.contains_key("maxLength")) && map.values().all(strings_bounded),
+                Value::Array(items) => items.iter().all(strings_bounded),
+                _ => true,
+            }
+        }
+        assert!(strings_bounded(&schema));
+    }
+
+    #[test]
     fn replies_are_parsed_strictly() {
-        assert!(matches!(parse(r#"{"action":"answer","tool":"none","arguments":{},"answer":"done"}"#), Ok(Action::Answer(a)) if a == "done"));
+        assert!(matches!(parse(r#"{"action":"answer","answer":"done"}"#), Ok(Action::Answer(a)) if a == "done"));
         assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"command":"ls"},"answer":""}"#),
             Ok(Action::Tool { name, arguments }) if name == "bash" && arguments["command"] == "ls"));
         assert!(parse(r#"{"action":"tool","tool":"none","arguments":{},"answer":""}"#).is_err());
@@ -315,6 +400,25 @@ mod tests {
         assert_eq!(calls.len(), 1, "an unknown tool never reaches the server");
         let text = std::fs::read_to_string(dir.path().join("stream.txt")).unwrap();
         assert!(text.contains(r#"[tool: read_file {"path":"a.txt"}]"#) && text.ends_with("a.txt says hello"), "{text}");
+    }
+
+    #[test]
+    fn a_value_cut_at_its_limit_is_never_acted_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stream = Stream::create(&dir.path().join("stream.txt")).unwrap();
+        let write = Tool { name: "write_file".into(), description: String::new(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})};
+        let cut = format!(r#"{{"action":"tool","tool":"write_file","arguments":{{"path":"a.txt","content":"{}"}}}}"#, "x".repeat(2_400));
+        let fits = r#"{"action":"tool","tool":"write_file","arguments":{"path":"a.txt","content":"short"}}"#;
+        let long_answer = format!(r#"{{"action":"answer","answer":"{}"}}"#, "y".repeat(ANSWER_LIMIT));
+        let replies = vec![cut, fits.to_owned(), long_answer];
+        let mut replies = replies.into_iter();
+        let mut written = Vec::new();
+        let answer = run(RULES, "write", &[write], &mut |_, _| Ok(replies.next().unwrap()),
+            &mut |_, arguments| { written.push(arguments["content"].as_str().unwrap().to_owned()); Ok(Reply { text: "ok".into(), is_error: false }) },
+            &mut stream).unwrap_or_else(|_| panic!("the loop failed"));
+        assert_eq!(written, ["short"], "the cut-off content was never written");
+        assert!(answer.ends_with("[cut: a local model's answer is limited to 2,000 characters]"));
     }
 
     #[test]
