@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — open_path (asked for by an agent in the owner's AssCode)
+
+- 14th tool: `open_path(path)` shows the owner a folder in the file manager. Checked like read_file (hidden, symlinks resolved, real path inside the folders); a file opens its folder; 3 per minute. The CLI passes only some environment variables to MCP servers, so the request goes through the store and the AssCode window opens it from the owner's session (GIO default handler for the folder URI), checking it again against the owner's folders, and reports back; without the window the tool says so. 4 conformance cases, a per-CLI probe step, unit tests for both sides.
+
 ## 2026-12-12 — Folders instead of policy files
 
 - Owner: the TOML policy was "convoluted", and one folder per policy blocked working in Documents and projects together. Policies now take `folders = [...]` (workspace = their common parent, computed); every tool treats paths outside the folders as hidden, real paths must land inside a folder (symlink escape tested to fail with the old check), scans walk each folder only, bash gets one overlay per folder (read-only folders mounted read-only), git-ignore per folder. Desktop: a *Folders* page (Add folder…, Read only, Remove) edits one managed policy (`folders.toml`, validated by the real loader, rolled back if refused); the open policy migrates once. Instructions list the folders, read each folder's AGENTS.md/CLAUDE.md and memory notes. 8 new conformance cases (multi-folder), folders unit tests, desktop test with screenshot.

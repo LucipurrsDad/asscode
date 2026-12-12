@@ -155,3 +155,54 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
     root.connect_map(move |_| fill());
     root
 }
+
+/// The window's side of the `open_path` tool: a folder may be opened when it is a real folder (not a symlink) inside
+/// one of the owner's folders. Returns the folder to open.
+pub fn openable(folder: &std::path::Path, places: &Places) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(folder.is_absolute(), "not an absolute path");
+    let real = folder.canonicalize().map_err(|_| anyhow::anyhow!("that folder does not exist"))?;
+    anyhow::ensure!(real == folder, "the path goes through a symbolic link");
+    anyhow::ensure!(real.is_dir(), "not a folder");
+    let (profile, _) = asscode_policy::profile::Profile::load(&places.policy).map_err(|_| anyhow::anyhow!("no folders are set up in AssCode"))?;
+    anyhow::ensure!(profile.contains(&real), "that folder is not one of the owner's folders");
+    Ok(real)
+}
+
+/// Open the folders models asked to show (open_path), in the owner's file manager, from this window's own desktop
+/// session. Checked again here; files are never opened, only folders.
+pub fn watch_opens(store: PathBuf) {
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(600), move || {
+        for request in asscode_store::opens::pending(&store) {
+            let outcome = Places::from_env().and_then(|places| openable(&request.folder, &places)).and_then(|folder| {
+                let uri = gio::File::for_path(&folder).uri();
+                gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).map_err(|error| anyhow::anyhow!("{error}"))
+            });
+            let _ = asscode_store::opens::finish(&store, &request.id, &match outcome {
+                Ok(()) => asscode_store::opens::Outcome { opened: true, error: String::new() },
+                Err(error) => asscode_store::opens::Outcome { opened: false, error: format!("{error:#}") },
+            });
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_real_folders_inside_the_owners_folders_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let games = home.join("Games");
+        std::fs::create_dir_all(games.join("Level")).unwrap();
+        std::fs::create_dir_all(home.join("Private")).unwrap();
+        std::fs::write(games.join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(home.join("Private"), games.join("link")).unwrap();
+        let places = super::Places { home: home.clone(), policy: home.join(".config/asscode/policies/folders.toml") };
+        crate::folders::add(&places, &games).unwrap();
+        assert_eq!(super::openable(&games.join("Level"), &places).unwrap(), games.join("Level"));
+        assert!(super::openable(&home.join("Private"), &places).is_err(), "not one of the folders");
+        assert!(super::openable(&games.join("link"), &places).is_err(), "through a symlink");
+        assert!(super::openable(&games.join("run.sh"), &places).is_err(), "files are never opened");
+        assert!(super::openable(std::path::Path::new("Games"), &places).is_err(), "relative");
+    }
+}

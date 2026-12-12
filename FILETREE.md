@@ -13,7 +13,7 @@ asscode/
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama, admission, live transcripts
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
-│   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs)
+│   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers

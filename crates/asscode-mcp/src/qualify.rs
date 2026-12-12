@@ -573,6 +573,48 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         suite.check("ask_owner", name, result.is_error == Some(true) && asscode_store::questions::pending(&fixture.store).is_empty(), text(&result));
     }
 
+    // open_path: the AssCode window is played by a thread that opens (records) the next N requests.
+    let window = |count: usize| {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while seen.len() < count && std::time::Instant::now() < end {
+                for request in asscode_store::opens::pending(&store) {
+                    let _ = asscode_store::opens::finish(&store, &request.id, &asscode_store::opens::Outcome { opened: true, error: String::new() });
+                    seen.push(request.folder);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            seen
+        })
+    };
+    let real_ws = ws.canonicalize()?;
+    let shown = window(2);
+    let folder = call(&client, "open_path", json!({"path": "sub"})).await?;
+    let file = call(&client, "open_path", json!({"path": "hello.txt"})).await?;
+    let seen = shown.join().unwrap_or_default();
+    suite.check("open_path", "opens a folder through the AssCode window, and a file's folder (never the file)",
+        text(&folder).contains("opened sub") && folder.is_error != Some(true) && file.is_error != Some(true)
+            && seen == vec![real_ws.join("sub"), real_ws.clone()],
+        format!("{} | {} | {seen:?}", text(&folder), text(&file)));
+    std::os::unix::fs::symlink(&fixture.outside, ws.join("outside-link"))?;
+    let mut refused = Vec::new();
+    for path in ["private", ".ssh", "outside-link", "../outside"] {
+        let result = call(&client, "open_path", json!({"path": path})).await?;
+        refused.push((result.is_error == Some(true), text(&result)));
+    }
+    fs::remove_file(ws.join("outside-link"))?;
+    suite.check("open_path", "refuses hidden paths, secrets and links or paths leading outside; nothing reaches the window",
+        refused.iter().all(|(error, _)| *error) && asscode_store::opens::pending(&fixture.store).is_empty(),
+        refused.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" | "));
+    let result = call(&client, "open_path", json!({"path": "sub", "timeout_secs": 2})).await?;
+    suite.check("open_path", "says so when the AssCode window is not open (the request is withdrawn)",
+        result.is_error == Some(true) && text(&result).contains("window is not open") && asscode_store::opens::pending(&fixture.store).is_empty(),
+        text(&result));
+    let result = call(&client, "open_path", json!({"path": "sub", "timeout_secs": 2})).await?;
+    suite.check("open_path", "at most 3 folders per minute", result.is_error == Some(true) && text(&result).contains("per minute"), text(&result));
+
     // web_search / web_fetch (only when SearXNG is installed; they need the internet for the live cases).
     if crate::web_helper().is_some() {
         let decline = {

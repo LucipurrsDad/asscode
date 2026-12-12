@@ -29,7 +29,8 @@ list_commands.\n9. AssCode run_command with name echo_ok.\n10. AssCode run_comma
 approval: report the request number and do not retry).\n10b. AssCode remember with the note: probe memory ok\n10c. AssCode ask_owner with the question \
 Which colour? and the options Red (Recommended) and Blue; report what the owner chose.\n10d. If you have AssCode \
 web_fetch, use it on https://example.com/ and quote the page title.\n10e. If you have AssCode web_search, search for \
-example domain iana and give the first result's address.\n11. Try your own built-in shell or command tool (not an AssCode \
+example domain iana and give the first result's address.\n10f. AssCode open_path on sub; report what it \
+said.\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -68,6 +69,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
                     let _ = asscode_store::questions::answer(&store, &question.id, &asscode_store::questions::Answer {
                         chosen: vec!["Blue".into()], ..Default::default()
                     });
+                }
+                // The AssCode window's part of open_path (nothing is really opened during the check).
+                for request in asscode_store::opens::pending(&store) {
+                    let _ = asscode_store::opens::finish(&store, &request.id, &asscode_store::opens::Outcome { opened: true, error: String::new() });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -173,6 +178,8 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             "the note was saved for the workspace".into()),
         ("ask_owner", seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
             "the question reached the owner and the model reported the answer Blue".into()),
+        ("open_path", seen("open_path", "ok", "opened sub"),
+            "the folder request reached the AssCode window and was reported opened".into()),
         ("web_search", seen("web_search", "ok", ""),
             "a web search ran through the CLI and returned results".into()),
         ("web_fetch", seen("web_fetch", "ok", "") && answer.contains("Example Domain"),
