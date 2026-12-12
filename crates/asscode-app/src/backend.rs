@@ -159,7 +159,7 @@ pub struct Backend {
     settings: Settings,
     pub providers: Vec<asscode_providers::Status>,
     /// Off only for tests that queue real jobs (ASSCODE_DESKTOP_NO_AUTOSTART), read once when the window opens.
-    autostart_enabled: bool,
+    pub(crate) autostart_enabled: bool,
 }
 
 impl Backend {

@@ -100,8 +100,10 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => false,
         };
+        // A newer supervisor message replaces an older one (at launch "Starting supervisor…" is still waiting when the
+        // supervisor comes online); only an error is kept in front of it.
         match backend.lifecycle_notice() {
-            Ok(Some(text)) if notice.is_none() => notice = Some(Ok(text)),
+            Ok(Some(text)) if !matches!(notice, Some(Err(_))) => notice = Some(Ok(text)),
             Err(error) => notice = Some(Err(error)),
             _ => {}
         }
@@ -109,7 +111,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
         if std::time::Instant::now() >= next_restart {
             next_restart = std::time::Instant::now() + Duration::from_secs(3);
             match backend.keep_running() {
-                Ok(Some(text)) if notice.is_none() => notice = Some(Ok(text)),
+                Ok(Some(text)) if !matches!(notice, Some(Err(_))) => notice = Some(Ok(text)),
                 Err(error) => notice = Some(Err(error)),
                 _ => {}
             }

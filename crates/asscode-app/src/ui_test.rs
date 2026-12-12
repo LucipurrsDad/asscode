@@ -555,3 +555,42 @@ fn supervisor_state_reaches_the_window_on_every_page() {
     let _ = worker_thread.join();
     assert!(seen_online, "the Chat page never heard that the supervisor is online");
 }
+
+/// At launch the supervisor comes online while providers are being detected (seconds), so the first report carries
+/// both "Starting supervisor…" and "Supervisor online."; the newer one must win, or the window keeps saying
+/// "Starting supervisor…" forever.
+#[test]
+#[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
+fn the_last_supervisor_message_is_online() {
+    let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+        .find(|path| path.is_file()).expect("cargo build first");
+    unsafe { std::env::set_var("ASSCODE_SUPERVISOR_EXE", &exe) };
+    let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut backend = Backend::open(store.clone()).unwrap();
+    backend.autostart_enabled = true;
+    let (send, requests) = std::sync::mpsc::channel();
+    let (updates, receive) = std::sync::mpsc::channel();
+    let worker_thread = thread::spawn(move || worker(backend, requests, updates));
+    let mut last = String::new();
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end && last != "Supervisor online." {
+        if let Ok(update) = receive.recv_timeout(Duration::from_millis(200))
+            && let Some(Ok(text)) = update.notice
+        {
+            last = text;
+        }
+    }
+    let (done, finished) = std::sync::mpsc::channel();
+    let _ = send.send(Request::Shutdown(done));
+    let _ = finished.recv_timeout(Duration::from_secs(10));
+    let _ = worker_thread.join();
+    for _ in 0..50 {
+        if !asscode_core::supervisor::online(&store).unwrap_or(false) { break; }
+        let _ = asscode_core::supervisor::request_stop(&store);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(last, "Supervisor online.", "the window was left saying {last:?}");
+}
