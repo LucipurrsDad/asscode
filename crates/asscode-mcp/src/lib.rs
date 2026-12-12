@@ -82,6 +82,8 @@ const SEARCH_LIMIT_MAX: usize = 500;
 const SEARCH_OUTPUT_LIMIT: usize = 24_000;
 const SEARCH_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const BASH_CHANGE_LIMIT: usize = 500;
+/// bash: at most this many hidden paths (each is a whiteout in the sandbox's mask layer).
+const MASK_LIMIT: usize = 50_000;
 const BASH_FILE_LIMIT: usize = 16 * 1024 * 1024;
 const BIG_WALK_LIMIT: usize = 3_000_000;
 /// How long a bash call waits for the owner to answer "turn network on?".
@@ -235,6 +237,9 @@ pub struct SandboxFolder {
     upper: PathBuf,
     work: PathBuf,
     read_only: bool,
+    /// Whiteouts for this folder's hidden paths (see sandbox_plan), if it has any.
+    #[serde(default)]
+    mask: Option<PathBuf>,
 }
 
 /// Everything a sandboxed command needs (see sandbox_plan); a background job keeps it in its spec.json.
@@ -265,6 +270,7 @@ impl SandboxPlan {
                 work: &folder.work,
                 at: &folder.root,
                 read_only: folder.read_only,
+                mask: folder.mask.as_deref(),
             })
             .collect();
         asscode_sandbox::run_shell(
@@ -598,7 +604,7 @@ impl AssCodeTools {
                 fs::create_dir_all(dir).map_err(|error| error.to_string())?;
             }
             let read_only = self.protected(&root);
-            folders.push(SandboxFolder { root, real, upper, work, read_only });
+            folders.push(SandboxFolder { root, real, upper, work, read_only, mask: None });
         }
         let writable = |relative: &Path| folders.iter().any(|folder| !folder.read_only && relative.starts_with(&folder.root));
         // Hidden in the sandbox: protected paths inside writable folders, and hard-linked files that may share their
@@ -621,10 +627,10 @@ impl AssCodeTools {
         let scanned = self.scan_folders(false)?;
         let linked: Vec<PathBuf> =
             scanned.linked.iter().filter(|group| self.link_hidden(group)).flat_map(|group| group.paths.iter().cloned()).collect();
-        if linked.len() > 4000 {
+        if linked.len() > MASK_LIMIT {
             return Err(format!(
                 "your folders have {} hard-linked files that share contents with files outside them, too many to hide in \
-                 the sandbox (limit 4000). Most are in: {}. Choose a narrower folder in AssCode's Folders page.",
+                 the sandbox (limit {MASK_LIMIT}). Most are in: {}. Choose a narrower folder in AssCode's Folders page.",
                 linked.len(),
                 busiest_folders(&linked)
             ));
@@ -647,12 +653,47 @@ impl AssCodeTools {
                 Err(_) => {}
             }
         }
-        if secret_dirs.len() + secret_files.len() > 4000 {
-            return Err("your folders have more than 4000 hidden files; choose narrower folders in AssCode's Folders page".into());
+        if secret_dirs.len() + secret_files.len() > MASK_LIMIT {
+            return Err(format!("your folders have more than {MASK_LIMIT} hidden files; choose narrower folders in AssCode's Folders page"));
         }
         let hidden_secrets = secret_dirs.len() + secret_files.len();
         hidden_dirs.extend(secret_dirs);
         hidden_files.extend(secret_files);
+        // Every hidden path becomes a whiteout in a mask layer over its folder: in the sandbox it is not there at all
+        // (not listed, not openable), instead of an empty stand-in that still shows its name.
+        for folder in &mut folders {
+            let mask = folder.upper.parent().ok_or("bad overlay folder")?.join("mask");
+            if mask.exists() {
+                fs::remove_dir_all(&mask).map_err(|error| format!("could not clear the sandbox mask: {error}"))?;
+            }
+            let mut inside: Vec<PathBuf> = hidden_dirs
+                .iter()
+                .chain(&hidden_files)
+                .filter_map(|path| path.strip_prefix(&folder.root).ok().map(Path::to_path_buf))
+                .filter(|inner| !inner.as_os_str().is_empty())
+                .collect();
+            if inside.is_empty() {
+                continue;
+            }
+            inside.sort();
+            inside.dedup();
+            fs::create_dir_all(&mask).map_err(|error| error.to_string())?;
+            let mut masked: Vec<PathBuf> = Vec::new();
+            for inner in inside {
+                // A path inside one that is already gone needs nothing more.
+                if masked.iter().any(|gone| inner.starts_with(gone)) {
+                    continue;
+                }
+                let target = mask.join(&inner);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                whiteout(&target).map_err(|error| format!("could not hide {} in the sandbox: {error}", inner.display()))?;
+                masked.push(inner);
+            }
+            folder.mask = Some(mask);
+        }
+        let (hidden_dirs, hidden_files): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         Ok(SandboxPlan {
             root: ws,
             folders,
@@ -735,7 +776,11 @@ impl AssCodeTools {
             ));
         }
         if plan.hidden_secrets > 0 {
-            text.push_str(&format!("({} hidden path(s), such as secrets, are not visible in the sandbox)\n", plan.hidden_secrets));
+            text.push_str(&format!(
+                "({} path(s) with secret-looking names, or that the owner hid, are left out of the sandbox entirely; nothing \
+                 else is hidden)\n",
+                plan.hidden_secrets
+            ));
         }
         if plan.hidden_links > 0 {
             let mut shown: Vec<String> = plan.named_links.iter().take(30).cloned().collect();
@@ -949,6 +994,17 @@ fn is_unreal_project(ws: &Path) -> bool {
 
 /// Network failures as common tools report them.
 /// The three folders holding the most of these paths, for an error message ("a/b (1200), c (300)").
+/// An overlay whiteout (character device 0/0): over a lower layer, the path it names is not there. Unprivileged
+/// processes may create it (Linux 5.8+).
+fn whiteout(path: &Path) -> std::io::Result<()> {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| std::io::Error::other("bad path"))?;
+    if unsafe { libc::mknod(name.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn busiest_folders(paths: &[PathBuf]) -> String {
     let mut counts: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     for path in paths {

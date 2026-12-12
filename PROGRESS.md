@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — hidden means not there
+
+- bash hid paths with an empty stand-in (/dev/null, an empty tmpfs) that still showed the name. Now every hidden path (secrets, the owner's hidden list, protected paths, hard links that must stay hidden) is an overlay whiteout in a per-folder mask layer (read-only folders get a read-only overlay with it): not listed, not openable. Verified unprivileged whiteouts and bwrap layer order on this kernel; conformance case; on the owner's folders `ls -a Documents` no longer shows the recovery codes. Cap raised from 4,000 to 50,000 (whiteouts are files, not mounts).
+
 ## 2026-12-12 — first end-to-end job run (owner asked), two bugs found
 
 - A real Claude haiku job on a scratch store and project: queued -> running -> waiting_review in 10 s; list_dir, read_file x2, edit_file (the fix), bash ran the test (exit 0); diff, evidence page, approve (History) and undo all correct. Now repeatable: scripts/e2e-job.sh (one small model request; not in the automatic gate).

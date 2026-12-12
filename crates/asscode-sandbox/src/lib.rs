@@ -191,6 +191,9 @@ pub struct Layer<'a> {
     /// Where it appears, relative to /workspace (empty: /workspace itself, when there is one folder).
     pub at: &'a Path,
     pub read_only: bool,
+    /// A layer of overlay whiteouts put over `lower`: the paths it names are simply not there (hidden files and folders
+    /// are left out of listings, not just emptied).
+    pub mask: Option<&'a Path>,
 }
 
 /// The owner's folders for a shell command, each a `Layer`, mounted at their real paths under `root` (the folders'
@@ -277,10 +280,27 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     command.arg("--dir").arg(overlay.root);
     for layer in overlay.layers {
         let at = overlay.root.join(layer.at);
-        if layer.read_only {
-            command.arg("--ro-bind").arg(layer.lower).arg(&at);
-        } else {
-            command.arg("--overlay-src").arg(layer.lower).arg("--overlay").arg(layer.upper).arg(layer.work).arg(&at);
+        match (layer.read_only, layer.mask) {
+            (true, None) => {
+                command.arg("--ro-bind").arg(layer.lower).arg(&at);
+            }
+            (true, Some(mask)) => {
+                command.arg("--overlay-src").arg(layer.lower).arg("--overlay-src").arg(mask).arg("--ro-overlay").arg(&at);
+            }
+            (false, None) => {
+                command.arg("--overlay-src").arg(layer.lower).arg("--overlay").arg(layer.upper).arg(layer.work).arg(&at);
+            }
+            (false, Some(mask)) => {
+                command
+                    .arg("--overlay-src")
+                    .arg(layer.lower)
+                    .arg("--overlay-src")
+                    .arg(mask)
+                    .arg("--overlay")
+                    .arg(layer.upper)
+                    .arg(layer.work)
+                    .arg(&at);
+            }
         }
     }
     for dir in overlay.hidden_dirs {

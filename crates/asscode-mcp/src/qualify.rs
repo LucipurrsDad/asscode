@@ -752,6 +752,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
     let result = bash("cat .env github-recovery-codes.txt keys/id_rsa .ssh/config private/notes.txt; grep -r SECRET- . 2>/dev/null; cat allowed.pem").await?;
     suite.check("bash", "cannot read secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("ALLOWED-CERT"), text(&result));
+    let result = bash("ls -a; ls -a keys 2>&1").await?;
+    let listing = text(&result);
+    suite.check("bash", "hidden paths are not listed at all (secrets, hidden folders, protected paths)",
+        listing.contains("hello.txt") && listing.contains("allowed.pem") && !listing.contains(".env\n") && !listing.contains("github-recovery-codes")
+            && !listing.contains("id_rsa") && !listing.contains("private\n") && !listing.contains("protected\n") && !listing.contains(".ssh"),
+        listing);
     // Between two bash calls the owner adds a secret deep down and a hard link to a file outside: the cached scan
     // must notice both (only changed folders are read again).
     fs::write(ws.join("sub/.env.local"), "SECRET-NEW-ENV\n")?;
