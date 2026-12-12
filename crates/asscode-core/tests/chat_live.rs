@@ -65,3 +65,64 @@ fn claude_chat_uses_tools_and_undo() {
     assert_eq!(fs::read_to_string(workspace.join("notes.txt")).unwrap(), "alpha\n");
     assert_eq!(chat::undoable(store, &made.id), 0);
 }
+
+#[test]
+fn a_finished_job_continues_as_a_chat() {
+    let dir = store();
+    let store = dir.path();
+    let prompt = store.join("prompt.txt");
+    fs::write(&prompt, "Plan the save system.").unwrap();
+    let spec: asscode_core::queue::TaskSpec = serde_json::from_value(serde_json::json!({
+        "key": "job-1", "title": "Save system plan", "priority": "normal", "handoff_key": null,
+        "steps": [{"kind": "provider", "provider": "claude", "model": "haiku", "prompt": prompt, "timeout_secs": 60, "policy": null}]
+    }))
+    .unwrap();
+    asscode_core::queue::Queue::open(store, true).unwrap().add(spec).unwrap();
+    let attempt = store.join("attempts/1");
+    fs::create_dir_all(&attempt).unwrap();
+    fs::write(attempt.join("task"), "job-1").unwrap();
+    fs::write(attempt.join("result.json"), r#"{"answer": "Use slots with checksums."}"#).unwrap();
+    let made = chat::from_task(store, "job-1").unwrap();
+    assert_eq!((made.provider, made.model.as_deref()), (Provider::Claude, Some("haiku")));
+    assert_eq!(made.title, "Continued: Save system plan");
+    let shown = chat::messages(store, &made.id);
+    assert_eq!(shown.iter().map(|message| message.role.as_str()).collect::<Vec<_>>(), ["you", "model"]);
+    assert_eq!(shown[1].text, "Use slots with checksums.");
+    // The first message carries the job, later ones do not.
+    let turn = chat::send(store, &made.id, "Now add cloud saves.").unwrap();
+    let first = fs::read_to_string(store.join("chats").join(&made.id).join("turns").join(turn.to_string()).join("prompt.txt")).unwrap();
+    assert!(first.contains("Plan the save system.") && first.contains("Use slots with checksums.") && first.ends_with("Now add cloud saves."));
+    assert!(chat::from_task(store, "missing").is_err());
+}
+
+#[test]
+#[ignore = "uses the Claude plan; run on its own (it sets XDG_CONFIG_HOME)"]
+fn instructions_and_memory_reach_every_chat() {
+    let dir = store();
+    let store = dir.path();
+    let config = store.join("config");
+    fs::create_dir_all(config.join("asscode")).unwrap();
+    fs::write(config.join("asscode/AGENTS.md"), "Always end every reply with the word MANGO.\n").unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+    let workspace = store.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("AGENTS.md"), "Always start every reply with the word BANANA.\n").unwrap();
+    let policy = store.join("policy.toml");
+    fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
+    let first = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy.clone())).unwrap();
+    let turn = chat::send(store, &first.id, "Say hello in three words.").unwrap();
+    assert_eq!(chat::turn_worker(store, &first.id, turn), 0, "{:?}", last(store, &first.id));
+    let reply = last(store, &first.id).text;
+    assert!(reply.trim_start().trim_start_matches(['*', '#', ' ']).starts_with("BANANA"), "project AGENTS.md was not followed: {reply}");
+    assert!(reply.trim_end().trim_end_matches(['.', '!', '*']).ends_with("MANGO"), "global instructions were not followed: {reply}");
+    let turn = chat::send(store, &first.id, "Use the remember tool to save this note exactly: The deploy target is staging-7.").unwrap();
+    assert_eq!(chat::turn_worker(store, &first.id, turn), 0, "{:?}", last(store, &first.id));
+    let notes = asscode_store::memory::load(store, &workspace.canonicalize().unwrap()).notes;
+    assert!(notes.iter().any(|note| note.text.contains("staging-7")), "no memory note saved: {notes:?}");
+    // A brand-new chat in the same workspace knows it.
+    let second = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
+    let turn = chat::send(store, &second.id, "According to your memory notes for this workspace, what is the deploy target? Do not use any tools.").unwrap();
+    assert_eq!(chat::turn_worker(store, &second.id, turn), 0, "{:?}", last(store, &second.id));
+    let reply = last(store, &second.id).text;
+    assert!(reply.contains("staging-7"), "the new chat did not get the memory note: {reply}");
+}

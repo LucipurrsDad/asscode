@@ -37,6 +37,8 @@ type Rebuild = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 pub struct ChatPage {
     pub root: gtk::Box,
+    /// Open a chat (by id) in a tab and show it.
+    pub open: Rc<dyn Fn(String)>,
     /// Call when the provider list changes.
     pub refresh_providers: Rc<dyn Fn()>,
 }
@@ -657,5 +659,21 @@ pub fn build(
         });
     }
 
-    ChatPage { root, refresh_providers }
+    let open: Rc<dyn Fn(String)> = {
+        let state = Rc::clone(&state);
+        let rebuild_tabs = Rc::clone(&rebuild_tabs);
+        Rc::new(move |id: String| {
+            {
+                let mut state = state.borrow_mut();
+                let tab = Tab::Chat(id);
+                if !state.tabs.contains(&tab) {
+                    state.tabs.push(tab.clone());
+                }
+                state.active = Some(tab);
+                state.shown = None;
+            }
+            rebuild_tabs();
+        })
+    };
+    ChatPage { root, open, refresh_providers }
 }

@@ -222,8 +222,15 @@ fn qualify(tools_only: bool) -> Result<()> {
                 Err(error) => json!({"error": format!("{error:#}")}),
             };
             clis.insert(provider.id().into(), value);
-            if let Ok(report) = report {
-                record.clis.insert(provider.id().into(), report);
+            match report {
+                Ok(mut report) => {
+                    report.binary = record.binary.clone();
+                    record.clis.insert(provider.id().into(), report);
+                }
+                // A check that could not run proves nothing: no earlier result stands in for it.
+                Err(_) => {
+                    record.clis.remove(provider.id());
+                }
             }
         }
         asscode_mcp::qualify::save(&record)?;

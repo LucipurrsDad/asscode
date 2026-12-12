@@ -354,6 +354,16 @@ impl Queue {
         Ok(tasks.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A task's definition as it was queued.
+    pub fn spec(&self, key: &str) -> Result<TaskSpec> {
+        let definition: String = self
+            .0
+            .query_row("SELECT definition FROM task WHERE key = ?1", [key], |row| row.get(0))
+            .optional()?
+            .context("no such task")?;
+        Ok(serde_json::from_str(&definition)?)
+    }
+
     pub fn events(&self, after: i64) -> Result<Vec<Event>> {
         let mut query = self.0.prepare(
             "SELECT sequence, task_key, state, reason, step_index, event_time

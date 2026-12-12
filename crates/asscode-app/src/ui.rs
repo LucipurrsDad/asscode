@@ -1,6 +1,6 @@
 use crate::{
     APP_ID,
-    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_CHAT, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
+    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_CHAT, PAGE_MEMORY, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
     glass,
     theme::{self, Appearance, MATERIALS},
 };
@@ -273,6 +273,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (1, "Handoffs"),
         (2, "Approvals"),
         (3, "Policy"),
+        (PAGE_MEMORY, "Memory"),
         (4, "Appearance"),
         (PAGE_SETTINGS, "Settings"),
     ] {
@@ -406,13 +407,16 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let archive = gtk::Button::with_label("Archive");
     let retry = gtk::Button::with_label("Retry step");
     let cancel = gtk::Button::with_label("Cancel task");
+    let continue_chat = gtk::Button::with_label("Continue in chat");
+    continue_chat.set_widget_name("continue-chat");
+    continue_chat.set_tooltip_text(Some("Open a chat with the same model that already knows this job's request and answer"));
     let undo = gtk::Button::with_label("Undo file changes");
     undo.set_widget_name("undo-changes");
     undo.add_css_class("destructive-action");
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &undo, &allow, &deny] {
+    for button in [&approve, &revise, &archive, &retry, &cancel, &continue_chat, &undo, &allow, &deny] {
         decisions.append(button);
     }
 
@@ -629,6 +633,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         ("external_mcp", "My own MCP servers (for example Unreal EngineWire)",
          "Gives the model the MCP servers listed under [mcp_servers] in the open policy, limited to the tools listed there. \
           They act outside AssCode's sandbox (for example in the Unreal editor), so AssCode cannot undo what they do."),
+        ("session_logs", "Keep SESSION.md and FILETREE.md up to date",
+         "Models with tools keep two files in the workspace root current when they change files: SESSION.md (stage, what was \
+          done, next steps) and FILETREE.md (the file tree with a line per file), so the next session can pick up from there."),
     ]
     .into_iter()
     .map(|(key, title, detail)| {
@@ -654,7 +661,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let current = asscode_store::settings::load(&store);
             loading.set(true);
             for (switch, key) in &toggles {
-                switch.set_active(match *key { "network" => current.network, _ => current.external_mcp });
+                switch.set_active(match *key { "network" => current.network, "session_logs" => current.session_logs, _ => current.external_mcp });
             }
             loading.set(false);
         }
@@ -669,10 +676,179 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 return;
             }
             let mut current = asscode_store::settings::load(&store);
-            match key { "network" => current.network = switch.is_active(), _ => current.external_mcp = switch.is_active() }
+            match key {
+                "network" => current.network = switch.is_active(),
+                "session_logs" => current.session_logs = switch.is_active(),
+                _ => current.external_mcp = switch.is_active(),
+            }
             show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));
         });
     }
+    // AssCode's own instructions for every model, in ~/.config/asscode/AGENTS.md.
+    let instructions_path = asscode_store::settings::global_instructions_path();
+    settings_view.append(&label("Instructions for every model", "detail-title"));
+    let instructions_note = label(
+        "Given to Claude, OpenAI and Ollama alike in every chat and job, before the project's own AGENTS.md and CLAUDE.md. \
+         Saved as ~/.config/asscode/AGENTS.md.",
+        "muted",
+    );
+    instructions_note.set_wrap(true);
+    settings_view.append(&instructions_note);
+    let (instructions_scroll, instructions_view) = editor(false);
+    instructions_view.set_widget_name("global-instructions");
+    instructions_scroll.set_min_content_height(120);
+    instructions_scroll.set_vexpand(true);
+    instructions_scroll.add_css_class("material-card");
+    if let Some(path) = &instructions_path {
+        instructions_view.buffer().set_text(&std::fs::read_to_string(path).unwrap_or_default());
+    }
+    settings_view.append(&instructions_scroll);
+    let save_instructions = gtk::Button::with_label("Save instructions");
+    save_instructions.set_widget_name("save-instructions");
+    save_instructions.set_halign(gtk::Align::Start);
+    settings_view.append(&save_instructions);
+    {
+        let notice = notice.clone();
+        let view = instructions_view.clone();
+        save_instructions.connect_clicked(move |_| {
+            let text = edit_text(&view);
+            let result = (|| -> Result<String> {
+                let path = instructions_path.clone().context("no config folder")?;
+                std::fs::create_dir_all(path.parent().context("bad path")?)?;
+                let temporary = path.with_extension("md.new");
+                std::fs::write(&temporary, text.as_bytes())?;
+                std::fs::rename(&temporary, &path)?;
+                Ok(if text.trim().is_empty() { "Instructions cleared.".into() } else { "Instructions saved; they apply from the next message.".into() })
+            })();
+            show_notice(&notice, result);
+        });
+    }
+    // Codex runs with AssCode's own Codex home (so its global AGENTS.md stays out); it needs its own sign-in once.
+    settings_view.append(&label("Codex sign-in for AssCode", "detail-title"));
+    let codex_state = label("Checking…", "muted");
+    codex_state.set_widget_name("codex-login-state");
+    codex_state.set_wrap(true);
+    codex_state.set_selectable(true);
+    settings_view.append(&codex_state);
+    let codex_login = gtk::Button::with_label("Log in to Codex");
+    codex_login.set_widget_name("codex-login");
+    codex_login.set_halign(gtk::Align::Start);
+    settings_view.append(&codex_login);
+    let check_codex: Rc<dyn Fn()> = {
+        let codex_state = codex_state.clone();
+        Rc::new(move || {
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = send.send(asscode_providers::codex_login_status());
+            });
+            let codex_state = codex_state.clone();
+            glib::timeout_add_local(Duration::from_millis(150), move || match receive.try_recv() {
+                Ok(result) => {
+                    codex_state.set_text(&match result {
+                        Ok(text) => text,
+                        Err(error) => format!(
+                            "{error:#}. AssCode gives Codex its own home folder so your global ~/.codex/AGENTS.md is not mixed in; \
+                             sign in once here (your normal Codex login is not touched)."
+                        ),
+                    });
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(_) => glib::ControlFlow::Break,
+            });
+        })
+    };
+    check_codex();
+    {
+        let codex_state = codex_state.clone();
+        let check_codex = Rc::clone(&check_codex);
+        let refresh = refresh.clone();
+        codex_login.connect_clicked(move |button| {
+            let mut child = match asscode_providers::codex_login() {
+                Ok(child) => child,
+                Err(error) => {
+                    codex_state.set_text(&format!("{error:#}"));
+                    return;
+                }
+            };
+            button.set_sensitive(false);
+            codex_state.set_text("Starting Codex sign-in… finish it in your browser.");
+            let (send, receive) = mpsc::channel::<std::result::Result<String, bool>>();
+            for stream in [child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+                let send = send.clone();
+                thread::spawn(move || {
+                    use std::io::BufRead;
+                    for line in std::io::BufReader::new(stream).lines().map_while(|line| line.ok()) {
+                        if let Some(start) = line.find("https://") {
+                            let link: String = line[start..].split_whitespace().next().unwrap_or_default().to_owned();
+                            let _ = send.send(Ok(link));
+                        }
+                    }
+                });
+            }
+            thread::spawn(move || {
+                let finished = child.wait().is_ok_and(|status| status.success());
+                let _ = send.send(Err(finished));
+            });
+            let codex_state = codex_state.clone();
+            let check_codex = Rc::clone(&check_codex);
+            let refresh = refresh.clone();
+            let button = button.clone();
+            glib::timeout_add_local(Duration::from_millis(200), move || {
+                for message in receive.try_iter() {
+                    match message {
+                        Ok(link) => codex_state.set_text(&format!(
+                            "Finish signing in with your ChatGPT account in the browser. If it did not open, open this link: {link}"
+                        )),
+                        Err(finished) => {
+                            button.set_sensitive(true);
+                            if finished {
+                                // Prove Codex with this build before it is used (one small request on the ChatGPT plan).
+                                codex_state.set_text("Signed in. Checking that Codex keeps its own tools off and AssCode's tools work through it…");
+                                let (send, receive) = mpsc::channel();
+                                thread::spawn(move || {
+                                    let result = asscode_providers::asscode_exe()
+                                        .ok_or_else(|| "the asscode command is not installed".to_owned())
+                                        .and_then(|exe| {
+                                            std::process::Command::new(exe).arg("qualify").output().map_err(|error| error.to_string())
+                                        })
+                                        .map(|output| {
+                                            let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+                                            summary["clis"]["openai"].clone()
+                                        });
+                                    let _ = send.send(result);
+                                });
+                                let codex_state = codex_state.clone();
+                                let check_codex = Rc::clone(&check_codex);
+                                let refresh = refresh.clone();
+                                glib::timeout_add_local(Duration::from_millis(300), move || match receive.try_recv() {
+                                    Ok(result) => {
+                                        match result {
+                                            Ok(openai) if openai["passed"] == true && openai["tools_through_mcp"] == true => check_codex(),
+                                            Ok(openai) => codex_state.set_text(&format!(
+                                                "Signed in, but Codex did not pass AssCode's check, so it is not used: {}",
+                                                openai["error"].as_str().map(String::from).unwrap_or_else(|| openai.to_string())
+                                            )),
+                                            Err(error) => codex_state.set_text(&format!("Signed in, but the check could not run: {error}")),
+                                        }
+                                        refresh.emit_clicked();
+                                        glib::ControlFlow::Break
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                                    Err(_) => glib::ControlFlow::Break,
+                                });
+                            } else {
+                                codex_state.set_text("The Codex sign-in did not finish. Try again.");
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
     // A tool call needed a setting that is off: ask the owner (one question at a time).
     {
         let store = store.clone();
@@ -738,6 +914,38 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         notice.clone(),
     );
     stack.add_named(&chat_page.root, Some("chat"));
+    let memory_page = crate::memory_ui::build(
+        store.clone(),
+        {
+            let controls = Rc::clone(&controls);
+            Rc::new(move || {
+                let path = controls.borrow().view.policy_path.clone();
+                (!path.is_empty()).then(|| PathBuf::from(path))
+            })
+        },
+        notice.clone(),
+    );
+    stack.add_named(&memory_page, Some("memory"));
+    let open_chat = Rc::clone(&chat_page.open);
+    {
+        let store = store.clone();
+        let state = Rc::clone(&controls);
+        let notice = notice.clone();
+        let chat_nav = nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_CHAT).map(|(item, _)| item.clone());
+        continue_chat.connect_clicked(move |_| {
+            let key = state.borrow().view.selection.clone();
+            match asscode_core::chat::from_task(&store, &key) {
+                Ok(chat) => {
+                    if let Some(chat_nav) = &chat_nav {
+                        chat_nav.set_active(true);
+                    }
+                    open_chat(chat.id);
+                    notice.set_text("This chat continues the job: write what you want next.");
+                }
+                Err(error) => show_notice(&notice, Err(error)),
+            }
+        });
+    }
     let refresh_chat_providers = Rc::clone(&chat_page.refresh_providers);
 
     for (item, &page) in nav.iter().zip(&nav_pages) {
@@ -759,6 +967,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     4 => "appearance",
                     PAGE_SETTINGS => "settings",
                     PAGE_CHAT => "chat",
+                    PAGE_MEMORY => "memory",
                     _ => "browser",
                 });
                 if page as i32 == PAGE_SETTINGS {
@@ -1093,6 +1302,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         retry,
         cancel,
         undo,
+        continue_chat: continue_chat.clone(),
         allow,
         deny,
         local,
@@ -1306,6 +1516,7 @@ struct Widgets {
     retry: gtk::Button,
     cancel: gtk::Button,
     undo: gtk::Button,
+    continue_chat: gtk::Button,
     allow: gtk::Button,
     deny: gtk::Button,
     local: gtk::Button,
@@ -1344,6 +1555,7 @@ impl Widgets {
         self.retry.set_visible(queue && view.can_resume);
         self.cancel.set_visible(queue && view.can_cancel);
         self.undo.set_visible(queue && view.undoable > 0);
+        self.continue_chat.set_visible(queue && view.can_continue);
         self.allow.set_visible(page == 2 && view.can_decide);
         self.deny.set_visible(page == 2 && view.can_decide);
         self.reason.set_visible(
@@ -1413,6 +1625,7 @@ impl Widgets {
             3 => "Read-only operator policy.".into(),
             PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
+            PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),
         };
         self.heading.set_text(&heading);

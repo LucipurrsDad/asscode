@@ -1,5 +1,12 @@
 # Milestone progress
 
+## 2026-12-12 (night, later) — Instructions and memory
+
+- Same instructions for every provider: AssCode-wide `~/.config/asscode/AGENTS.md` (Settings editor), workspace AGENTS.md/CLAUDE.md (protected files never shown), memory notes, optional SESSION.md/FILETREE.md rule. Found: Codex silently loaded the owner's ~/.codex/AGENTS.md (CORE_RULES) in AssCode runs; Claude did not. Codex now runs with AssCode's own CODEX_HOME (owner signs in once from Settings; the app then qualifies Codex).
+- `remember` MCP tool (10 tools, conformance + per-CLI probe), Memory page, Continue in chat for finished jobs.
+- Qualification gap fixed: a CLI result now counts only for the asscode build it was proven with; a check that cannot run removes the old result.
+- Live (Claude haiku): global and project instructions followed; note saved with remember; a new chat recalled it.
+
 ## 2026-12-12 (late night) — Chat page, New policy, .git guard
 
 - Chat page (first in the sidebar): tabs, + New chat, Open chat… list, streaming answers, Stop, file changes and undo per chat. Real CLI sessions (Claude --session-id/--resume, Codex exec resume; both verified to remember across turns). Each message runs as its own `--chat-turn` process through the job gates.

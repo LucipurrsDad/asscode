@@ -30,9 +30,9 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 9] = [
+pub const TOOLS: [&str; 10] = [
     "read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands",
-    "run_command",
+    "run_command", "remember",
 ];
 const READ_LIMIT: u64 = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
@@ -149,6 +149,12 @@ pub struct BashArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct NoArgs {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RememberArgs {
+    #[schemars(description = "One fact or decision worth keeping for later sessions in this workspace (at most 1000 characters)")]
+    pub note: String,
+}
 
 fn ok(text: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text.into())]))
@@ -981,7 +987,7 @@ impl AssCodeTools {
         self.finish("find_files", log, result)
     }
 
-    #[tool(description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: a private copy of the workspace without protected paths, no network, no home folder, read-only system. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths, symlinks and links refused; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes.")]
+    #[tool(description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: an overlay of the workspace without protected paths, no home folder, read-only system, network only if the owner switched it on. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths, symlinks and links refused; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes.")]
     fn bash(&self, Parameters(args): Parameters<BashArgs>) -> Result<CallToolResult, McpError> {
         let log = json!({"command": args.command.chars().take(500).collect::<String>(), "timeout_secs": args.timeout_secs});
         let outcome = self.run_bash(&args);
@@ -996,6 +1002,21 @@ impl AssCodeTools {
                 refused(reason)
             }
         }
+    }
+
+    #[tool(description = "Save a short memory note for this workspace: a fact, decision or convention that later chats and jobs here should know (for example how to run the tests, or a decision the owner made). Notes are given to every later session in this workspace; the owner can see, edit and delete them. Do not save secrets or things that are obvious from the files.")]
+    fn remember(&self, Parameters(args): Parameters<RememberArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"chars": args.note.chars().count()});
+        let result = asscode_store::memory::add(&self.state.store, self.workspace(), &args.note, "model")
+            .map(|(_, new)| {
+                if new {
+                    "saved; later chats and jobs in this workspace will see this note".to_owned()
+                } else {
+                    "already saved (an identical note exists)".to_owned()
+                }
+            })
+            .map_err(|error| error.to_string());
+        self.finish("remember", log, result)
     }
 
     #[tool(description = "List the commands the operator registered for this workspace, and whether each needs the owner's approval.")]

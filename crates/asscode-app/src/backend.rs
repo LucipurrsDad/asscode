@@ -76,6 +76,7 @@ pub const PAGE_REVIEW: i32 = 5;
 pub const PAGE_HISTORY: i32 = 6;
 pub const PAGE_SETTINGS: i32 = 7;
 pub const PAGE_CHAT: i32 = 8;
+pub const PAGE_MEMORY: i32 = 9;
 
 pub fn is_task_page(page: i32) -> bool {
     matches!(page, PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY)
@@ -130,6 +131,8 @@ pub struct View {
     pub policy_path: String,
     /// The selected task has file changes that can still be undone (count).
     pub undoable: usize,
+    /// A finished model job that can be continued as a chat.
+    pub can_continue: bool,
 }
 
 pub struct Backend {
@@ -561,6 +564,7 @@ impl Backend {
             4 => view.title = "Appearance".into(),
             PAGE_SETTINGS => view.title = "Settings".into(),
             PAGE_CHAT => view.title = "Chat".into(),
+            PAGE_MEMORY => view.title = "Memory".into(),
             _ => bail!("unrecognized desktop view"),
         }
         Ok(view)
@@ -632,6 +636,8 @@ impl Backend {
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
             }
+            view.can_continue = !matches!(task.state.as_str(), "queued" | "starting" | "running")
+                && asscode_mcp::changes::task_attempts(&self.store, &task.key).iter().any(|dir| dir.join("result.json").is_file());
             // File changes across all of this task's attempts, as diffs.
             let mut changes = Vec::new();
             for dir in asscode_mcp::changes::task_attempts(&self.store, &task.key) {

@@ -31,7 +31,7 @@ computer; the ones it cannot use are listed with the reason, and **Refresh** loo
 | Provider | Install | Sign in |
 | --- | --- | --- |
 | Claude | Claude Code, the `claude` command ([install guide](https://code.claude.com/docs/en/setup)) | run `claude` once and log in with your Claude plan (not an API key) |
-| OpenAI | Codex CLI, the `codex` command (CachyOS: `openai-codex`; elsewhere `npm i -g @openai/codex`) | `codex login` with your ChatGPT plan |
+| OpenAI | Codex CLI, the `codex` command (CachyOS: `openai-codex`; elsewhere `npm i -g @openai/codex`) | **Log in to Codex** on AssCode's Settings page (ChatGPT plan). AssCode gives Codex its own home folder, so this is a separate sign-in from your normal `codex login` |
 | Ollama | [Ollama](https://ollama.com) running on `localhost:11434` with at least one model pulled (`ollama pull <model>`) | none |
 
 The `claude` and `codex` commands must be on your `PATH` or in `~/.local/bin`. A CLI signed in with an API key is
@@ -82,6 +82,17 @@ for the chat. **Open chat…** lists every chat to reopen in a tab; **×** close
 a tab without deleting the chat. Answers stream in; **Stop** ends the running
 answer. File changes made in a chat show under **Show file changes** and come
 back with **Undo file changes**. Ctrl+Enter sends.
+
+**Memory and instructions.** Every model, whichever provider, gets the same
+instructions: yours for all of AssCode (Settings → *Instructions for every
+model*, saved as `~/.config/asscode/AGENTS.md`), then the workspace's own
+`AGENTS.md` and `CLAUDE.md` (unless protected), then the workspace's memory
+notes. Models save notes with the `remember` tool; the **Memory** page lists
+them per workspace to edit, delete or add your own. With *Keep SESSION.md and
+FILETREE.md up to date* on, models with tools maintain those two files.
+**Continue in chat** on a finished job opens a chat that knows the job's
+request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
+`~/.codex/AGENTS.md`) are not used.
 
 **Policy.** **New policy for a folder…** asks for the project folder models may
 work in and writes the policy for you (`~/.config/asscode/policies/`); edit it

@@ -31,9 +31,26 @@ pub fn find(name: &str) -> Option<PathBuf> {
     })
 }
 
+/// AssCode's own Codex home: its own login, sessions and profiles, and none of the global instruction files in the
+/// user's ~/.codex (Codex always reads `$CODEX_HOME/AGENTS.md`; a separate home is the only way to leave it out).
+pub fn codex_home() -> Option<PathBuf> {
+    let base = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()).or_else(|| home().map(|home| home.join(".local/share")))?;
+    let dir = base.join("asscode/codex");
+    if !dir.is_dir() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok()?;
+    }
+    Some(dir)
+}
+
 fn command(exe: &Path, args: &[&str], workdir: Option<&Path>) -> Command {
     let mut command = Command::new(exe);
     command.args(args).env_clear();
+    if exe.file_name().is_some_and(|name| name == "codex")
+        && let Some(home) = codex_home()
+    {
+        command.env("CODEX_HOME", home);
+    }
     let path = env::join_paths(search_dirs()).unwrap_or_default();
     command.env("PATH", path);
     for key in ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LANG"] {
@@ -91,6 +108,16 @@ pub fn run_captured(exe: &Path, args: &[&str], limit: Duration) -> Result<String
 }
 
 /// A provider run: the prompt goes in on stdin, events come out on stdout, stderr is discarded.
+/// `codex login` with its output piped (it prints the sign-in link) and no time limit; the caller waits.
+pub fn spawn_login(exe: &Path) -> Result<Child> {
+    command(exe, &["login"], None)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot start {}", exe.display()))
+}
+
 pub fn spawn_streaming(exe: &Path, args: &[&str], workdir: &Path, prompt: &str) -> Result<Child> {
     let mut child = command(exe, args, Some(workdir))
         .stdin(Stdio::piped())

@@ -41,7 +41,7 @@ state facts about any repository, file or system that are not in this conversati
 /// Rules for a chat with AssCode's tools.
 pub const CHAT_TOOL_RULES: &str = "You are chatting with the owner through AssCode. Your ONLY tools are the AssCode tools \
 (named asscode / mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, \
-list_commands and run_command, all limited to the owner's workspace. bash runs any command line in a sandbox over the \
+list_commands, run_command and remember (save a note for later sessions), all limited to the owner's workspace. bash runs any command line in a sandbox over the \
 workspace (network only if the owner switched it on) and brings file changes back; every file change can be undone \
 by the owner. Prefer edit_file for small changes. Use the tools to look at real files instead of guessing; state as \
 fact only what a tool result showed you. Never claim a command ran unless a tool returned its exit status. Do what \
@@ -198,7 +198,7 @@ fn codex_auth(exe: &Path) -> Result<String> {
     } else if text.to_ascii_lowercase().contains("api key") {
         bail!("the codex CLI is signed in with an API key, which bills per token; run `codex login` with ChatGPT")
     } else {
-        bail!("the codex CLI is not signed in; run `codex login` with ChatGPT ({text})")
+        bail!("Codex is not signed in for AssCode yet: press Log in to Codex on the Settings page ({text})")
     }
 }
 
@@ -237,8 +237,8 @@ impl<E: Into<anyhow::Error>> From<E> for Stop {
 
 /// Standing rules when AssCode tools are available.
 pub const TOOL_RULES: &str = "You are working through AssCode. Your ONLY tools are the AssCode tools (named asscode / \
-mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands and \
-run_command, all limited to the operator's workspace. bash runs any command line in a sandbox over the workspace \
+mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands, \
+run_command and remember, all limited to the operator's workspace. bash runs any command line in a sandbox over the workspace \
 (network only if the owner switched it on) and brings file changes back for the owner's review; prefer edit_file for small changes to a file. Use \
 the tools to look at real files instead of guessing; state as fact only what a tool result showed you, and \
 mark everything else \"to verify\". Never claim a command ran unless run_command returned its exit status; a command \
@@ -405,7 +405,8 @@ pub fn cli_version(provider: Provider) -> Result<String> {
 fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<(), Stop> {
     let version = cli_version(provider).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
     let record = asscode_mcp::qualify::load().unwrap_or_default();
-    match record.clis.get(provider.id()) {
+    // A CLI result only counts for the asscode build it was proven with.
+    match record.clis.get(provider.id()).filter(|report| !report.binary.is_empty() && report.binary == record.binary) {
         Some(report) if report.version == version && report.passed && (!with_tools || report.tools.values().any(|works| *works)) => Ok(()),
         Some(report) if report.version == version && report.passed => Err(Stop::Blocked(format!(
             "{} {version} keeps its built-in tools off, but AssCode's tools did not work through it in the check; run `asscode qualify`",
@@ -477,6 +478,7 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
             owner_tools.join("; ")
         )
     };
+    let rules_owned = format!("{rules_owned}{}", owner_instructions(job.tools.as_ref()));
     let rules = rules_owned.as_str();
     // A resumed Codex thread already has the rules from its first turn.
     let resumed = chat.as_ref().is_some_and(|(_, session)| session.started);
@@ -548,6 +550,62 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
                         "tools": mcp.as_ref().map(|mcp| mcp.tools.clone())});
     write_private(&dir.join("result.json"), &serde_json::to_vec(&result)?)?;
     Ok(answer)
+}
+
+const INSTRUCTION_FILE_LIMIT: usize = 32 * 1024;
+
+fn instruction_file(path: &Path, title: &str) -> String {
+    let Ok(meta) = fs::symlink_metadata(path) else { return String::new() };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let Ok(bytes) = fs::read(path) else { return String::new() };
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(INSTRUCTION_FILE_LIMIT)]).trim().to_owned();
+    if text.is_empty() {
+        return String::new();
+    }
+    let cut = if bytes.len() > INSTRUCTION_FILE_LIMIT { "\n[cut: the file is longer than 32 KiB]" } else { "" };
+    format!("\n\n# {title}\n{text}{cut}")
+}
+
+/// What every model gets on top of AssCode's rules, the same for every provider: the owner's AssCode-wide
+/// instructions, the workspace's AGENTS.md and CLAUDE.md, the workspace's memory notes and, when switched on, the
+/// session-log rule. (The CLIs' own global instruction files are not used: Claude runs without setting sources and
+/// Codex with AssCode's own home.)
+pub fn owner_instructions(tools: Option<&ToolAccess>) -> String {
+    instructions_from(asscode_store::settings::global_instructions_path(), tools)
+}
+
+fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> String {
+    let mut text = String::new();
+    if let Some(path) = global {
+        text.push_str(&instruction_file(&path, "The owner's instructions for every AssCode session"));
+    }
+    if let Some(access) = tools
+        && let Ok((profile, _)) = asscode_policy::profile::Profile::load(&access.policy)
+    {
+        let workspace = &profile.workspace;
+        let hidden = |name: &str| profile.protected.iter().any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            if !hidden(name) {
+                text.push_str(&instruction_file(&workspace.join(name), &format!("Project instructions ({name} in the workspace)")));
+            }
+        }
+        let memory = asscode_store::memory::as_instructions(&access.store, workspace);
+        if !memory.is_empty() {
+            text.push_str(&format!("\n\n{memory}"));
+        }
+        text.push_str("\n\nUse the remember tool to save facts or decisions later sessions in this workspace should know.");
+        if asscode_store::settings::load(&access.store).session_logs {
+            text.push_str(
+                "\n\n# Session log files\nWhen your work changes files in the workspace, keep two files in its root up to \
+                 date (create them if missing): SESSION.md, with a dated entry of the current stage, what was done and \
+                 the next steps; and FILETREE.md, a tree of the project with a one-line purpose per file, updated when \
+                 files are created, renamed or deleted.",
+            );
+        }
+    }
+    text
 }
 
 pub struct Stream {
@@ -788,9 +846,22 @@ pub fn claude(
     Ok(observed)
 }
 
-/// Codex's home (its config, profiles and login).
+/// Codex's home for AssCode runs (see `process::codex_home`).
 fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| config::home().map(|home| home.join(".codex")))
+    process::codex_home()
+}
+
+/// `codex login` into AssCode's own Codex home (ChatGPT sign-in in the browser). The caller reads its output for the
+/// sign-in link and waits for it to finish.
+/// Whether Codex is signed in for AssCode (its own Codex home), as a sentence for the owner.
+pub fn codex_login_status() -> Result<String> {
+    let exe = process::find("codex").context("the codex CLI is not installed")?;
+    codex_auth(&exe).map(|how| format!("Codex is signed in for AssCode ({how})."))
+}
+
+pub fn codex_login() -> Result<std::process::Child> {
+    let exe = process::find("codex").context("the codex CLI is not installed")?;
+    process::spawn_login(&exe)
 }
 
 /// The per-run Codex profile: built-in tools off, and AssCode's server when tools are on. Written next to the user's
@@ -1008,6 +1079,31 @@ impl Mcp {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn every_model_gets_the_same_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (ws, store) = (root.join("ws"), root.join("store"));
+        fs::create_dir_all(ws.join("secret")).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        fs::write(root.join("global.md"), "Always answer in English.\n").unwrap();
+        fs::write(ws.join("AGENTS.md"), "Run make test.\n").unwrap();
+        fs::write(ws.join("CLAUDE.md"), "Prefer small commits.\n").unwrap();
+        let policy = root.join("policy.toml");
+        fs::write(&policy, format!("version = 1\nworkspace = {ws:?}\nprotected = [\"CLAUDE.md\"]\n[commands]\n")).unwrap();
+        asscode_store::memory::add(&store, &ws, "The game uses Unreal 5.7", "model").unwrap();
+        let access = ToolAccess { policy, store: store.clone() };
+        let text = instructions_from(Some(root.join("global.md")), Some(&access));
+        assert!(text.contains("Always answer in English.") && text.contains("Run make test."));
+        assert!(!text.contains("Prefer small commits."), "a protected file is never shown to the model");
+        assert!(text.contains("- The game uses Unreal 5.7") && !text.contains("SESSION.md"));
+        asscode_store::settings::save(&store, &asscode_store::settings::Settings { session_logs: true, ..Default::default() }).unwrap();
+        assert!(instructions_from(None, Some(&access)).contains("SESSION.md"));
+        let bare = instructions_from(Some(root.join("global.md")), None);
+        assert!(bare.contains("Always answer in English.") && !bare.contains("Run make test."), "no workspace without tools");
+        assert!(instructions_from(Some(root.join("missing.md")), None).is_empty());
+    }
 
     #[test]
     fn claude_flags_keep_builtins_off_and_allow_only_asscode_tools() {

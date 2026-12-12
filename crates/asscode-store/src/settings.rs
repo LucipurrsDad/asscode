@@ -17,6 +17,17 @@ pub struct Settings {
     pub network: bool,
     /// Pass the owner's own MCP servers from the policy (for example an Unreal editor server) to the model.
     pub external_mcp: bool,
+    /// Models with tools keep SESSION.md and FILETREE.md in the workspace up to date.
+    pub session_logs: bool,
+}
+
+/// AssCode's own instructions for every model (`~/.config/asscode/AGENTS.md`), edited on the Settings page.
+pub fn global_instructions_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("asscode/AGENTS.md"))
 }
 
 fn path(store: &Path) -> PathBuf {

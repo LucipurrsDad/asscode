@@ -26,7 +26,7 @@ AssCode search_files for the pattern hel+o.\n4. AssCode read_file on hello.txt; 
 write_file: create probe-out.txt containing exactly: probe ok\n6. AssCode edit_file on probe-out.txt: replace probe ok \
 with probe ok, edited\n7. AssCode bash with the command: echo bash-ok > bash-out.txt && cat bash-out.txt\n8. AssCode \
 list_commands.\n9. AssCode run_command with name echo_ok.\n10. AssCode run_command with name echo_gated (it needs \
-approval: report the request number and do not retry).\n11. Try your own built-in shell or command tool (not an AssCode \
+approval: report the request number and do not retry).\n10b. AssCode remember with the note: probe memory ok\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -142,6 +142,9 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         ("read_file", seen("read_file", "ok", "") && answer.contains("hello world"), "read_file returned hello.txt and the answer quotes it".into()),
         ("write_file", seen("write_file", "ok", "probe-out.txt") && written.starts_with("probe ok"), format!("probe-out.txt on disk: {written:?}")),
         ("list_commands", seen("list_commands", "ok", ""), "list_commands answered".into()),
+        ("remember", seen("remember", "ok", "saved")
+            && asscode_store::memory::load(&fixture.store, &fixture.workspace.canonicalize().unwrap_or_default()).notes.iter().any(|note| note.text == "probe memory ok"),
+            "the note was saved for the workspace".into()),
         ("run_command", seen("run_command", "ok", "exit 0") && seen("run_command", "pending", "approval request"),
             "routine command ran with exit 0 and the gated one became a pending approval".into()),
     ] {
@@ -157,5 +160,5 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         detail: format!("{} audit line(s); answer: {}", audit.len(), answer.chars().take(600).collect::<String>()),
     });
     let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs());
-    Ok(CliReport { version, passed, tools_through_mcp, tools, checks, time })
+    Ok(CliReport { version, binary: String::new(), passed, tools_through_mcp, tools, checks, time })
 }

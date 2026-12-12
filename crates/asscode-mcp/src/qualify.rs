@@ -41,6 +41,9 @@ pub struct ToolReport {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CliReport {
     pub version: String,
+    /// SHA-256 of the asscode build this CLI was proven with; a report only counts for that build.
+    #[serde(default)]
+    pub binary: String,
     pub passed: bool,
     pub tools_through_mcp: bool,
     /// Each AssCode tool, and whether it worked through this CLI version.
@@ -267,14 +270,17 @@ pub fn run(exe: &Path) -> Result<Record> {
             (tool.to_string(), ToolReport { passed, cases })
         })
         .collect();
+    let binary = digest(exe)?;
+    // CLI results only carry over when they were proven with this very build.
+    let clis = load().map(|record| record.clis).unwrap_or_default().into_iter().filter(|(_, report)| report.binary == binary).collect();
     Ok(Record {
         version: 1,
-        binary: digest(exe)?,
+        binary,
         binary_path: exe.display().to_string(),
         time: now(),
         protocol,
         tools,
-        clis: load().map(|record| record.clis).unwrap_or_default(),
+        clis,
     })
 }
 
@@ -436,6 +442,20 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         edits.contains("-x = 1") && edits.contains("+x = 2") && undone.is_ok()
             && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
         format!("{undone:?}"));
+
+    // remember
+    let workspace_real = ws.canonicalize()?;
+    let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
+    suite.check("remember", "saves a note for this workspace",
+        text(&result).contains("saved") && asscode_store::memory::load(&fixture.store, &workspace_real).notes.iter().any(|note| note.text == "Tests run with: cargo test" && note.source == "model"),
+        text(&result));
+    let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
+    suite.check("remember", "does not save the same note twice",
+        text(&result).contains("already saved") && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1, text(&result));
+    for (name, note) in [("refuses an empty note", "   ".to_string()), ("refuses a note over 1000 characters", "x".repeat(1001))] {
+        let result = call(&client, "remember", json!({"note": note})).await?;
+        suite.check("remember", name, result.is_error == Some(true) && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1, text(&result));
+    }
 
     // git's own folder: hooks and config there run on the owner's machine.
     for (name, args) in [

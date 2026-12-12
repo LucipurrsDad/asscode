@@ -58,6 +58,9 @@ fn desktop_commits_real_operator_actions() {
     .unwrap();
     // Nothing in this test may reach a real provider: queued jobs stay queued.
     unsafe { std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1") };
+    // Settings this test saves (global instructions) go to a private config folder, never the owner's.
+    let config_home = sandbox.path().join("config");
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_home) };
     let root = sandbox.path().join("briefs");
     fs::create_dir_all(root.join(".handoffs")).unwrap();
     fs::create_dir_all(root.join("normal")).unwrap();
@@ -92,7 +95,9 @@ fn desktop_commits_real_operator_actions() {
         || widget::<gtk::Label>(&root, "provider-summary").text().starts_with("No model provider"));
     widget::<gtk::Button>(&root, "new-job").emit_clicked();
     let provider = widget::<gtk::DropDown>(&root, "provider");
-    assert_eq!(provider.model().unwrap().n_items(), 4, "placeholder plus three providers");
+    let working = widget::<gtk::Label>(&root, "provider-summary").text().trim_start_matches("Providers:").split(',').filter(|name| !name.trim().is_empty()).count();
+    assert!(working >= 1, "at least one provider works on this machine");
+    assert_eq!(provider.model().unwrap().n_items() as usize, working + 1, "placeholder plus every working provider, nothing else");
     assert_eq!(provider.selected(), 0, "no provider is picked for the user");
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_PROVIDERS") {
         provider.emit_by_name::<()>("activate", &[]);
@@ -350,6 +355,38 @@ fn desktop_commits_real_operator_actions() {
             let path = PathBuf::from(path);
             wait_for(|| capture_view(&app_window, &child, &path).is_ok());
         }
+    }
+    // Settings: the session-log switch saves; global instructions save to the private config folder.
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    let logs = widget::<gtk::CheckButton>(&root, "setting-session_logs");
+    assert!(!logs.is_active());
+    logs.set_active(true);
+    assert!(asscode_store::settings::load(&store).session_logs);
+    widget::<gtk::TextView>(&root, "global-instructions").buffer().set_text("Answer briefly.");
+    widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
+    assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");
+    wait_for(|| !widget::<gtk::Label>(&root, "codex-login-state").text().starts_with("Checking"));
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SETTINGS2") {
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &child, &path).is_ok());
+    }
+    // Memory: notes of a workspace are listed, edited and deleted; the owner can add one.
+    let workspace = sandbox.path().join("game");
+    fs::create_dir_all(&workspace).unwrap();
+    asscode_store::memory::add(&store, &workspace, "Build with make", "model").unwrap();
+    widget::<gtk::ToggleButton>(&root, "nav-9").set_active(true);
+    wait_for(|| widget::<gtk::Entry>(&root, "memory-note").text() == "Build with make");
+    widget::<gtk::Entry>(&root, "memory-new").set_text("Ship on Fridays");
+    widget::<gtk::Button>(&root, "memory-add").emit_clicked();
+    let notes = || asscode_store::memory::load(&store, &workspace).notes.iter().map(|note| (note.text.clone(), note.source.clone())).collect::<Vec<_>>();
+    assert_eq!(notes(), vec![("Build with make".to_string(), "model".to_string()), ("Ship on Fridays".to_string(), "owner".to_string())]);
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_MEMORY") {
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &child, &path).is_ok());
     }
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());

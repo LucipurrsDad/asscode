@@ -24,6 +24,9 @@ pub struct Chat {
     pub policy: Option<PathBuf>,
     #[serde(default)]
     pub session: Session,
+    /// What this chat continues (an earlier job's request and answer), given with the first message.
+    #[serde(default)]
+    pub context: Option<String>,
     pub created: u64,
     pub updated: u64,
 }
@@ -73,6 +76,7 @@ pub fn create(store: &Path, provider: Provider, model: Option<String>, policy: O
         model: model.filter(|model| !model.is_empty() && model != "default"),
         policy,
         session: Session::default(),
+        context: None,
         created: now(),
         updated: now(),
     };
@@ -175,7 +179,10 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
         }
         if history.is_empty() { text.to_owned() } else { format!("Conversation so far:\n\n{history}Owner: {text}") }
     } else {
-        text.to_owned()
+        match (&chat.context, chat.session.started) {
+            (Some(context), false) => format!("{context}\n\n---\n\nThe owner now says:\n\n{text}"),
+            _ => text.to_owned(),
+        }
     };
     write_atomic(&turn.join("prompt.txt"), prompt.as_bytes())?;
     append(store, id, &Message { role: "you".into(), text: text.into(), time: now(), turn: Some(number) })?;
@@ -186,6 +193,39 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
     chat.updated = now();
     save(store, &chat)?;
     Ok(number)
+}
+
+/// A chat that continues a finished job: same provider, model and tools; the job's request and answer are shown
+/// and given to the model with the first message.
+pub fn from_task(store: &Path, key: &str) -> Result<Chat> {
+    let spec = crate::queue::Queue::open(store, false)?.spec(key)?;
+    let Some(crate::queue::Step::Provider { provider, model, prompt, policy, .. }) =
+        spec.steps.iter().find(|step| matches!(step, crate::queue::Step::Provider { .. })).cloned()
+    else {
+        bail!("only a model job can be continued as a chat");
+    };
+    let request = fs::read_to_string(&prompt).unwrap_or_else(|_| "(the job's request file is no longer there)".into());
+    let answer = asscode_mcp::changes::task_attempts(store, key)
+        .iter()
+        .rev()
+        .find_map(|attempt| {
+            let result: serde_json::Value = serde_json::from_slice(&fs::read(attempt.join("result.json")).ok()?).ok()?;
+            result["answer"].as_str().map(String::from)
+        })
+        .context("this job has no answer to continue from")?;
+    let cap = |text: &str| -> String { text.chars().take(60_000).collect() };
+    let mut chat = create(store, provider, model, policy)?;
+    chat.title = format!("Continued: {}", spec.title.chars().take(50).collect::<String>());
+    chat.context = Some(format!(
+        "This chat continues an earlier AssCode job titled \"{}\".\n\nThe job's request was:\n\n{}\n\nYour answer then was:\n\n{}",
+        spec.title,
+        cap(&request),
+        cap(&answer)
+    ));
+    save(store, &chat)?;
+    append(store, &chat.id, &Message { role: "you".into(), text: cap(&request), time: now(), turn: None })?;
+    append(store, &chat.id, &Message { role: "model".into(), text: cap(&answer), time: now(), turn: None })?;
+    Ok(chat)
 }
 
 /// The model's answer so far while a turn runs (with tool calls as the stream shows them).

@@ -25,3 +25,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (late):** provider dropdown offers only providers found working (others named with the reason); fallback icons so dropdown arrows and the app logo show under icon themes that lack them; README "What you need".
 
 **2026-12-12 (late night):** Chat page with tabs and real CLI sessions; New policy for a folder; .git write guard. Resume: Ollama tool loop; live EngineWire test.
+
+**2026-12-12 (night, later):** instructions for all providers, remember tool + Memory page, Continue in chat, own Codex home. Owner must press Log in to Codex in Settings (Codex unavailable until then). Resume: Ollama tool loop.
