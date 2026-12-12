@@ -1725,7 +1725,17 @@ impl AssCodeTools {
             text.push_str(&report);
             Ok(text)
         })();
-        self.finish("bash_job", log, result)
+        // The audit keeps the first line (running / finished with its exit status), like bash.
+        match result {
+            Ok(text) => {
+                self.record("bash_job", log, "ok", text.lines().next().unwrap_or_default());
+                ok(text)
+            }
+            Err(reason) => {
+                self.record("bash_job", log, "refused", &reason);
+                refused(reason)
+            }
+        }
     }
 
     #[tool(description = "Look at an image in the workspace (PNG, JPEG, GIF or WebP): returns the picture itself so you can see it, scaled down if it is very large. Use it to check renders, screenshots, previews and textures.")]
