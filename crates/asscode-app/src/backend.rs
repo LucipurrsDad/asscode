@@ -142,6 +142,8 @@ pub struct View {
     pub undoable: usize,
     /// A finished model job that can be continued as a chat.
     pub can_continue: bool,
+    /// Videos the selected job made (for the system video player).
+    pub videos: usize,
 }
 
 pub struct Backend {
@@ -666,6 +668,7 @@ impl Backend {
                 let tools = if result["tools"].is_null() { "without AssCode tools" } else { "with AssCode tools" };
                 view.detail.push_str(&format!("Ran on {} · model {chosen}{used} · {tools}\n\n", result["provider"].as_str().unwrap_or("?")));
             }
+            view.videos = asscode_core::evidence::videos(&self.store, &task.key).len();
             view.can_continue = !matches!(task.state.as_str(), "queued" | "starting" | "running")
                 && asscode_mcp::changes::task_attempts(&self.store, &task.key).iter().any(|dir| dir.join("result.json").is_file());
             // File changes across all of this task's attempts, as diffs.

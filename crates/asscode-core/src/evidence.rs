@@ -93,6 +93,11 @@ fn image_type(path: &str) -> Option<&'static str> {
         .map(|(_, kind)| *kind)
 }
 
+fn is_video(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".ogv"].iter().any(|extension| lower.ends_with(extension))
+}
+
 fn date(seconds: i64) -> String {
     // Local time through the C library (no process per timestamp).
     let time = seconds as libc::time_t;
@@ -114,6 +119,8 @@ fn date(seconds: i64) -> String {
 /// Facts about one run folder (a job attempt or a chat turn).
 #[derive(Default)]
 struct Run {
+    /// The workspace the run's tools worked in (from its mcp-job.json), if it had tools.
+    workspace: Option<PathBuf>,
     calls: Vec<Value>,
     changes: Vec<asscode_mcp::changes::Change>,
     undo: PathBuf,
@@ -128,7 +135,13 @@ fn read_run(dir: &Path) -> Run {
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     let undo = asscode_mcp::undo_dir(&dir.join("tools.jsonl"));
+    let workspace = fs::read(dir.join("mcp-job.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<asscode_mcp::JobConfig>(&bytes).ok())
+        .and_then(|job| asscode_policy::profile::Profile::load(&job.policy).ok())
+        .map(|(profile, _)| profile.workspace);
     Run {
+        workspace,
         calls,
         changes: asscode_mcp::changes::changes(&undo).unwrap_or_default(),
         undo,
@@ -181,6 +194,18 @@ fn changes_html(runs: &[&Run]) -> String {
             "<span class=\"add\">new</span>"
         };
         let _ = write!(out, "<h3><code>{}</code> {state}</h3>", escape(&checkpoint.path));
+        if is_video(&checkpoint.path) && !checkpoint.deleted {
+            // Videos are not played in the page: AssCode's Open videos button hands them to the system video player.
+            let size = fs::metadata(run.undo.join(format!("{}.after", checkpoint.seq))).map_or(0, |meta| meta.len());
+            let place = run.workspace.as_ref().map(|workspace| workspace.join(&checkpoint.path).display().to_string()).unwrap_or_default();
+            let _ = write!(
+                out,
+                "<p>Video, {:.1} MB{}. Open it with <b>Open videos</b> in AssCode (it plays in your system video player).</p>",
+                size as f64 / 1_048_576.0,
+                if place.is_empty() { String::new() } else { format!(": <code>{}</code>", escape(&place)) }
+            );
+            continue;
+        }
         match image_type(&checkpoint.path) {
             Some(kind) if !checkpoint.deleted => {
                 let bytes = fs::read(run.undo.join(format!("{}.after", checkpoint.seq))).unwrap_or_default();
@@ -260,6 +285,49 @@ fn facts(rows: &[(&str, String)]) -> String {
     }
     out.push_str("</dl>");
     out
+}
+
+/// Videos a job or chat produced, for the system video player: the file in the workspace when it is still there,
+/// else AssCode's own saved copy of what the model wrote.
+fn videos_of(runs: &[Run]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for run in runs {
+        for change in &run.changes {
+            let checkpoint = &change.checkpoint;
+            if change.undone || checkpoint.deleted || !is_video(&checkpoint.path) {
+                continue;
+            }
+            let live = run.workspace.as_ref().map(|workspace| workspace.join(&checkpoint.path)).filter(|path| path.is_file());
+            let saved = run.undo.join(format!("{}.after", checkpoint.seq));
+            // The saved copy has no extension, and desktops pick the player by name: give it its real name.
+            let named = || -> Option<PathBuf> {
+                let name = Path::new(&checkpoint.path).file_name()?.to_str()?;
+                let target = run.undo.parent()?.join("videos").join(format!("{}-{name}", checkpoint.seq));
+                if !target.is_file() {
+                    fs::create_dir_all(target.parent()?).ok()?;
+                    fs::hard_link(&saved, &target).or_else(|_| fs::copy(&saved, &target).map(|_| ())).ok()?;
+                }
+                Some(target)
+            };
+            if let Some(path) = live.or_else(|| saved.is_file().then(named).flatten())
+                && !found.contains(&path)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Videos of a job (`key`) or chat (`chat-…` id).
+pub fn videos(store: &Path, item: &str) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = if item.starts_with("chat-") {
+        let turns = store.join("chats").join(item).join("turns");
+        fs::read_dir(&turns).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+    } else {
+        asscode_mcp::changes::task_attempts(store, item)
+    };
+    videos_of(&dirs.iter().map(|dir| read_run(dir)).collect::<Vec<_>>())
 }
 
 /// The evidence page of a job.

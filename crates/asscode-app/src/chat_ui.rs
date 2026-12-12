@@ -196,12 +196,15 @@ pub fn build(
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("chat-evidence");
     evidence.set_tooltip_text(Some("The whole chat with every tool call and file change as one HTML page, opened in your browser"));
+    let videos = gtk::Button::with_label("Open videos");
+    videos.set_widget_name("chat-videos");
+    videos.set_tooltip_text(Some("Play the videos this chat made in your system video player"));
     let undo = gtk::Button::with_label("Undo file changes");
     undo.set_widget_name("chat-undo");
     undo.add_css_class("destructive-action");
     let hint = label("Ctrl+Enter sends.", "muted");
     hint.set_hexpand(true);
-    for widget in [send.upcast_ref::<gtk::Widget>(), stop.upcast_ref(), changes.upcast_ref(), evidence.upcast_ref(), undo.upcast_ref(), hint.upcast_ref()] {
+    for widget in [send.upcast_ref::<gtk::Widget>(), stop.upcast_ref(), changes.upcast_ref(), evidence.upcast_ref(), videos.upcast_ref(), undo.upcast_ref(), hint.upcast_ref()] {
         actions.append(widget);
     }
     inner.append(&actions);
@@ -625,13 +628,27 @@ pub fn build(
         });
     }
 
+    {
+        let store = store.clone();
+        let active_chat = active_chat.clone();
+        let notice = notice.clone();
+        videos.connect_clicked(move |_| {
+            let Some(id) = active_chat() else { return };
+            notice.set_text(&match crate::ui::open_videos(&asscode_core::evidence::videos(&store, &id)) {
+                Ok(text) => text,
+                Err(error) => format!("{error:#}"),
+            });
+        });
+    }
+
     // Keep the view current: stream the running answer, pick up finished ones, reap finished workers.
     {
         let state = Rc::clone(&state);
         let store = store.clone();
         let view = view.clone();
         let transcript = transcript.clone();
-        let (send, stop, undo, changes, evidence) = (send.clone(), stop.clone(), undo.clone(), changes.clone(), evidence.clone());
+        let (send, stop, undo, changes, evidence, videos) =
+            (send.clone(), stop.clone(), undo.clone(), changes.clone(), evidence.clone(), videos.clone());
         let rebuild_tabs = Rc::clone(&rebuild_tabs);
         let root_weak = root.downgrade();
         glib::timeout_add_local(Duration::from_millis(350), move || {
@@ -662,6 +679,10 @@ pub fn build(
             stop.set_visible(busy);
             undo.set_visible(undoable > 0 && !busy);
             evidence.set_visible(chat.is_some());
+            // Counted only when the conversation changes (not on every refresh).
+            if state.borrow().shown.is_none() {
+                videos.set_visible(chat.as_ref().is_some_and(|chat| !asscode_core::evidence::videos(&store, &chat.id).is_empty()));
+            }
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;

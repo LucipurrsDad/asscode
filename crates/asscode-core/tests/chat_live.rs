@@ -253,10 +253,17 @@ fn evidence_pages_show_the_work_and_never_run_model_text() {
     text.push_str(&serde_json::to_string(&chat::Message { role: "model".into(), text: "Done <script>alert(1)</script> **ok**".into(), time: 1797070002, turn: Some(turn) }).unwrap());
     text.push('\n');
     fs::write(&messages, text).unwrap();
+    // A video the model wrote: listed on the page, never embedded; found for the system video player.
+    asscode_mcp::changes::record(&turn_dir.join("undo"), std::path::Path::new("clips/run.mp4"), None, &[0u8; 2048]).unwrap();
     let page = fs::read_to_string(asscode_core::evidence::chat_page(store, &made.id).unwrap()).unwrap();
     assert!(page.contains("Content-Security-Policy") && page.contains("default-src 'none'"));
     assert!(!page.contains("<script"), "model text became markup");
     assert!(page.contains("&lt;script&gt;") && page.contains("<strong>ok</strong>"));
     assert!(page.contains("web_search") && page.contains("refused") && page.contains("claude-haiku-5-5"));
     assert!(page.contains("1 tool call(s) were refused") && page.contains("web content is untrusted"));
+    assert!(page.contains("clips/run.mp4") && page.contains("Open videos") && !page.contains("<video"), "video handling");
+    let videos = asscode_core::evidence::videos(store, &made.id);
+    assert_eq!(videos.len(), 1);
+    assert_eq!(fs::read(&videos[0]).unwrap().len(), 2048);
+    assert!(videos[0].to_string_lossy().ends_with("-run.mp4"), "the player is chosen by the file name: {videos:?}");
 }

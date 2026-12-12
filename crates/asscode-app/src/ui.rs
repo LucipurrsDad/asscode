@@ -417,6 +417,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("open-evidence");
     evidence.set_tooltip_text(Some("A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser"));
+    let videos = gtk::Button::with_label("Open videos");
+    videos.set_widget_name("open-videos");
+    videos.set_tooltip_text(Some("Play the videos this job made in your system video player"));
     let continue_chat = gtk::Button::with_label("Continue in chat");
     continue_chat.set_widget_name("continue-chat");
     continue_chat.set_tooltip_text(Some("Open a chat with the same model that already knows this job's request and answer"));
@@ -426,7 +429,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &continue_chat, &undo, &allow, &deny] {
+    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &videos, &continue_chat, &undo, &allow, &deny] {
         decisions.append(button);
     }
 
@@ -1223,6 +1226,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let store = store.clone();
         let state = Rc::clone(&controls);
         let notice = notice.clone();
+        videos.connect_clicked(move |_| {
+            let key = state.borrow().view.selection.clone();
+            show_notice(&notice, open_videos(&asscode_core::evidence::videos(&store, &key)));
+        });
+    }
+    {
+        let store = store.clone();
+        let state = Rc::clone(&controls);
+        let notice = notice.clone();
         let chat_nav = nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_CHAT).map(|(item, _)| item.clone());
         continue_chat.connect_clicked(move |_| {
             let key = state.borrow().view.selection.clone();
@@ -1607,6 +1619,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         undo,
         continue_chat: continue_chat.clone(),
         evidence: evidence.clone(),
+        videos: videos.clone(),
         allow,
         deny,
         local,
@@ -1828,6 +1841,7 @@ struct Widgets {
     undo: gtk::Button,
     continue_chat: gtk::Button,
     evidence: gtk::Button,
+    videos: gtk::Button,
     allow: gtk::Button,
     deny: gtk::Button,
     local: gtk::Button,
@@ -1868,6 +1882,7 @@ impl Widgets {
         self.undo.set_visible(queue && view.undoable > 0);
         self.continue_chat.set_visible(queue && view.can_continue);
         self.evidence.set_visible(queue && !view.selection.is_empty());
+        self.videos.set_visible(queue && view.videos > 0);
         self.allow.set_visible(page == 2 && view.can_decide);
         self.deny.set_visible(page == 2 && view.can_decide);
         self.reason.set_visible(
@@ -1969,6 +1984,16 @@ pub(crate) fn open_in_browser(page: &std::path::Path) -> Result<String> {
     let uri = gio::File::for_path(page).uri();
     gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).context("could not open your web browser")?;
     Ok(format!("Opened {} in your browser.", page.display()))
+}
+
+/// Hand videos to the system's default video player (one launch per file).
+pub(crate) fn open_videos(videos: &[std::path::PathBuf]) -> Result<String> {
+    anyhow::ensure!(!videos.is_empty(), "no videos here");
+    for video in videos {
+        let uri = gio::File::for_path(video).uri();
+        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).context("could not open your video player")?;
+    }
+    Ok(format!("Opened {} video(s) in your video player.", videos.len()))
 }
 
 pub(crate) fn colour_diff(buffer: &gtk::TextBuffer) {

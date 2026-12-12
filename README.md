@@ -109,7 +109,9 @@ self-contained HTML page (`~/.local/share/asscode/evidence/`) and opens it in
 your default browser: provider and the exact model, whether tools were on, the
 answer, every tool call with its result, every file change as a diff (images
 embedded), the timeline, and a plain "Not proven by this page" list. Model text
-is escaped and the page allows no scripts. Also `asscode evidence STORE JOB|CHAT`.
+is escaped and the page allows no scripts. Videos are listed, not played in the
+page: **Open videos** hands them to your system's default video player. Also
+`asscode evidence STORE JOB|CHAT`.
 **Continue in chat** on a finished job opens a chat that knows the job's
 request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
 `~/.codex/AGENTS.md`) are not used.
