@@ -430,8 +430,8 @@ impl AssCodeTools {
         for dir in [&upper, &work] {
             fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         }
-        // Hidden in the sandbox: protected paths, and every file with more than one hard link (it may share its
-        // contents with a protected file or a file outside the workspace).
+        // Hidden in the sandbox: protected paths, and hard-linked files that may share their contents with a protected or
+        // hidden file or a file outside the workspace (see link_hidden).
         let mut hidden_dirs = Vec::new();
         let mut hidden_files = Vec::new();
         let mut hidden_protected = Vec::new();
@@ -445,11 +445,18 @@ impl AssCodeTools {
         // One incremental scan (only folders changed since the last one are read) finds hard-linked files and
         // secrets; the policy's own hidden list and exceptions are applied on top of it every time.
         let scanned = scan::scan(&ws)?;
-        if scanned.linked.len() > 4000 {
-            return Err("the workspace has more than 4000 hard-linked files; bash cannot hide them all".into());
+        let linked: Vec<PathBuf> =
+            scanned.linked.iter().filter(|group| self.link_hidden(group)).flat_map(|group| group.paths.iter().cloned()).collect();
+        if linked.len() > 4000 {
+            return Err(format!(
+                "the workspace has {} hard-linked files that share contents with files outside it, too many to hide in the \
+                 sandbox (limit 4000). Most are in: {}. Choose a narrower workspace folder in the policy.",
+                linked.len(),
+                busiest_folders(&linked)
+            ));
         }
-        let hidden_links = scanned.linked.len();
-        hidden_files.extend(scanned.linked);
+        let hidden_links = linked.len();
+        hidden_files.extend(linked);
         let visible = |path: &PathBuf| !self.hidden(path);
         let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
         let mut secret_files: Vec<PathBuf> = scanned.secret_files.into_iter().filter(|path| !visible(path)).collect();
@@ -652,6 +659,19 @@ fn is_unreal_project(ws: &Path) -> bool {
 }
 
 /// Network failures as common tools report them.
+/// The three folders holding the most of these paths, for an error message ("a/b (1200), c (300)").
+fn busiest_folders(paths: &[PathBuf]) -> String {
+    let mut counts: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for path in paths {
+        let folder: PathBuf = path.components().take(2).collect();
+        let folder = if folder == *path { path.parent().map(Path::to_path_buf).unwrap_or_default() } else { folder };
+        *counts.entry(folder).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    counts.iter().take(3).map(|(folder, count)| format!("{} ({count})", folder.display())).collect::<Vec<_>>().join(", ")
+}
+
 fn needs_network(stdout: &str, stderr: &str) -> bool {
     let text = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     [
@@ -1004,6 +1024,19 @@ impl AssCodeTools {
         }
         asscode_policy::secrets::looks_secret(relative)
             && !profile.secrets_allowed.iter().any(|allowed| relative == allowed.strip_prefix(self.workspace()).unwrap_or(allowed))
+    }
+
+    /// Whether bash must hide a hard-linked file. Hidden when a link of it is protected or hidden (the same contents
+    /// would be readable under another name), or when a link lives outside the workspace, except inside node_modules:
+    /// package managers (bun, pnpm) hard-link installed packages from their own store, and that is package code. Files
+    /// whose links are all inside the workspace (build outputs such as Cargo's) stay visible. Secret-looking names are
+    /// hidden separately, node_modules included.
+    fn link_hidden(&self, group: &scan::LinkGroup) -> bool {
+        if group.paths.iter().any(|path| self.protected(path) || self.hidden(path)) {
+            return true;
+        }
+        let package = |path: &PathBuf| path.components().any(|part| part.as_os_str() == "node_modules");
+        !group.all_inside() && !group.paths.iter().all(package)
     }
 
     fn protected(&self, relative: &Path) -> bool {

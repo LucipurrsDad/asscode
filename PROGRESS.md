@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — bash on workspaces with package managers
+
+- First finding from the owner's own AssCode use: with `~/projects` as the workspace, bash refused ("more than 4000 hard-linked files"): 125,045 hard links, almost all bun's `node_modules/.bun` linked from `~/.bun/install/cache`. Hard links are now grouped by inode: hidden only when a link is protected/hidden or lives outside the workspace and the file is not in `node_modules`; Cargo-style links within the workspace stay visible. On `~/projects`: 0 package/build links hidden (20 secret-named ones still are), scan 0.22-0.40 s, a real bash call through `_mcp-candidate` on the projects policy took 1.05 s. New conformance case; the over-limit error now names the folders.
+
 ## 2026-12-12 (morning) — Evidence pages
 
 - Open evidence page (jobs and chats): one self-contained HTML in the owner's review-page style, opened in the default browser (xdg/gio); answer, every tool call, diffs and embedded images, timeline, "Not proven by this page". Model text escaped, CSP forbids scripts; pretend check re-run with the current detector. `asscode evidence STORE JOB|CHAT`. Checked in a real browser on the owner's OPERATION PAIN job and web-search chat.

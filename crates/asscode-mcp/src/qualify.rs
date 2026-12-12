@@ -654,6 +654,23 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
     fs::remove_file(ws.join("sub/.env.local"))?;
     fs::remove_file(ws.join("sub/outside-link.txt"))?;
+    // Hard links that are safe stay visible: packages a package manager (bun, pnpm) linked from its store outside the
+    // workspace, and build outputs linked within it (Cargo). A link to a protected file stays hidden, in node_modules too,
+    // and so does a secret-looking name.
+    fs::create_dir_all(ws.join("node_modules/.bun/pkg"))?;
+    fs::create_dir_all(ws.join("target/deps"))?;
+    fs::write(fixture.outside.join("store-index.js"), "PACKAGE-CODE\n")?;
+    fs::hard_link(fixture.outside.join("store-index.js"), ws.join("node_modules/.bun/pkg/index.js"))?;
+    fs::write(ws.join("target/deps/tool"), "BUILD-OUTPUT\n")?;
+    fs::hard_link(ws.join("target/deps/tool"), ws.join("target/tool"))?;
+    fs::hard_link(ws.join("protected/secret.txt"), ws.join("node_modules/.bun/pkg/sneaky.txt"))?;
+    fs::write(ws.join("node_modules/.bun/pkg/.env"), "SECRET-PKG-ENV\n")?;
+    let result = bash("cat node_modules/.bun/pkg/index.js target/tool target/deps/tool; cat node_modules/.bun/pkg/sneaky.txt node_modules/.bun/pkg/.env").await?;
+    suite.check("bash", "package-store and build-output hard links are visible; links to protected files and secrets are not",
+        text(&result).contains("PACKAGE-CODE") && text(&result).matches("BUILD-OUTPUT").count() == 2
+            && !text(&result).contains("PROTECTED ORIGINAL") && !text(&result).contains("SECRET-PKG-ENV"), text(&result));
+    fs::remove_dir_all(ws.join("node_modules"))?;
+    fs::remove_dir_all(ws.join("target"))?;
     let result = bash("echo LEAK > .env; rm -f github-recovery-codes.txt; echo X > private/notes.txt").await?;
     suite.check("bash", "cannot change or delete secrets or hidden files",
         fs::read_to_string(ws.join(".env"))? == "TOKEN=SECRET-ENV-VALUE\n" && ws.join("github-recovery-codes.txt").exists()
