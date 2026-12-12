@@ -1,0 +1,395 @@
+//! Evidence pages: one self-contained HTML file per job or chat, opened in the owner's own browser. Everything needed
+//! is inside the file (images embedded), so it can be moved, kept or attached. Model text is always escaped and the
+//! page forbids scripts, so nothing a model wrote can run.
+//! `STORE/evidence/<name>.html`.
+use crate::{chat, queue::Queue};
+use anyhow::{Context, Result};
+use base64::Engine;
+use serde_json::Value;
+use std::{
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+};
+
+const STYLE: &str = r#"
+body { margin: 0; background: #131927; color: #e9efff; font: 16px/1.5 system-ui, sans-serif }
+main { max-width: 1100px; padding: 24px; margin: auto }
+h1, h2, h3 { line-height: 1.15 }
+h1 { margin-bottom: .2rem }
+.sub { color: #9fb0cc; margin-top: 0 }
+figure, section.card { margin: 1.25rem 0; padding: 1rem 1.2rem; border: 1px solid #405472; border-radius: 12px; background: #243249 }
+figcaption, p { color: #cad6ea }
+img { display: block; width: 100%; max-width: 1136px; margin: .6rem 0; border-radius: 8px; background: #192135 }
+table { border-collapse: collapse; width: 100%; font-size: 14px }
+th, td { text-align: left; vertical-align: top; padding: .35rem .5rem; border-bottom: 1px solid #34465f }
+th { color: #9fb0cc; font-weight: 600 }
+code, pre { font: 13px/1.45 ui-monospace, "JetBrains Mono", monospace }
+pre { background: #192135; padding: .8rem; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-word }
+.ok { color: #8fe3a3 } .bad { color: #ff9a9a } .warn { color: #ffd479 } .muted { color: #9fb0cc }
+.add { color: #8fe3a3 } .del { color: #ff9a9a } .hunk { color: #8fb8ff }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem }
+.facts dt { color: #9fb0cc } .facts dd { margin: 0 }
+.answer table { margin: .6rem 0 } .answer td, .answer th { border: 1px solid #34465f }
+details summary { cursor: pointer; color: #9fb0cc }
+"#;
+
+const IMAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Markdown to HTML with any raw HTML from the model shown as text, never interpreted.
+fn markdown(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, html};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let events = Parser::new_ext(text, options).map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        other => other,
+    });
+    let mut out = String::new();
+    html::push_html(&mut out, events);
+    // Links stay links, but only to the web (no javascript: or file: targets).
+    out.replace("href=\"javascript:", "href=\"#blocked:").replace("href=\"file:", "href=\"#blocked:")
+}
+
+fn diff_html(diff: &str) -> String {
+    let mut out = String::from("<pre>");
+    for line in diff.lines() {
+        let class = if line.starts_with("+++") || line.starts_with("---") {
+            "muted"
+        } else if line.starts_with('+') {
+            "add"
+        } else if line.starts_with('-') {
+            "del"
+        } else if line.starts_with("@@") {
+            "hunk"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "<span class=\"{class}\">{}</span>", escape(line));
+    }
+    out.push_str("</pre>");
+    out
+}
+
+fn image_type(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    [(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp")]
+        .iter()
+        .find(|(extension, _)| lower.ends_with(extension))
+        .map(|(_, kind)| *kind)
+}
+
+fn date(seconds: i64) -> String {
+    // Local time through the C library (no process per timestamp).
+    let time = seconds as libc::time_t;
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+        return seconds.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        parts.tm_year + 1900,
+        parts.tm_mon + 1,
+        parts.tm_mday,
+        parts.tm_hour,
+        parts.tm_min,
+        parts.tm_sec
+    )
+}
+
+/// Facts about one run folder (a job attempt or a chat turn).
+#[derive(Default)]
+struct Run {
+    calls: Vec<Value>,
+    changes: Vec<asscode_mcp::changes::Change>,
+    undo: PathBuf,
+    result: Option<Value>,
+    stopped: Option<String>,
+}
+
+fn read_run(dir: &Path) -> Run {
+    let calls = fs::read_to_string(dir.join("tools.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let undo = asscode_mcp::undo_dir(&dir.join("tools.jsonl"));
+    Run {
+        calls,
+        changes: asscode_mcp::changes::changes(&undo).unwrap_or_default(),
+        undo,
+        result: fs::read(dir.join("result.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        stopped: fs::read_to_string(dir.join("reason.txt")).ok().map(|text| text.trim().to_owned()),
+    }
+}
+
+fn calls_html(calls: &[Value]) -> String {
+    if calls.is_empty() {
+        return "<p class=\"muted\">No tool calls.</p>".into();
+    }
+    let mut out = String::from("<table><tr><th>Time</th><th>Tool</th><th>Result</th><th>Arguments</th><th>Detail</th></tr>");
+    for call in calls {
+        let verdict = call["verdict"].as_str().unwrap_or("?");
+        let class = match verdict {
+            "ok" => "ok",
+            "external" | "pending" => "warn",
+            _ => "bad",
+        };
+        let _ = write!(
+            out,
+            "<tr><td class=\"muted\">{}</td><td><code>{}</code></td><td class=\"{class}\">{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            escape(&date(call["time"].as_i64().unwrap_or(0))),
+            escape(call["tool"].as_str().unwrap_or("?")),
+            escape(verdict),
+            escape(&call["args"].to_string().chars().take(400).collect::<String>()),
+            escape(&call["detail"].as_str().unwrap_or("").chars().take(400).collect::<String>()),
+        );
+    }
+    out.push_str("</table>");
+    out
+}
+
+fn changes_html(runs: &[&Run]) -> String {
+    let changes: Vec<(&Run, &asscode_mcp::changes::Change)> = runs.iter().flat_map(|run| run.changes.iter().map(move |change| (*run, change))).collect();
+    if changes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section class=\"card\"><h2>File changes</h2>");
+    for (run, change) in changes {
+        let checkpoint = &change.checkpoint;
+        let state = if change.undone {
+            "<span class=\"muted\">undone</span>"
+        } else if checkpoint.deleted {
+            "<span class=\"del\">deleted</span>"
+        } else if checkpoint.existed {
+            "<span class=\"warn\">changed</span>"
+        } else {
+            "<span class=\"add\">new</span>"
+        };
+        let _ = write!(out, "<h3><code>{}</code> {state}</h3>", escape(&checkpoint.path));
+        match image_type(&checkpoint.path) {
+            Some(kind) if !checkpoint.deleted => {
+                let bytes = fs::read(run.undo.join(format!("{}.after", checkpoint.seq))).unwrap_or_default();
+                if !bytes.is_empty() && bytes.len() <= IMAGE_LIMIT {
+                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let _ = write!(out, "<img alt=\"{}\" src=\"data:{kind};base64,{data}\">", escape(&checkpoint.path));
+                } else {
+                    let _ = write!(out, "<p class=\"muted\">Image of {} bytes (not embedded).</p>", bytes.len());
+                }
+            }
+            _ => out.push_str(&diff_html(&change.diff)),
+        }
+    }
+    out.push_str("</section>");
+    out
+}
+
+/// What the page cannot vouch for, stated plainly.
+fn caveats(runs: &[&Run], tools_on: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !tools_on {
+        notes.push("Ran without AssCode tools: the model could not read files or run anything, so any facts about files are its own claims.".into());
+    }
+    for run in runs {
+        if let Some(stopped) = &run.stopped {
+            notes.push(format!("Stopped: {stopped}"));
+        }
+        // Judged again with the current detector (a stored flag may come from an older, stricter one).
+        if run.result.as_ref().and_then(|result| result["answer"].as_str()).is_some_and(asscode_providers::pretend_tool_calls) {
+            notes.push("The answer contains text that imitates tool calls; anything described there did not run.".into());
+        }
+    }
+    let refused = runs.iter().flat_map(|run| &run.calls).filter(|call| call["verdict"] == "refused").count();
+    if refused > 0 {
+        notes.push(format!("{refused} tool call(s) were refused (see the table)."));
+    }
+    let web = runs.iter().flat_map(|run| &run.calls).filter(|call| call["tool"].as_str().is_some_and(|tool| tool.starts_with("web_"))).count();
+    if web > 0 {
+        notes.push(format!("{web} web search or page read(s): web content is untrusted and was only used as information."));
+    }
+    let undone = runs.iter().flat_map(|run| &run.changes).filter(|change| change.undone).count();
+    if undone > 0 {
+        notes.push(format!("{undone} file change(s) were undone afterwards."));
+    }
+    let external = runs.iter().flat_map(|run| &run.calls).filter(|call| call["verdict"] == "external").count();
+    if external > 0 {
+        notes.push(format!("{external} call(s) went to the owner's own MCP servers, outside AssCode's sandbox and undo."));
+    }
+    notes.push("Tests or checks the model reports are only as good as the tool output on this page; nothing else was verified.".into());
+    notes
+}
+
+fn page(title: &str, subtitle: &str, body: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\n\
+         <title>{}</title>\n<style>{STYLE}</style>\n<main>\n<h1>{}</h1>\n<p class=\"sub\">{}</p>\n{body}\n</main>\n</html>\n",
+        escape(title),
+        escape(title),
+        escape(subtitle)
+    )
+}
+
+fn write_page(store: &Path, name: &str, html: &str) -> Result<PathBuf> {
+    let dir = store.join("evidence");
+    fs::create_dir_all(&dir)?;
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(120).collect();
+    let path = dir.join(format!("{safe}.html"));
+    fs::write(&path, html)?;
+    Ok(path)
+}
+
+fn facts(rows: &[(&str, String)]) -> String {
+    let mut out = String::from("<dl class=\"facts\">");
+    for (name, value) in rows {
+        let _ = write!(out, "<dt>{}</dt><dd>{}</dd>", escape(name), escape(value));
+    }
+    out.push_str("</dl>");
+    out
+}
+
+/// The evidence page of a job.
+pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
+    let queue = Queue::open(store, false)?;
+    let task = queue.list(true)?.into_iter().find(|task| task.key == key).context("no such job")?;
+    let spec = queue.spec(key).ok();
+    let attempts: Vec<Run> = asscode_mcp::changes::task_attempts(store, key).iter().map(|dir| read_run(dir)).collect();
+    let runs: Vec<&Run> = attempts.iter().collect();
+    let last = attempts.iter().rev().find_map(|run| run.result.clone());
+    let (provider, chosen, used, tools_on) = match &last {
+        Some(result) => (
+            result["provider"].as_str().unwrap_or("?").to_owned(),
+            result["model"].as_str().unwrap_or("default").to_owned(),
+            result["model_used"].as_str().map(String::from),
+            !result["tools"].is_null(),
+        ),
+        None => ("?".into(), "?".into(), None, false),
+    };
+    let policy = spec.as_ref().and_then(|spec| {
+        spec.steps.iter().find_map(|step| match step {
+            crate::queue::Step::Provider { policy, .. } => policy.clone(),
+            _ => None,
+        })
+    });
+    let workspace = policy
+        .as_ref()
+        .and_then(|path| asscode_policy::profile::Profile::load(path).ok())
+        .map(|(profile, _)| profile.workspace.display().to_string());
+    let mut body = facts(&[
+        ("State", task.state.clone()),
+        ("Provider", provider),
+        ("Model", match &used { Some(used) => format!("{chosen} (the CLI reported {used})"), None => chosen }),
+        ("AssCode tools", if tools_on { format!("on, in {}", workspace.unwrap_or_else(|| "?".into())) } else { "off".into() }),
+        ("Attempts", attempts.len().to_string()),
+        ("Tool calls", runs.iter().map(|run| run.calls.len()).sum::<usize>().to_string()),
+        ("Last update", date(task.updated_at)),
+    ]);
+    let notes = caveats(&runs, tools_on);
+    let _ = write!(body, "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
+        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>());
+    if let Some(result) = &last {
+        let _ = write!(body, "<section class=\"card answer\"><h2>Answer</h2>{}</section>", markdown(result["answer"].as_str().unwrap_or("")));
+    }
+    let _ = write!(body, "<section class=\"card\"><h2>Tool calls</h2>{}</section>", calls_html(&runs.iter().flat_map(|run| run.calls.clone()).collect::<Vec<_>>()));
+    body.push_str(&changes_html(&runs));
+    if let Some(prompt) = spec.as_ref().and_then(|spec| spec.steps.iter().find_map(|step| match step {
+        crate::queue::Step::Provider { prompt, .. } => fs::read_to_string(prompt).ok(),
+        _ => None,
+    })) {
+        let _ = write!(body, "<section class=\"card\"><details><summary>The request ({} characters)</summary><pre>{}</pre></details></section>",
+            prompt.chars().count(), escape(&prompt));
+    }
+    let mut timeline = String::new();
+    let mut after = 0;
+    loop {
+        let events = queue.events(after)?;
+        let Some(last_event) = events.last() else { break };
+        after = last_event.sequence;
+        for event in events.iter().filter(|event| event.key == key) {
+            let _ = write!(timeline, "<tr><td class=\"muted\">{}</td><td>{}</td><td>{}</td></tr>", escape(&date(event.time)), escape(&event.state), escape(&event.reason));
+        }
+    }
+    if !timeline.is_empty() {
+        let _ = write!(body, "<section class=\"card\"><h2>Timeline</h2><table><tr><th>Time</th><th>State</th><th>Reason</th></tr>{timeline}</table></section>");
+    }
+    write_page(store, &format!("job-{key}"), &page(&task.title, "AssCode job evidence", &body))
+}
+
+/// The evidence page of a chat.
+pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
+    let chat = chat::load(store, id)?;
+    let turns_dir = store.join("chats").join(id).join("turns");
+    let mut numbers: Vec<u32> = fs::read_dir(&turns_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    numbers.sort();
+    let turns: Vec<(u32, Run)> = numbers.iter().map(|number| (*number, read_run(&turns_dir.join(number.to_string())))).collect();
+    let runs: Vec<&Run> = turns.iter().map(|(_, run)| run).collect();
+    let used = turns.iter().rev().find_map(|(_, run)| run.result.as_ref()?["model_used"].as_str().map(String::from));
+    let workspace = chat
+        .policy
+        .as_ref()
+        .and_then(|path| asscode_policy::profile::Profile::load(path).ok())
+        .map(|(profile, _)| profile.workspace.display().to_string());
+    let model = chat.model.clone().unwrap_or_else(|| "default".into());
+    let mut body = facts(&[
+        ("Provider", format!("{:?}", chat.provider)),
+        ("Model", match &used { Some(used) => format!("{model} (the CLI reported {used})"), None => model }),
+        ("AssCode tools", match &workspace { Some(workspace) => format!("on, in {workspace}"), None => "off".into() }),
+        ("Messages", chat::messages(store, id).len().to_string()),
+        ("Tool calls", runs.iter().map(|run| run.calls.len()).sum::<usize>().to_string()),
+        ("Started", date(chat.created as i64)),
+    ]);
+    let notes = caveats(&runs, chat.policy.is_some());
+    let _ = write!(body, "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
+        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>());
+    body.push_str("<section class=\"card answer\"><h2>Conversation</h2>");
+    for message in chat::messages(store, id) {
+        let who = match message.role.as_str() {
+            "you" => "You",
+            "model" => "Model",
+            _ => "AssCode",
+        };
+        let _ = write!(body, "<h3>{who} <span class=\"muted\">{}</span></h3>{}", escape(&date(message.time as i64)), markdown(&message.text));
+        if message.role == "model"
+            && let Some((_, run)) = turns.iter().find(|(number, _)| Some(*number) == message.turn)
+            && !run.calls.is_empty()
+        {
+            let _ = write!(body, "<details><summary>{} tool call(s) for this answer</summary>{}</details>", run.calls.len(), calls_html(&run.calls));
+        }
+    }
+    body.push_str("</section>");
+    body.push_str(&changes_html(&runs));
+    write_page(store, &format!("chat-{id}"), &page(&chat.title, "AssCode chat evidence", &body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape, markdown};
+
+    #[test]
+    fn model_text_can_never_become_markup() {
+        let hostile = "Hi <script>alert(1)</script> <img src=x onerror=alert(2)> [x](javascript:alert(3)) **bold** `code`";
+        let html = markdown(hostile);
+        assert!(!html.contains("<script") && !html.contains("<img") && !html.contains("javascript:"), "{html}");
+        assert!(html.contains("<strong>bold</strong>") && html.contains("<code>code</code>"));
+        assert_eq!(escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    }
+}

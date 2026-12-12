@@ -313,6 +313,7 @@ fn desktop_commits_real_operator_actions() {
     let shown = || { let buffer = chat_view.buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
     wait_for(|| shown().contains("Earlier question about wombats") && shown().contains("Stopped by you."));
     assert!(widget::<gtk::Label>(&root, "chat-about").text().contains("Claude · haiku · no tools"));
+    wait_for(|| widget::<gtk::Button>(&root, "chat-evidence").is_visible());
     assert_eq!(asscode_core::chat::open_tabs(&store), vec![earlier.id.clone()]);
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
     assert!(widget::<gtk::CheckButton>(&root, "chat-tools").is_active(), "a new chat has tools on when a policy is open");

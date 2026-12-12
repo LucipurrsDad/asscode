@@ -235,3 +235,28 @@ fn a_chat_uses_the_web() {
     assert!(log.contains("\"web_search\"") && log.contains("\"web_fetch\""), "{log}");
     assert!(reply.contains("github.com/BurntSushi/ripgrep"), "{reply}");
 }
+
+#[test]
+fn evidence_pages_show_the_work_and_never_run_model_text() {
+    let dir = store();
+    let store = dir.path();
+    let made = chat::create(store, Provider::Claude, Some("haiku".into()), None).unwrap();
+    let turn = chat::send(store, &made.id, "show me").unwrap();
+    let turn_dir = store.join("chats").join(&made.id).join("turns").join(turn.to_string());
+    fs::write(turn_dir.join("tools.jsonl"), r#"{"time":1797070000,"tool":"web_search","args":{"query":"x"},"verdict":"ok","detail":"1 bytes"}
+{"time":1797070001,"tool":"read_file","args":{"path":".env"},"verdict":"refused","detail":"hidden"}
+"#).unwrap();
+    fs::write(turn_dir.join("result.json"), r#"{"answer":"x","model_used":"claude-haiku-5-5","tools":null}"#).unwrap();
+    // A model answer that tries to inject markup.
+    let messages = store.join("chats").join(&made.id).join("messages.jsonl");
+    let mut text = fs::read_to_string(&messages).unwrap();
+    text.push_str(&serde_json::to_string(&chat::Message { role: "model".into(), text: "Done <script>alert(1)</script> **ok**".into(), time: 1797070002, turn: Some(turn) }).unwrap());
+    text.push('\n');
+    fs::write(&messages, text).unwrap();
+    let page = fs::read_to_string(asscode_core::evidence::chat_page(store, &made.id).unwrap()).unwrap();
+    assert!(page.contains("Content-Security-Policy") && page.contains("default-src 'none'"));
+    assert!(!page.contains("<script"), "model text became markup");
+    assert!(page.contains("&lt;script&gt;") && page.contains("<strong>ok</strong>"));
+    assert!(page.contains("web_search") && page.contains("refused") && page.contains("claude-haiku-5-5"));
+    assert!(page.contains("1 tool call(s) were refused") && page.contains("web content is untrusted"));
+}

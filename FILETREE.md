@@ -8,7 +8,7 @@ asscode/
 ├── crates/
 │   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
-│   ├── asscode-core/          # Lifecycle, scheduling, worker supervision; chats that keep CLI sessions (chat.rs)
+│   ├── asscode-core/          # Lifecycle, scheduling, worker supervision; chats that keep CLI sessions (chat.rs), evidence pages (evidence.rs)
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, parallel workspace scan (scan.rs), web helper (web/asscode_web.py), qualification suite
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama, admission, live transcripts

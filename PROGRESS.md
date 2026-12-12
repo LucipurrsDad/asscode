@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 (morning) — Evidence pages
+
+- Open evidence page (jobs and chats): one self-contained HTML in the owner's review-page style, opened in the default browser (xdg/gio); answer, every tool call, diffs and embedded images, timeline, "Not proven by this page". Model text escaped, CSP forbids scripts; pretend check re-run with the current detector. `asscode evidence STORE JOB|CHAT`. Checked in a real browser on the owner's OPERATION PAIN job and web-search chat.
+
 ## 2026-12-12 (night) — Web search for models
 
 - web_search and web_fetch (13 tools) on a self-hosted SearXNG used as a library (no server, no port; installed separately, AGPL-3.0). Fetch connects to the checked address, re-checks redirects, refuses non-public addresses; content marked untrusted. Settings toggle (off), owner asked when needed, Set up web search button (installs, then qualifies).

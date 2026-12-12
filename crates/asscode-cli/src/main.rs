@@ -44,6 +44,7 @@ fn run() -> Result<()> {
   asscode providers                                # Claude, OpenAI and Ollama: login, models, admission
   asscode qualify [--tools-only]                   # conformance suite: MCP tools and provider CLIs
   asscode changes STORE TASK                       # the files a task's model changed, as diffs
+  asscode evidence STORE TASK|CHAT                 # a self-contained HTML evidence page for a job or chat
   asscode undo STORE TASK                          # undo them (refuses if a file was edited since)
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
@@ -88,6 +89,15 @@ fn run() -> Result<()> {
                 all.extend(asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&attempt.join("tools.jsonl")))?);
             }
             json!(all)
+        }
+        [action, store, item] if action == "evidence" => {
+            let item = text(item)?;
+            let page = if item.starts_with("chat-") {
+                asscode_core::evidence::chat_page(Path::new(store), item)?
+            } else {
+                asscode_core::evidence::task_page(Path::new(store), item)?
+            };
+            json!({"page": page})
         }
         [action, store, task] if action == "undo" => {
             json!(asscode_mcp::changes::undo_task(Path::new(store), text(task)?)?)

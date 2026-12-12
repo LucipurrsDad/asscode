@@ -104,6 +104,12 @@ When a decision is yours to make, a model asks with the `ask_owner` tool: a
 window shows the question, its options (recommendation first) and room for
 your own answer; the model waits up to ten minutes, and if you skip it
 decides itself and says what it assumed.
+**Open evidence page** on any job (Review, History) or chat builds one
+self-contained HTML page (`~/.local/share/asscode/evidence/`) and opens it in
+your default browser: provider and the exact model, whether tools were on, the
+answer, every tool call with its result, every file change as a diff (images
+embedded), the timeline, and a plain "Not proven by this page" list. Model text
+is escaped and the page allows no scripts. Also `asscode evidence STORE JOB|CHAT`.
 **Continue in chat** on a finished job opens a chat that knows the job's
 request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
 `~/.codex/AGENTS.md`) are not used.

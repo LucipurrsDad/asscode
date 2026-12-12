@@ -414,6 +414,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let archive = gtk::Button::with_label("Archive");
     let retry = gtk::Button::with_label("Retry step");
     let cancel = gtk::Button::with_label("Cancel task");
+    let evidence = gtk::Button::with_label("Open evidence page");
+    evidence.set_widget_name("open-evidence");
+    evidence.set_tooltip_text(Some("A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser"));
     let continue_chat = gtk::Button::with_label("Continue in chat");
     continue_chat.set_widget_name("continue-chat");
     continue_chat.set_tooltip_text(Some("Open a chat with the same model that already knows this job's request and answer"));
@@ -423,7 +426,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &continue_chat, &undo, &allow, &deny] {
+    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &continue_chat, &undo, &allow, &deny] {
         decisions.append(button);
     }
 
@@ -1211,6 +1214,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let store = store.clone();
         let state = Rc::clone(&controls);
         let notice = notice.clone();
+        evidence.connect_clicked(move |_| {
+            let key = state.borrow().view.selection.clone();
+            show_notice(&notice, asscode_core::evidence::task_page(&store, &key).and_then(|page| open_in_browser(&page)));
+        });
+    }
+    {
+        let store = store.clone();
+        let state = Rc::clone(&controls);
+        let notice = notice.clone();
         let chat_nav = nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_CHAT).map(|(item, _)| item.clone());
         continue_chat.connect_clicked(move |_| {
             let key = state.borrow().view.selection.clone();
@@ -1594,6 +1606,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         cancel,
         undo,
         continue_chat: continue_chat.clone(),
+        evidence: evidence.clone(),
         allow,
         deny,
         local,
@@ -1814,6 +1827,7 @@ struct Widgets {
     cancel: gtk::Button,
     undo: gtk::Button,
     continue_chat: gtk::Button,
+    evidence: gtk::Button,
     allow: gtk::Button,
     deny: gtk::Button,
     local: gtk::Button,
@@ -1853,6 +1867,7 @@ impl Widgets {
         self.cancel.set_visible(queue && view.can_cancel);
         self.undo.set_visible(queue && view.undoable > 0);
         self.continue_chat.set_visible(queue && view.can_continue);
+        self.evidence.set_visible(queue && !view.selection.is_empty());
         self.allow.set_visible(page == 2 && view.can_decide);
         self.deny.set_visible(page == 2 && view.can_decide);
         self.reason.set_visible(
@@ -1949,6 +1964,13 @@ impl Widgets {
 }
 
 /// Colour unified-diff lines in the detail view: additions green, removals red, hunk headers blue.
+/// Open a local page in the owner's default browser (whatever is set for web pages, e.g. Brave or Firefox).
+pub(crate) fn open_in_browser(page: &std::path::Path) -> Result<String> {
+    let uri = gio::File::for_path(page).uri();
+    gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).context("could not open your web browser")?;
+    Ok(format!("Opened {} in your browser.", page.display()))
+}
+
 pub(crate) fn colour_diff(buffer: &gtk::TextBuffer) {
     let table = buffer.tag_table();
     for (name, colour) in [("diff-add", "#3fb950"), ("diff-del", "#f85149"), ("diff-hunk", "#58a6ff")] {
