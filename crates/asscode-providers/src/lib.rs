@@ -1249,8 +1249,8 @@ mod launch_tests {
         fs::create_dir_all(&source).unwrap();
         let with_source = root.join("policy-ro.toml");
         fs::write(&with_source, format!("version = 1\nworkspace = {ws:?}\nprotected = []\nread_only = [{source:?}]\n[commands]\n")).unwrap();
-        let text = instructions_from(None, Some(&ToolAccess { policy: with_source, store: store.clone() }));
-        assert!(text.contains("bash can also read") && text.contains(&source.display().to_string()));
+        let with_folders = instructions_from(None, Some(&ToolAccess { policy: with_source, store: store.clone() }));
+        assert!(with_folders.contains("bash can also read") && with_folders.contains(&source.display().to_string()));
         assert!(!text.contains("Prefer small commits."), "a protected file is never shown to the model");
         assert!(text.contains("- The game uses Unreal 5.7") && !text.contains("SESSION.md"));
         asscode_store::settings::save(&store, &asscode_store::settings::Settings { session_logs: true, ..Default::default() }).unwrap();
