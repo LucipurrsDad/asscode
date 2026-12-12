@@ -226,7 +226,26 @@ fn qualify(tools_only: bool) -> Result<()> {
         let config = asscode_providers::Config::load()?;
         let mut clis = serde_json::Map::new();
         for provider in [asscode_providers::Provider::Claude, asscode_providers::Provider::OpenAi] {
-            let report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+            // A provider's own temporary trouble (capacity, overload, rate limits) is not a verdict on the CLI:
+            // try again a little later, up to twice, before recording anything.
+            let transient = |report: &anyhow::Result<asscode_mcp::qualify::CliReport>| {
+                let text = match report {
+                    Ok(report) => report.checks.iter().filter(|check| !check.passed).map(|check| check.detail.to_ascii_lowercase()).collect::<Vec<_>>().join(" "),
+                    Err(error) => format!("{error:#}").to_ascii_lowercase(),
+                };
+                ["at capacity", "overloaded", "rate limit", "try again later", "temporarily unavailable", "529", "503"]
+                    .iter()
+                    .any(|marker| text.contains(marker))
+            };
+            let mut report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+            for wait in [30, 90] {
+                if !transient(&report) {
+                    break;
+                }
+                eprintln!("{} had temporary trouble on its side; trying again in {wait} s", provider.label());
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+            }
             let value = match &report {
                 Ok(report) => json!({"version": report.version, "passed": report.passed, "tools_through_mcp": report.tools_through_mcp}),
                 Err(error) => json!({"error": format!("{error:#}")}),

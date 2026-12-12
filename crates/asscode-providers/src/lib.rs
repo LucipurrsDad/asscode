@@ -964,6 +964,13 @@ pub fn claude(
             Some("result") => {
                 if event["is_error"] == true {
                     process::stop(&mut child);
+                    let message = event["result"].as_str().unwrap_or("unknown").to_ascii_lowercase();
+                    if ["overloaded", "529", "at capacity", "temporarily unavailable", "try again later"].iter().any(|marker| message.contains(marker)) {
+                        return Err(Stop::Blocked(format!(
+                            "Anthropic had temporary trouble on its side (retry later): {}",
+                            event["result"].as_str().unwrap_or("unknown")
+                        )));
+                    }
                     return Err(Stop::Failed(anyhow::anyhow!(
                         "Claude reported an error: {}",
                         event["result"].as_str().unwrap_or("unknown")
@@ -1150,8 +1157,12 @@ pub fn codex(
             (Some("turn.failed") | Some("error"), _) => {
                 process::stop(&mut child);
                 let message = event["error"]["message"].as_str().or(event["message"].as_str()).unwrap_or("unknown");
-                if message.to_ascii_lowercase().contains("limit") {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("limit") {
                     return Err(Stop::Blocked(format!("ChatGPT plan limit: {message}")));
+                }
+                if ["at capacity", "overloaded", "temporarily unavailable", "try again later"].iter().any(|marker| lower.contains(marker)) {
+                    return Err(Stop::Blocked(format!("OpenAI had temporary trouble on its side (retry later): {message}")));
                 }
                 return Err(Stop::Failed(anyhow::anyhow!("Codex reported an error: {message}")));
             }
