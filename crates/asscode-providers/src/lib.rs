@@ -55,7 +55,40 @@ pub fn pretend_tool_calls(answer: &str) -> bool {
 }
 
 fn pretend_count(answer: &str) -> usize {
-    PRETEND_MARKERS.iter().map(|marker| answer.matches(marker).count()).sum()
+    let prose = without_inline_code(answer);
+    PRETEND_MARKERS.iter().map(|marker| prose.matches(marker).count()).sum()
+}
+
+/// The answer with inline code spans (`like this`) removed: a model that quotes or explains tool-call markup in
+/// backticks is talking about it, not imitating it. Fenced blocks are kept, since imitation often comes fenced.
+fn without_inline_code(answer: &str) -> String {
+    let mut out = String::with_capacity(answer.len());
+    for line in answer.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            out.push_str(line);
+            continue;
+        }
+        let mut inside = false;
+        let mut pending = String::new();
+        for character in line.chars() {
+            if character == '`' {
+                if inside {
+                    pending.clear();
+                } else {
+                    out.push_str(&pending);
+                    pending.clear();
+                }
+                inside = !inside;
+            } else if inside {
+                pending.push(character);
+            } else {
+                out.push(character);
+            }
+        }
+        // An unclosed backtick is not a code span: keep what followed it.
+        out.push_str(&pending);
+    }
+    out
 }
 
 /// A model that keeps imitating tool calls is talking to itself and will not produce an answer: stop it early.
@@ -1173,6 +1206,18 @@ impl Mcp {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn quoting_tool_markup_is_not_pretending() {
+        let quoted = "A01: the provider sends text with fake markup (`<function_calls>`, `<invoke name=x>`) and `<tool_use>`.";
+        assert!(!pretend_tool_calls(quoted));
+        assert!(runaway(&quoted.repeat(5)).is_none(), "discussing markup must never stop a run");
+        let imitation = "Let me check.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>";
+        assert!(pretend_tool_calls(imitation) && runaway(imitation).is_some());
+        let fenced = "```xml\n<function_calls><invoke name=\"read\"><parameter name=\"path\">x</parameter></invoke>\n```";
+        assert!(pretend_tool_calls(fenced), "fenced imitation still counts");
+        assert!(pretend_tool_calls("unclosed ` <function_calls> here"));
+    }
 
     #[test]
     fn every_model_gets_the_same_instructions() {
