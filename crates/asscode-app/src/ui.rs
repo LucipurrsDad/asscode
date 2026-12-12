@@ -508,8 +508,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 provider_note.set_text(&hint);
                 return;
             };
-            for name in &status.models {
-                model_names.append(if name == "default" { "Default model" } else { name });
+            for index in 0..status.models.len() {
+                model_names.append(&status.model_label(index));
             }
             provider_note.set_text(&if status.available {
                 status.account.clone()
@@ -541,9 +541,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let status = provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize));
             submit.set_label(&match status {
                 Some(status) if status.available => {
-                    let model = status.models.get(model.selected() as usize).map_or("", String::as_str);
-                    let model = if model == "default" { "default model" } else { model };
-                    format!("Queue with {} · {model}", status.label)
+                    format!("Queue with {} · {}", status.label, status.model_label(model.selected() as usize))
                 }
                 Some(status) => format!("{} is unavailable", status.label),
                 None => "Choose a provider first".into(),
@@ -734,6 +732,155 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
     // Codex runs with AssCode's own Codex home (so its global AGENTS.md stays out); it needs its own sign-in once.
+    // Claude: Claude Code's own sign-in (Claude plan); the page may show a code to paste back.
+    settings_view.append(&label("Claude sign-in", "detail-title"));
+    let claude_state = label("Checking…", "muted");
+    claude_state.set_widget_name("claude-login-state");
+    claude_state.set_wrap(true);
+    settings_view.append(&claude_state);
+    let claude_row = horizontal(6);
+    let claude_login = gtk::Button::with_label("Log in to Claude");
+    claude_login.set_widget_name("claude-login");
+    claude_login.set_tooltip_text(Some("Sign in to Claude Code with your Claude plan (Pro or Max). An API-key (Console) login is not used."));
+    let claude_link = gtk::LinkButton::with_label("https://claude.ai", "Open the sign-in page");
+    claude_link.set_visible(false);
+    let claude_code = entry("Paste the code from the sign-in page here");
+    claude_code.set_widget_name("claude-login-code");
+    claude_code.set_hexpand(true);
+    claude_code.set_visible(false);
+    let claude_send = gtk::Button::with_label("Send code");
+    claude_send.set_visible(false);
+    for widget in [claude_login.upcast_ref::<gtk::Widget>(), claude_link.upcast_ref(), claude_code.upcast_ref(), claude_send.upcast_ref()] {
+        claude_row.append(widget);
+    }
+    settings_view.append(&claude_row);
+    let check_claude: Rc<dyn Fn()> = {
+        let claude_state = claude_state.clone();
+        Rc::new(move || {
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = send.send(asscode_providers::claude_login_status());
+            });
+            let claude_state = claude_state.clone();
+            glib::timeout_add_local(Duration::from_millis(150), move || match receive.try_recv() {
+                Ok(result) => {
+                    claude_state.set_text(&match result {
+                        Ok(text) => text,
+                        Err(error) => format!("{error:#}. Press Log in to Claude to sign in with your Claude plan."),
+                    });
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(_) => glib::ControlFlow::Break,
+            });
+        })
+    };
+    check_claude();
+    let claude_input: Rc<RefCell<Option<std::process::ChildStdin>>> = Rc::default();
+    {
+        let claude_input = Rc::clone(&claude_input);
+        let code_entry = claude_code.clone();
+        let claude_state = claude_state.clone();
+        let send_code = move || {
+            let claude_code = &code_entry;
+            let code = claude_code.text().trim().to_owned();
+            if code.is_empty() {
+                return;
+            }
+            if let Some(input) = claude_input.borrow_mut().as_mut() {
+                use std::io::Write;
+                let written = writeln!(input, "{code}").and_then(|()| input.flush());
+                claude_state.set_text(if written.is_ok() { "Code sent; finishing the sign-in…" } else { "Could not send the code; start again." });
+                claude_code.set_text("");
+            }
+        };
+        let sending = send_code.clone();
+        claude_send.connect_clicked(move |_| sending());
+        claude_code.connect_activate(move |_| send_code());
+    }
+    {
+        let (claude_state, claude_link, claude_code, claude_send) = (claude_state.clone(), claude_link.clone(), claude_code.clone(), claude_send.clone());
+        let check_claude = Rc::clone(&check_claude);
+        let claude_input = Rc::clone(&claude_input);
+        let refresh = refresh.clone();
+        claude_login.connect_clicked(move |button| {
+            let mut child = match asscode_providers::claude_login() {
+                Ok(child) => child,
+                Err(error) => {
+                    claude_state.set_text(&format!("{error:#}"));
+                    return;
+                }
+            };
+            *claude_input.borrow_mut() = child.stdin.take();
+            button.set_sensitive(false);
+            claude_state.set_text("Starting the Claude sign-in… finish it in your browser.");
+            let (send, receive) = mpsc::channel::<std::result::Result<String, bool>>();
+            for stream in [child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+                let send = send.clone();
+                thread::spawn(move || {
+                    use std::io::Read;
+                    // The code prompt has no line end, so read in chunks rather than lines.
+                    let mut reader = stream;
+                    let mut seen = String::new();
+                    let mut buffer = [0u8; 4096];
+                    while let Ok(count) = reader.read(&mut buffer) {
+                        if count == 0 {
+                            break;
+                        }
+                        seen.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                        if let Some(start) = seen.find("https://") {
+                            let link: String = seen[start..].split_whitespace().next().unwrap_or_default().to_owned();
+                            if seen[start..].contains(char::is_whitespace) {
+                                let _ = send.send(Ok(link));
+                                seen.clear();
+                            }
+                        }
+                    }
+                });
+            }
+            thread::spawn(move || {
+                let finished = child.wait().is_ok_and(|status| status.success());
+                let _ = send.send(Err(finished));
+            });
+            let (claude_state, claude_link, claude_code, claude_send, button) =
+                (claude_state.clone(), claude_link.clone(), claude_code.clone(), claude_send.clone(), button.clone());
+            let check_claude = Rc::clone(&check_claude);
+            let claude_input = Rc::clone(&claude_input);
+            let refresh = refresh.clone();
+            glib::timeout_add_local(Duration::from_millis(200), move || {
+                for message in receive.try_iter() {
+                    match message {
+                        Ok(link) => {
+                            claude_link.set_uri(&link);
+                            claude_link.set_visible(true);
+                            claude_code.set_visible(true);
+                            claude_send.set_visible(true);
+                            claude_state.set_text(
+                                "Finish signing in with your Claude account in the browser (Open the sign-in page if it did not open). \
+                                 If the page shows a code, paste it here and press Send code.",
+                            );
+                        }
+                        Err(finished) => {
+                            claude_input.borrow_mut().take();
+                            button.set_sensitive(true);
+                            claude_link.set_visible(false);
+                            claude_code.set_visible(false);
+                            claude_send.set_visible(false);
+                            if finished {
+                                check_claude();
+                                refresh.emit_clicked();
+                            } else {
+                                claude_state.set_text("The Claude sign-in did not finish. Try again.");
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
     settings_view.append(&label("Codex sign-in for AssCode", "detail-title"));
     let codex_state = label("Checking…", "muted");
     codex_state.set_widget_name("codex-login-state");

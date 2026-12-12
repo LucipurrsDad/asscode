@@ -31,3 +31,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night, last):** ask_owner tool + question window. Resume: Codex sign-in by owner, then qualify; Ollama tool loop.
 
 **2026-12-12 (night, review):** fixed new-folder writes, workspace path in instructions, remembered tools checkbox; Codex signed in and qualified (11/11).
+
+**2026-12-12 (night, models):** named model lists (Fable/Opus/... and Codex's account list), Claude sign-in in Settings, model_used shown.

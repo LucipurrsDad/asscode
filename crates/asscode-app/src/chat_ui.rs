@@ -223,8 +223,8 @@ pub fn build(
             model_names.splice(0, model_names.n_items(), &[]);
             let status = provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize));
             if let Some(status) = status {
-                for name in &status.models {
-                    model_names.append(if name == "default" { "Default model" } else { name });
+                for index in 0..status.models.len() {
+                    model_names.append(&status.model_label(index));
                 }
             }
             let ollama = status.is_some_and(|status| Provider::parse(&status.provider).ok() == Some(Provider::Ollama));
@@ -354,6 +354,20 @@ pub fn build(
                             .map(|(profile, _)| format!("AssCode tools in {}", profile.workspace.display()))
                             .unwrap_or_else(|_| "AssCode tools (its policy can no longer be read)".into()),
                         None => "no tools".into(),
+                    };
+                    // The exact model the CLI reported on the latest answer, when it says.
+                    let used = std::fs::read_dir(store.join("chats").join(&chat.id).join("turns"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|entry| Some((entry.file_name().to_str()?.parse::<u32>().ok()?, entry.path())))
+                        .max()
+                        .and_then(|(_, turn)| std::fs::read(turn.join("result.json")).ok())
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|result| result["model_used"].as_str().map(String::from));
+                    let model = match used {
+                        Some(used) => format!("{model} ({used})"),
+                        None => model.to_owned(),
                     };
                     format!("{} · {model} · {tools} · started {}", provider_name(chat.provider), date(chat.created))
                 }

@@ -30,7 +30,7 @@ computer; the ones it cannot use are listed with the reason, and **Refresh** loo
 
 | Provider | Install | Sign in |
 | --- | --- | --- |
-| Claude | Claude Code, the `claude` command ([install guide](https://code.claude.com/docs/en/setup)) | run `claude` once and log in with your Claude plan (not an API key) |
+| Claude | Claude Code, the `claude` command ([install guide](https://code.claude.com/docs/en/setup)) | **Log in to Claude** on AssCode's Settings page (or `claude auth login`), with your Claude plan, not an API key |
 | OpenAI | Codex CLI, the `codex` command (CachyOS: `openai-codex`; elsewhere `npm i -g @openai/codex`) | **Log in to Codex** on AssCode's Settings page (ChatGPT plan). AssCode gives Codex its own home folder, so this is a separate sign-in from your normal `codex login` |
 | Ollama | [Ollama](https://ollama.com) running on `localhost:11434` with at least one model pulled (`ollama pull <model>`) | none |
 

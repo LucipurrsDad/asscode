@@ -108,9 +108,29 @@ pub fn run_captured(exe: &Path, args: &[&str], limit: Duration) -> Result<String
 }
 
 /// A provider run: the prompt goes in on stdin, events come out on stdout, stderr is discarded.
+/// The desktop session's variables a sign-in needs to open the browser.
+fn with_display(command: &mut Command) -> &mut Command {
+    for key in ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "BROWSER"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+/// A sign-in that may ask for a code on its standard input (piped); output piped; no time limit.
+pub fn spawn_login_with_input(exe: &Path, args: &[&str]) -> Result<Child> {
+    with_display(&mut command(exe, args, None))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot start {}", exe.display()))
+}
+
 /// `codex login` with its output piped (it prints the sign-in link) and no time limit; the caller waits.
 pub fn spawn_login(exe: &Path) -> Result<Child> {
-    command(exe, &["login"], None)
+    with_display(&mut command(exe, &["login"], None))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

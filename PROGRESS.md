@@ -1,5 +1,11 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Models and sign-in
+
+- Claude models offered by name: Default, Fable, Opus, Sonnet, Haiku (Claude Code aliases for the newest of each). Codex models from the account's own list in Codex's home (models_cache.json; default named). The exact model Claude reports is recorded (model_used) and shown in chats and the task view, with whether tools were on.
+- Settings: Log in to Claude (claude auth login --claudeai; sign-in link and a box for the page's code) next to Log in to Codex.
+- Live: opus ran claude-opus-5-5; gpt-6.2-astra answered.
+
 ## 2026-12-12 (night) — Owner's first tool runs, fixes
 
 - Reviewed the owner's runs: the queued brief ran without tools (checkbox was unticked); a Codex chat's bash file in a new folder was dropped ("the folder does not exist"); another reply linked AssCode's private chat folder.

@@ -657,6 +657,14 @@ impl Backend {
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
             }
+            if let Ok(bytes) = fs::read(attempt.join("result.json"))
+                && let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                let chosen = result["model"].as_str().unwrap_or("default");
+                let used = result["model_used"].as_str().map(|used| format!(", the CLI reported {used}")).unwrap_or_default();
+                let tools = if result["tools"].is_null() { "without AssCode tools" } else { "with AssCode tools" };
+                view.detail.push_str(&format!("Ran on {} · model {chosen}{used} · {tools}\n\n", result["provider"].as_str().unwrap_or("?")));
+            }
             view.can_continue = !matches!(task.state.as_str(), "queued" | "starting" | "running")
                 && asscode_mcp::changes::task_attempts(&self.store, &task.key).iter().any(|dir| dir.join("result.json").is_file());
             // File changes across all of this task's attempts, as diffs.

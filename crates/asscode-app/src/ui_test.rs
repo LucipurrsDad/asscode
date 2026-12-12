@@ -318,6 +318,16 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| notice.text().contains("Choose who to talk to"));
     wait_for(|| shown().is_empty() && widget::<gtk::Label>(&root, "page-summary").text().contains("Each tab is one conversation"));
     let chat_provider = widget::<gtk::DropDown>(&root, "chat-provider");
+    // Named models: Claude offers Fable and Opus by name.
+    let claude_index = (1..chat_provider.model().unwrap().n_items())
+        .find(|index| chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "Claude");
+    if let Some(index) = claude_index {
+        chat_provider.set_selected(index);
+        let models = widget::<gtk::DropDown>(&root, "chat-model").model().unwrap();
+        let names: Vec<String> = (0..models.n_items()).map(|index| models.item(index).and_downcast::<gtk::StringObject>().unwrap().string().to_string()).collect();
+        assert!(names.iter().any(|name| name.starts_with("Fable")) && names.iter().any(|name| name.starts_with("Opus")), "{names:?}");
+        chat_provider.set_selected(0);
+    }
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CHAT") {
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
@@ -338,7 +348,7 @@ fn desktop_commits_real_operator_actions() {
         chat_provider.set_selected(claude);
         let chat_model = widget::<gtk::DropDown>(&root, "chat-model");
         let haiku = (0..chat_model.model().unwrap().n_items())
-            .find(|index| chat_model.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "haiku")
+            .find(|index| chat_model.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string().starts_with("Haiku"))
             .expect("haiku model");
         chat_model.set_selected(haiku);
         input.buffer().set_text("Remember the code word KESTREL-93. Reply only OK.");
@@ -379,6 +389,7 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
     assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");
     wait_for(|| !widget::<gtk::Label>(&root, "codex-login-state").text().starts_with("Checking"));
+    wait_for(|| !widget::<gtk::Label>(&root, "claude-login-state").text().starts_with("Checking"));
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SETTINGS2") {
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();

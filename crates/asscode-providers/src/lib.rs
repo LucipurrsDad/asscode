@@ -122,6 +122,56 @@ pub struct Status {
     pub note: String,
     /// Model choices. "default" lets the CLI use its own configured model.
     pub models: Vec<String>,
+    /// What the owner sees for each model (same order as `models`).
+    #[serde(default)]
+    pub model_labels: Vec<String>,
+}
+
+impl Status {
+    /// The label shown for model number `index`.
+    pub fn model_label(&self, index: usize) -> String {
+        self.model_labels
+            .get(index)
+            .cloned()
+            .or_else(|| self.models.get(index).map(|model| if model == "default" { "Default model".into() } else { model.clone() }))
+            .unwrap_or_default()
+    }
+}
+
+/// Claude Code's model aliases: each always means the newest model of that family.
+const CLAUDE_MODELS: [(&str, &str); 5] = [
+    ("default", "Default (your Claude Code setting)"),
+    ("fable", "Fable: most capable (newest Fable)"),
+    ("opus", "Opus (newest Opus)"),
+    ("sonnet", "Sonnet (newest Sonnet)"),
+    ("haiku", "Haiku: fastest (newest Haiku)"),
+];
+
+/// The models Codex lists for this ChatGPT account, from the model list Codex keeps in its home
+/// (`models_cache.json`, refreshed by Codex itself), in Codex's own order. Hidden models are left out.
+fn codex_models() -> Vec<(String, String)> {
+    let mut models = vec![("default".to_owned(), "Default (Codex's choice)".to_owned())];
+    let Some(home) = codex_home() else { return models };
+    let Ok(bytes) = fs::read(home.join("models_cache.json")) else { return models };
+    let Ok(cache) = serde_json::from_slice::<Value>(&bytes) else { return models };
+    let mut listed: Vec<(i64, String, String)> = cache["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["visibility"] == "list")
+        .filter_map(|model| {
+            let slug = model["slug"].as_str()?;
+            let shown = model["display_name"].as_str().unwrap_or(slug);
+            let valid = !slug.is_empty() && slug.len() <= 80 && slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+            valid.then(|| (model["priority"].as_i64().unwrap_or(i64::MAX), slug.to_owned(), shown.to_owned()))
+        })
+        .collect();
+    listed.sort();
+    if let Some((_, _, first)) = listed.first() {
+        models[0].1 = format!("Default (Codex's choice, now {first})");
+    }
+    models.extend(listed.into_iter().map(|(_, slug, shown)| (slug, shown)));
+    models
 }
 
 pub fn detect(config: &Config) -> Vec<Status> {
@@ -150,7 +200,8 @@ fn probe(provider: Provider, config: &Config, status: &mut Status) -> Result<()>
             )?;
             let auth = claude_auth(&exe)?;
             status.account = format!("{} via {}", auth, exe.display());
-            status.models = ["default", "opus", "sonnet", "haiku"].map(String::from).into();
+            status.models = CLAUDE_MODELS.iter().map(|(id, _)| (*id).to_owned()).collect();
+            status.model_labels = CLAUDE_MODELS.iter().map(|(_, label)| (*label).to_owned()).collect();
             status.available = true;
         }
         Provider::OpenAi => {
@@ -158,7 +209,12 @@ fn probe(provider: Provider, config: &Config, status: &mut Status) -> Result<()>
                 .context("the codex CLI is not installed; install it and run `codex login` with ChatGPT")?;
             let auth = codex_auth(&exe)?;
             status.account = format!("{} via {}", auth, exe.display());
-            status.models = vec!["default".into()];
+            let models = codex_models();
+            if models.len() == 1 {
+                status.note = "Codex's model list appears after its first run; until then it uses its default model".into();
+            }
+            status.models = models.iter().map(|(id, _)| id.clone()).collect();
+            status.model_labels = models.into_iter().map(|(_, label)| label).collect();
             status.available = true;
         }
         Provider::Ollama => {
@@ -174,6 +230,24 @@ fn probe(provider: Provider, config: &Config, status: &mut Status) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Whether Claude Code is signed in with a Claude plan, as a sentence for the owner.
+pub fn claude_login_status() -> Result<String> {
+    let exe = process::find("claude").context("the claude CLI (Claude Code) is not installed")?;
+    let output = process::run_captured(&exe, &["auth", "status"], Duration::from_secs(15))?;
+    let status: Value = serde_json::from_str(output.trim()).context("unexpected `claude auth status` output")?;
+    let how = claude_auth(&exe)?;
+    let plan = status["planTier"].as_str().or(status["subscriptionType"].as_str()).unwrap_or("Claude plan");
+    let until = status["loginExpiresAt"].as_str().map(|time| format!(", sign-in valid until {}", &time[..time.len().min(10)])).unwrap_or_default();
+    Ok(format!("Claude is signed in ({how}, plan {plan}{until})."))
+}
+
+/// `claude auth login` with a Claude plan: prints a sign-in link and, if the browser cannot hand the result back,
+/// waits for the code from the page on its standard input.
+pub fn claude_login() -> Result<std::process::Child> {
+    let exe = process::find("claude").context("the claude CLI (Claude Code) is not installed")?;
+    process::spawn_login_with_input(&exe, &["auth", "login", "--claudeai"])
 }
 
 /// The Claude CLI must be signed in with a Claude plan (claude.ai). An API key login bills per token.
@@ -374,6 +448,8 @@ pub struct Observed {
     pub notices: Vec<String>,
     /// The session or thread id the CLI reported.
     pub session: Option<String>,
+    /// The exact model the CLI reported using (Claude's init event), e.g. "claude-opus-5-5".
+    pub model: Option<String>,
 }
 
 /// A chat's CLI session, kept across turns so the model remembers the conversation (Claude: a session id AssCode
@@ -491,6 +567,7 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         }
     }
     let _overlay = Overlay(dir);
+    let mut model_used: Option<String> = None;
     let answer = match job.provider {
         Provider::Claude => {
             let mut session = session;
@@ -504,6 +581,7 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
             if let Some(session) = session {
                 session.started = true;
             }
+            model_used = observed.model.clone();
             observed.answer
         }
         Provider::OpenAi => {
@@ -545,7 +623,7 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         return Err(Stop::Failed(anyhow::anyhow!("the provider returned an empty answer")));
     }
     let answer: String = answer.chars().take(MAX_OUTPUT / 4).collect();
-    let result = json!({"answer": answer, "provider": job.provider.id(), "model": model.unwrap_or("default"),
+    let result = json!({"answer": answer, "provider": job.provider.id(), "model": model.unwrap_or("default"), "model_used": model_used,
                         "pretend_tool_calls": pretend_tool_calls(&answer),
                         "tools": mcp.as_ref().map(|mcp| mcp.tools.clone())});
     write_private(&dir.join("result.json"), &serde_json::to_vec(&result)?)?;
@@ -782,6 +860,7 @@ pub fn claude(
                 }
                 observed.init_tools = Some(listed);
                 observed.session = event["session_id"].as_str().map(String::from);
+                observed.model = event["model"].as_str().map(String::from);
             }
             Some("stream_event") => {
                 let delta = &event["event"]["delta"];

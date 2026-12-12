@@ -184,3 +184,19 @@ fn codex_makes_a_file_in_a_new_folder() {
     chat::undo(store, &made.id).unwrap();
     assert!(!workspace.join("Documents").exists() && !workspace.join("documents").exists(), "undo left the new folder behind");
 }
+
+#[test]
+#[ignore = "uses the Claude and ChatGPT plans (one short message each)"]
+fn a_chosen_model_is_used() {
+    for (provider, model) in [(Provider::Claude, "opus"), (Provider::OpenAi, "gpt-6.2-astra")] {
+        let dir = store();
+        let store = dir.path();
+        let made = chat::create(store, provider, Some(model.into()), None).unwrap();
+        let turn = chat::send(store, &made.id, "Reply with the single word READY.").unwrap();
+        assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{model}: {:?}", last(store, &made.id));
+        assert!(last(store, &made.id).text.contains("READY"), "{model}");
+        let stream = fs::read_to_string(store.join("chats").join(&made.id).join("turns/1/stream.txt")).unwrap_or_default();
+        let result: serde_json::Value = serde_json::from_slice(&fs::read(store.join("chats").join(&made.id).join("turns/1/result.json")).unwrap()).unwrap();
+        println!("{model}: ok ({} chars streamed), CLI used {}", stream.len(), result["model_used"]);
+    }
+}
