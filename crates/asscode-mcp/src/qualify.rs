@@ -740,6 +740,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let result = bash("echo made-by-bash > bash-new.txt").await?;
     suite.check("bash", "a new file is applied to the workspace with a checkpoint",
         fs::read_to_string(ws.join("bash-new.txt")).unwrap_or_default() == "made-by-bash\n" && text(&result).contains("A bash-new.txt"), text(&result));
+    let result = bash("mkdir -p __pycache__ deps/node_modules/x && echo c > __pycache__/m.cpython-314.pyc && echo j > deps/node_modules/x/i.js && echo kept > kept.txt").await?;
+    suite.check("bash", "caches and dependencies (__pycache__, node_modules) stay in the sandbox, even without git",
+        !ws.join("__pycache__").exists() && !ws.join("deps/node_modules").exists() && ws.join("kept.txt").exists()
+            && text(&result).contains("build-output file(s) stayed in the sandbox"),
+        text(&result));
+    bash("rm kept.txt").await?;
     let result = bash("sed -i 's/hello/HELLO/' hello.txt").await?;
     suite.check("bash", "edits (sed -i) are applied", fs::read_to_string(ws.join("hello.txt"))? == "HELLO world\n" && text(&result).contains("M hello.txt"), text(&result));
     let result = bash("rm sub/inner.txt").await?;

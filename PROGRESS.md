@@ -1,5 +1,11 @@
 # Milestone progress
 
+## 2026-12-12 — first end-to-end job run (owner asked), two bugs found
+
+- A real Claude haiku job on a scratch store and project: queued -> running -> waiting_review in 10 s; list_dir, read_file x2, edit_file (the fix), bash ran the test (exit 0); diff, evidence page, approve (History) and undo all correct. Now repeatable: scripts/e2e-job.sh (one small model request; not in the automatic gate).
+- Bug: notifications had been dead since the click rewrite (the timer sat in GLib's global context while the loop ran a new one). Fixed; new test runs the real supervisor loop (fails on the broken version).
+- Bug: __pycache__ from running a test was copied into a project without git. Caches and dependencies (__pycache__, *.pyc, node_modules, venvs, tool caches) now always stay in the sandbox; conformance case.
+
 ## 2026-12-12 — chat tool calls collapsed; sandbox user, CPU topology, runtime dir
 
 - Chat view: each tool call is a collapsed row with an arrow (GtkExpander anchored in the transcript) showing tool, target and ✓/✗/…; it opens to the full arguments and outcome. Turns render from their stream (narration and calls in order, the same while answering and after), so nothing jumps back to plain text; opened rows stay open across refreshes.

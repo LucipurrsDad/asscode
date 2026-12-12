@@ -567,6 +567,9 @@ impl AssCodeTools {
                 }
             }
         }
+        // Caches and dependencies never come back into the owner's folders, git or not (Python bytecode from running
+        // a test, node_modules, virtualenvs, tool caches); they stay in the sandbox for later calls of the same job.
+        globs.extend(ALWAYS_SANDBOX_ONLY.iter().map(|glob| glob.to_string()));
         globs.iter().filter_map(|glob| compile_glob(glob).ok()).collect()
     }
 
@@ -931,6 +934,11 @@ fn is_binary_name(path: &str) -> bool {
 }
 
 /// Unreal build folders, kept in the bash sandbox for an Unreal project without git.
+const ALWAYS_SANDBOX_ONLY: [&str; 10] = [
+    "**/__pycache__/**", "**/*.pyc", "**/node_modules/**", "**/.venv/**", "**/venv/**", "**/.pytest_cache/**",
+    "**/.mypy_cache/**", "**/.ruff_cache/**", "**/.tox/**", "**/.gradle/**",
+];
+
 const UNREAL_BUILD_GLOBS: [&str; 6] = [
     "Binaries/**", "Intermediate/**", "Saved/**", "DerivedDataCache/**", "Plugins/**/Binaries/**", "Plugins/**/Intermediate/**",
 ];

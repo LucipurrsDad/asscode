@@ -165,6 +165,13 @@ pub fn snapshot(store: &Path) -> Snapshot {
 /// clicking it ("default" action) opens AssCode. Returns the notification's id.
 pub fn send(title: &str, body: &str) -> anyhow::Result<u32> {
     use gtk::{gio, glib};
+    // Tests: written to a file instead of shown (ASSCODE_NOTIFY_LOG), so the live loop is checked without popups.
+    if let Some(log) = std::env::var_os("ASSCODE_NOTIFY_LOG") {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(file, "{title}\t{body}")?;
+        return Ok(1);
+    }
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
     let hints = glib::VariantDict::new(None);
     hints.insert("desktop-entry", "org.asscode.Desktop");
@@ -234,8 +241,10 @@ pub fn watch(store: PathBuf) {
     if !is_owners_store(&store) {
         return;
     }
-    let context = glib::MainContext::new();
-    let _ = context.with_thread_default(|| {
+    // The process's default main context (the supervisor uses no other GLib loop): timeout_add_local attaches there,
+    // and the click signals are delivered there.
+    let context = glib::MainContext::default();
+    let outcome = context.with_thread_default(|| {
         let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
         let targets: Rc<RefCell<HashMap<u32, Target>>> = Rc::default();
         let tokens: Rc<RefCell<HashMap<u32, String>>> = Rc::default();
@@ -291,8 +300,11 @@ pub fn watch(store: PathBuf) {
             *before.borrow_mut() = now;
             glib::ControlFlow::Continue
         });
-        glib::MainLoop::new(Some(&glib::MainContext::ref_thread_default()), false).run();
+        glib::MainLoop::new(Some(&glib::MainContext::default()), false).run();
     });
+    if let Err(error) = outcome {
+        eprintln!("notifications are off: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -337,5 +349,43 @@ mod live {
     #[ignore = "shows a notification on the desktop"]
     fn sends_a_real_notification() {
         super::send("AssCode notifications work", "This is a test: a 10-second popup that stays in your notification history.").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod live_loop {
+    /// The notifier as it runs: a real supervisor on a scratch store announces a new question within its 2 s tick.
+    /// (A rewrite once left the loop running without ever ticking; only this catches that.)
+    #[test]
+    #[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
+    fn the_running_notifier_announces_changes() {
+        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+            .find(|path| path.is_file()).expect("cargo build first");
+        let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(store.join("questions")).unwrap();
+        std::fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let log = dir.path().join("notifications.log");
+        let mut supervisor = std::process::Command::new(&exe).arg("--supervise").arg(&store)
+            .env("ASSCODE_NOTIFY", "1").env("ASSCODE_NOTIFY_LOG", &log)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::fs::write(store.join("questions/q1797100000000000009.json"),
+            r#"{"id":"q1797100000000000009","question":"Is the loop alive?","options":[{"label":"A","description":""},{"label":"B","description":""}],"multiple":false,"origin":"/tmp","time":1797100000}"#).unwrap();
+        let mut said = String::new();
+        for _ in 0..50 {
+            said = std::fs::read_to_string(&log).unwrap_or_default();
+            if !said.is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for _ in 0..50 {
+            if !asscode_core::supervisor::online(&store).unwrap_or(false) { break; }
+            let _ = asscode_core::supervisor::request_stop(&store);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = supervisor.kill();
+        let _ = supervisor.wait();
+        assert_eq!(said.trim(), "A model asks you\tIs the loop alive?");
     }
 }
