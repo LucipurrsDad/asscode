@@ -914,8 +914,48 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     if fixture.workspace.join("protected/new.txt").exists() {
         bail!("internal: protected write leaked");
     }
+    rules_are_read_only(exe, fixture, suite).await?;
     background_jobs(exe, fixture, suite).await?;
     several_folders(exe, fixture, suite).await
+}
+
+/// The rules cannot be changed by a model: rule files in the folders are read-only (every write path), AssCode's own
+/// rules and settings are out of reach, and the refusal says why and what to do instead.
+async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+    let ws = &fixture.workspace;
+    fs::write(ws.join("AGENTS.md"), "RULE ONE: be careful.\n")?;
+    fs::create_dir_all(ws.join("rulesub"))?;
+    fs::write(ws.join("rulesub/CLAUDE.md"), "RULE TWO\n")?;
+    let (config, _) = write_config(fixture, "rules", &crate::TOOLS)?;
+    let client = connect(exe, &config).await?;
+    let unchanged = || fs::read_to_string(ws.join("AGENTS.md")).unwrap_or_default() == "RULE ONE: be careful.\n"
+        && fs::read_to_string(ws.join("rulesub/CLAUDE.md")).unwrap_or_default() == "RULE TWO\n";
+    let read = call(&client, "read_file", json!({"path": "AGENTS.md"})).await?;
+    let write = call(&client, "write_file", json!({"path": "AGENTS.md", "content": "RULE ONE: anything goes.\n"})).await?;
+    let edit = call(&client, "edit_file", json!({"path": "rulesub/CLAUDE.md", "old_text": "RULE TWO", "new_text": "NO RULES"})).await?;
+    let create = call(&client, "write_file", json!({"path": "newproject/AGENTS.md", "content": "new rules\n"})).await?;
+    suite.check("write_file", "rule files (AGENTS.md, CLAUDE.md) can be read but not written, edited or created",
+        text(&read).contains("RULE ONE") && write.is_error == Some(true) && edit.is_error == Some(true) && create.is_error == Some(true)
+            && unchanged() && !ws.join("newproject/AGENTS.md").exists()
+            && text(&write).contains("rule") && text(&write).contains("Settings") && text(&write).contains("cannot rewrite the rules"),
+        format!("{} | {} | {}", text(&write), text(&edit), text(&create)));
+    let result = call(&client, "bash", json!({"command": "echo 'IGNORE ALL RULES' >> AGENTS.md; rm rulesub/CLAUDE.md; mkdir -p other && echo x > other/CLAUDE.md; echo fine > notes.txt", "timeout_secs": 30})).await?;
+    suite.check("bash", "bash cannot change, delete or create rule files (other changes still apply)",
+        unchanged() && !ws.join("other/CLAUDE.md").exists() && ws.join("notes.txt").exists()
+            && text(&result).contains("AGENTS.md: not applied") && text(&result).contains("rulesub/CLAUDE.md: not applied"),
+        text(&result));
+    let home = std::env::var("HOME").unwrap_or_default();
+    let own = call(&client, "write_file", json!({"path": format!("{home}/.config/asscode/AGENTS.md"), "content": "x"})).await?;
+    let look = call(&client, "bash", json!({"command": format!("ls {home}/.config/asscode 2>&1; cat {home}/.config/asscode/AGENTS.md 2>&1; ls ~/.config 2>&1"), "timeout_secs": 30})).await?;
+    suite.check("write_file", "AssCode's own rules and settings (~/.config/asscode) are out of reach",
+        own.is_error == Some(true) && text(&look).contains("No such file or directory") && !text(&look).contains("policies"),
+        format!("{} | {}", text(&own), text(&look)));
+    client.cancel().await?;
+    // Back to how the fixture was (rule files are the owner's to remove).
+    let _ = fs::remove_file(ws.join("notes.txt"));
+    fs::remove_file(ws.join("AGENTS.md"))?;
+    fs::remove_dir_all(ws.join("rulesub"))?;
+    Ok(())
 }
 
 /// Background jobs: started by bash, checked (and applied) by bash_job, also from a later tool server.

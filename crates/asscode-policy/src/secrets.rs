@@ -63,10 +63,29 @@ fn secret_name(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
+/// The owner's rule files: the instructions every model is given (AssCode feeds AGENTS.md and CLAUDE.md to models;
+/// the CLIs read CLAUDE.local.md and AGENTS.override.md too). Models may read them but never change them.
+pub fn is_rules_file(relative: &Path) -> bool {
+    relative
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|name| matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md" | "agents.override.md"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::looks_secret;
+    use super::{is_rules_file, looks_secret};
     use std::path::Path;
+
+    #[test]
+    fn rule_files_are_recognised() {
+        for rules in ["AGENTS.md", "CLAUDE.md", "projects/game/AGENTS.md", "Agents.md", "x/CLAUDE.local.md", "AGENTS.override.md"] {
+            assert!(is_rules_file(Path::new(rules)), "{rules}");
+        }
+        for plain in ["README.md", "agents/notes.md", "SESSION.md", "AGENTS.md.bak", "docs/claude-tips.md"] {
+            assert!(!is_rules_file(Path::new(plain)), "{plain}");
+        }
+    }
 
     #[test]
     fn secrets_are_recognised() {

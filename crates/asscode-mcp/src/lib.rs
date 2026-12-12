@@ -1284,6 +1284,14 @@ impl AssCodeTools {
     /// Writes, edits and deletions are also refused anywhere inside a `.git` folder, whatever the policy says: git
     /// runs hooks and config from there on the owner's machine, outside the sandbox.
     fn write_refusal(&self, relative: &Path) -> Option<&'static str> {
+        if asscode_policy::secrets::is_rules_file(relative) {
+            return Some(
+                "that is one of the owner's rule files (AGENTS.md, CLAUDE.md): models may read the rules but never change \
+                 them, so a model cannot rewrite the rules it is held to. Do not try another way. Write the rule you would \
+                 add or change in your answer, word for word; the owner can add it to the rules in AssCode's Settings (or \
+                 to this file) if they agree",
+            );
+        }
         if relative.components().any(|part| part.as_os_str() == ".git") {
             return Some("AssCode never lets a model change a .git folder (git runs its hooks and config on your machine)");
         }
