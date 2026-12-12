@@ -15,8 +15,8 @@ AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with 
 | SQLite 3 | handoffs, sessions, approvals | `sqlite` |
 | Bubblewrap 0.11 or newer (`/usr/bin/bwrap`) | the sandbox; 0.11 added the overlay the bash tool uses | `bubblewrap` |
 | Unprivileged user namespaces and overlayfs (kernel 5.11 or newer) | bwrap needs both; enabled on most current distro kernels | (kernel) |
-| Git | the tools tell build output apart from real changes; optional for non-git projects | `git` |
-| Python 3 | the test suites only | `python` |
+| Git | the tools tell build output apart from real changes; fetches SearXNG for web search | `git` |
+| Python 3 | web search (SearXNG) and the test suites | `python` |
 
 ```sh
 sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python
@@ -37,12 +37,15 @@ computer; the ones it cannot use are listed with the reason, and **Refresh** loo
 The `claude` and `codex` commands must be on your `PATH` or in `~/.local/bin`. A CLI signed in with an API key is
 refused, because that bills per token.
 
-**Optional: web search for models.** Settings → **Set up web search** installs
-[SearXNG](https://github.com/searxng/searxng) (AGPL-3.0, not part of AssCode)
-for your user in `~/.local/share/asscode/searxng` (needs `git` and `python3`;
-`uv` is used if present), or run `scripts/install-web-search.sh`. AssCode uses
-it as a library for one search at a time: no server, no open port. Then switch
-on **Web search and pages for models**.
+**Web search for models** comes with the installer: `scripts/install.sh` also
+pulls in [SearXNG](https://github.com/searxng/searxng) (free and open source,
+AGPL-3.0, not part of AssCode) for your user in `~/.local/share/asscode/searxng`
+and updates it on later runs. It needs `git` and `python3` (`uv` is used if
+present); without them, or without internet, AssCode installs anyway and just
+does not offer web search. Skip it with `ASSCODE_NO_WEB_SEARCH=1`. AssCode uses
+SearXNG as a library for one search at a time: no server, no open port. Models
+use it once you switch on **Web search and pages for models** in Settings (or
+answer yes when a model asks).
 
 **Optional:** KDE Plasma's blur effect (or any compositor offering Wayland background blur) with GTK 4.24 for the
 glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
