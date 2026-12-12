@@ -703,6 +703,14 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              files by their workspace path or their full path above.",
             workspace.display()
         ));
+        if !profile.read_only.is_empty() {
+            let folders: Vec<String> = profile.read_only.iter().map(|path| path.display().to_string()).collect();
+            text.push_str(&format!(
+                "\nbash can also read these folders outside the workspace at the same paths (never change them): {}. Use \
+                 bash (for example cat, ls, grep -r, git log) to read them; the file tools work in the workspace only.",
+                folders.join(", ")
+            ));
+        }
         let hidden = |name: &str| {
             profile.protected.iter().chain(&profile.hidden).any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))))
         };
@@ -1236,6 +1244,13 @@ mod launch_tests {
         let text = instructions_from(Some(root.join("global.md")), Some(&access));
         assert!(text.contains("Always answer in English.") && text.contains("Run make test."));
         assert!(text.contains(&format!("The workspace is {}.", ws.display())));
+        assert!(!text.contains("bash can also read"), "no read-only folders in this policy");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let with_source = root.join("policy-ro.toml");
+        fs::write(&with_source, format!("version = 1\nworkspace = {ws:?}\nprotected = []\nread_only = [{source:?}]\n[commands]\n")).unwrap();
+        let text = instructions_from(None, Some(&ToolAccess { policy: with_source, store: store.clone() }));
+        assert!(text.contains("bash can also read") && text.contains(&source.display().to_string()));
         assert!(!text.contains("Prefer small commits."), "a protected file is never shown to the model");
         assert!(text.contains("- The game uses Unreal 5.7") && !text.contains("SESSION.md"));
         asscode_store::settings::save(&store, &asscode_store::settings::Settings { session_logs: true, ..Default::default() }).unwrap();
