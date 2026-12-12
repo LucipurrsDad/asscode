@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 asscode-core.workspace = true
+asscode-mcp.workspace = true
 asscode-policy.workspace = true
 asscode-providers.workspace = true
 asscode-sandbox.workspace = true

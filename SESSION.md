@@ -1,6 +1,6 @@
 # Session
 
-**Stage:** providers (Claude, OpenAI, Ollama) running through the supervisor; desktop autostarts the supervisor and needs no typed paths.
+**Stage:** MCP tool layer live: qualified tools for Claude and Codex through the supervisor; providers, desktop queue/review/history.
 
 **Evidence:** see `PROGRESS.md`. The old evidence-forgery regression now rejects the false report after a forced restart. The original AgentForge repository remains intact.
 
@@ -13,3 +13,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **Desktop milestone:** The GTK 4 desktop is installed separately at `~/.local/bin/asscode-desktop` with launcher `org.asscode.Desktop`. Local queue, approvals, saved sessions and theme persistence passed the real GTK widget test. KWin received the app's blur region through GTK's Wayland background-effect protocol. The installed desktop is open for the owner; its supervisor was not started. Continue standalone proposal and cloud provider work next.
 
 **2026-12-11 night:** providers crate and provider queue step, Usage Meter admission (`~/.config/asscode/providers.toml` = usage-meter on this machine), desktop provider/model pickers with live streaming, supervisor autostart and stop-on-close-when-idle, folder/file dialogs and remembered handoff root. Verified: real Claude and Codex answers through the supervisor, Fable refused, Ollama blocked by the guard while Unreal ran, GTK test, all suites. Resume: AUR optdepends/release, Diff and Usage views, real gameplay receipts.
+
+**2026-12-12:** MCP tool layer (stdio, rmcp) with qualification gate per binary and per CLI version; Codex profile hardened after the probe found built-ins left on; real tool jobs verified for Claude and Codex. Resume: Diff view and checkpoint rollback for tool writes, Ollama tool loop (guard needs multi-turn), AUR packaging.

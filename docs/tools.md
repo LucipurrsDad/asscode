@@ -1,0 +1,62 @@
+# AssCode tools (MCP)
+
+Models act only through AssCode's own MCP server. It runs over **stdio only**: the model CLI starts
+`asscode _mcp JOB.json` as a child process and talks over pipes, so there is no network listener and no
+network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07-28, compatible with the
+2025-11-25 handshake).
+
+## Tools
+
+| Tool | Does | Never |
+| --- | --- | --- |
+| `read_file` | reads a UTF-8 file in the policy workspace (256 KiB cap) | follows a path or symlink outside the workspace |
+| `list_dir` | lists a workspace folder | leaves the workspace |
+| `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected path, through a symlink, or a hard-linked file |
+| `list_commands` | lists the policy's registered commands | |
+| `run_command` | runs a registered command by name in the bwrap sandbox | runs an arbitrary command line; runs an approval-required command before the owner allows it once |
+
+Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the desktop task view).
+
+## Qualification: nothing reaches production untested
+
+`asscode qualify` (the installer runs `--tools-only` automatically) writes
+`~/.local/share/asscode/qualification.json`:
+
+1. **Tool conformance**: this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
+   client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
+   registered commands. 30 cases (traversal, absolute paths, symlinks, hard links, size caps, protected paths,
+   failing commands report their real exit status, approval wait/allow/replay/reuse, unknown tools, a server limited
+   to one tool hides and refuses the others, every call audited). A tool is qualified only if all its cases pass,
+   and only for the binary with that SHA-256; a rebuilt binary has no tools until qualified again. The production
+   server disables every unqualified tool in its router (not listed, not callable).
+2. **Provider CLI check, per version**: each installed `claude`/`codex` version is run with the exact production
+   flags and the model is asked to use AssCode's `read_file`, then its own shell, file edit and web tools. It passes
+   only if no built-in tool is offered or used, a tripwire file and the workspace are untouched and nothing else is
+   written. Claude: the startup tool list must contain only `mcp__asscode__*`. Codex: its own tool list may contain
+   only AssCode tools and four known-inert internals, and Codex must report that code mode fails closed. A CLI
+   version that has not passed is not used at all ("run `asscode qualify`").
+3. **Every run** re-checks: a built-in tool in Claude's startup list, or any built-in tool use by either CLI, stops
+   the job immediately.
+
+## How the CLIs are configured (verified 2026-12-12)
+
+- **Claude Code 2.1.337:** `-p --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence
+  --mcp-config <file> --allowedTools mcp__asscode__<tool>,...`
+- **Codex 0.176.0:** a per-run profile `~/.codex/<name>.config.toml` (Codex's documented mechanism; `-c` is
+  deprecated) with `--strict-config`, so an option Codex no longer knows is an error. Off: `apps`, `browser_use`,
+  `browser_use_external`, `computer_use`, `goals`, `image_generation`, `plugins`, `remote_plugin`, `shell_tool`,
+  `view_image`, `sleep_tool`, `tool_suggest`, `in_app_browser`, `hooks`, `code_mode_host`,
+  `skill_mcp_dependency_install`, `agents.enabled`, `apps._default.enabled`, `skills.bundled.enabled`,
+  `web_search = "disabled"`. AssCode's server: `required`, `enabled_tools`, `omit_tools_from = ["deferred",
+  "code_mode"]` (otherwise Codex hides MCP tools behind code mode). The profile is removed after the run.
+
+Findings along the way: rmcp's `#[tool_handler]` builds a fresh, unfiltered router unless told
+`router = self.tool_router` (the suite caught an unqualified tool being callable); Codex's `shell_tool = false`
+alone leaves its code-mode `exec`, `apply_patch`, connectors (including GitHub) and image generation available;
+`--ignore-user-config` also drops profiles; Codex passes only whitelisted environment variables to MCP servers.
+
+## Verified end to end (2026-12-12)
+
+Claude (haiku) and Codex jobs through the installed supervisor: listed and read files, wrote a file, were refused
+on a protected file (unchanged on disk), ran a routine command (exit 0), and an approval-required command became a
+pending request without running. Both answers matched the audit log.

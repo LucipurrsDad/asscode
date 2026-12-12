@@ -354,12 +354,18 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
     let outcome = (|| -> std::result::Result<(), asscode_providers::Stop> {
         let step: Step = serde_json::from_str(step)?;
-        let Step::Provider { provider, model, prompt, .. } = step else {
+        let Step::Provider { provider, model, prompt, policy, .. } = step else {
             return Err(asscode_providers::Stop::Failed(anyhow::anyhow!("not a provider step")));
         };
         let mut text = String::new();
         File::open(&prompt)?.take(256 * 1024).read_to_string(&mut text)?;
-        let job = asscode_providers::Job { provider, model, prompt: text };
+        // The store is the attempt's grandparent (STORE/attempts/N), never something the model chose.
+        let store = attempt.parent().and_then(Path::parent).map(Path::to_path_buf);
+        let tools = match (policy, store) {
+            (Some(policy), Some(store)) => Some(asscode_providers::ToolAccess { policy, store }),
+            _ => None,
+        };
+        let job = asscode_providers::Job { provider, model, prompt: text, tools };
         asscode_providers::run(&job, attempt).map(|_| ())
     })();
     let (code, reason) = match outcome {

@@ -450,6 +450,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let provider_note = label("", "muted");
     provider_note.set_widget_name("provider-note");
     composer.append(&provider_note);
+    let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (open a policy on the Policy page first)");
+    use_tools.set_widget_name("use-tools");
+    use_tools.set_tooltip_text(Some(
+        "The model may read and write files in the policy's workspace (never its protected paths) and run the \
+         policy's registered commands in the sandbox. Commands marked approval-required wait for you on the Approvals page. \
+         Only tools that passed `asscode qualify` for this build are offered.",
+    ));
+    composer.append(&use_tools);
     let providers: Rc<RefCell<Vec<asscode_providers::Status>>> = Rc::default();
     let show_models = {
         let providers = Rc::clone(&providers);
@@ -833,6 +841,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let submit_provider = provider_pick.clone();
     let submit_brief = Rc::clone(&brief_path);
     let submit_notice = notice.clone();
+    let submit_tools = use_tools.clone();
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
         if !composing_json.get() && submit_provider.selected() == 0 {
@@ -856,6 +865,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 model: model_name,
                 priority: priority.selected().min(2) as i32,
                 brief: submit_brief.borrow().clone(),
+                use_tools: submit_tools.is_active(),
             }
         });
     });
@@ -960,6 +970,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     checkpoint_ids.splice(0, checkpoint_ids.n_items(), &labels);
                 }
                 widgets.open_checkpoint.set_sensitive(!view.checkpoints.is_empty());
+                use_tools.set_sensitive(!view.policy_path.is_empty());
+                use_tools.set_label(Some(&if view.policy_path.is_empty() {
+                    "Let it use AssCode tools (open a policy on the Policy page first)".to_owned()
+                } else {
+                    format!("Let it use AssCode tools in the workspace of {}", view.policy_path)
+                }));
+                if view.policy_path.is_empty() {
+                    use_tools.set_active(false);
+                }
                 widgets.capture.set_sensitive(!view.handoff_key.is_empty());
                 widgets.update(&controls, view, starting);
             }

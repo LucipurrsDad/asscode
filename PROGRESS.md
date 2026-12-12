@@ -1,5 +1,13 @@
 # Milestone progress
 
+## 2026-12-12 — MCP tool layer, qualification gate
+
+- `asscode-mcp`: stdio MCP server (rmcp 3.13, spec 2026-07-28) with read_file, list_dir, write_file, list_commands, run_command over the existing policy, sandbox and one-time approvals; per-job audit log.
+- `asscode qualify`: 30 conformance cases over real MCP stdio, record bound to the binary SHA-256; per-version CLI probe (Claude 2.1.337, Codex 0.176.0 both pass). Every run stops on any built-in tool.
+- Found and fixed through the gate: rmcp default handler ignored the filtered router; Codex left exec/apply_patch/connectors/image tools with shell_tool off; Codex hid MCP tools behind code mode; env not passed to MCP servers.
+- Real Claude and Codex jobs through the supervisor: file read/write, protected write refused, routine command ran, gated command pending; answers matched the audit.
+- Desktop: "Let it use AssCode tools" (open policy's workspace), Tool calls in the task view. All suites green.
+
 ## 2026-12-11 (night) — Providers, supervisor autostart, no typed paths
 
 - New crate `asscode-providers`: Claude (claude CLI, plan login), OpenAI (codex CLI, ChatGPT login), Ollama (guard here, loopback HTTP elsewhere). Queue step `provider`; supervisor worker `_provider`; live transcript in the task view. Fail-closed admission from the Usage Meter (fresh reading, extra usage off, ≥5% left, per-model limits) plus Claude's live overage events.

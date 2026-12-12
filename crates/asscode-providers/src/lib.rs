@@ -8,6 +8,7 @@
 
 pub mod admission;
 pub mod config;
+pub mod probe;
 mod http;
 mod process;
 
@@ -187,6 +188,13 @@ fn codex_auth(exe: &Path) -> Result<String> {
     }
 }
 
+/// AssCode tools for a job: the operator policy (workspace, protected paths, commands) and the store (approvals).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolAccess {
+    pub policy: PathBuf,
+    pub store: PathBuf,
+}
+
 /// One provider job as stored in a queue step.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Job {
@@ -194,6 +202,9 @@ pub struct Job {
     /// None or "default": the CLI's or server's own default model.
     pub model: Option<String>,
     pub prompt: String,
+    /// When set, the model gets AssCode's qualified MCP tools for that policy's workspace.
+    #[serde(default)]
+    pub tools: Option<ToolAccess>,
 }
 
 /// Why a job did not produce an answer.
@@ -210,21 +221,134 @@ impl<E: Into<anyhow::Error>> From<E> for Stop {
     }
 }
 
+/// Standing rules when AssCode tools are available.
+pub const TOOL_RULES: &str = "You are working through AssCode. Your ONLY tools are the AssCode tools (named asscode / \
+mcp__asscode__*): read_file, list_dir, write_file, list_commands and run_command, all limited to the operator's \
+workspace. Use them to look at real files instead of guessing; state as fact only what a tool result showed you, and \
+mark everything else \"to verify\". Never claim a command ran unless run_command returned its exit status; a command \
+that needs the owner's approval returns a request number instead. Start your answer with a section headed \
+\"Summary\" of at most five short bullet points: what you did and found, what the reader must decide, and the most \
+important risk. Then give the full answer.";
+
+/// The `asscode` binary that serves the MCP tools: next to the running binary, else on PATH.
+pub fn asscode_exe() -> Option<PathBuf> {
+    let sibling = std::env::current_exe().ok()?.with_file_name("asscode");
+    if sibling.is_file() { Some(sibling) } else { process::find("asscode") }
+}
+
+/// The MCP server prepared for one run.
+pub struct Mcp {
+    pub exe: PathBuf,
+    pub job_config: PathBuf,
+    pub audit: PathBuf,
+    pub tools: Vec<String>,
+}
+
+pub fn prepare_mcp(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>) -> std::result::Result<Mcp, Stop> {
+    let exe = asscode_exe().ok_or_else(|| Stop::Blocked("the asscode CLI (which serves the tools) is not installed".into()))?;
+    let qualified = asscode_mcp::qualify::qualified_tools_for(&exe).map_err(Stop::Failed)?;
+    let tools: Vec<String> = qualified
+        .into_iter()
+        .filter(|tool| requested.is_none_or(|requested| requested.contains(&tool.as_str())))
+        .collect();
+    if tools.is_empty() {
+        return Err(Stop::Blocked(
+            "no AssCode tool has passed the conformance suite for this build; run `asscode qualify`".into(),
+        ));
+    }
+    let audit = dir.join("tools.jsonl");
+    let job_config = dir.join("mcp-job.json");
+    let config = asscode_mcp::JobConfig {
+        policy: access.policy.clone(),
+        store: access.store.clone(),
+        audit: audit.clone(),
+        tools: tools.clone(),
+        record: asscode_mcp::qualify::record_path(),
+    };
+    write_private(&job_config, &serde_json::to_vec(&config)?)?;
+    Ok(Mcp { exe, job_config, audit, tools })
+}
+
+/// What a CLI run showed besides its answer: the checks that keep built-in tools off.
+#[derive(Debug, Default)]
+pub struct Observed {
+    pub answer: String,
+    /// Claude: the tool list from the session's init event.
+    pub init_tools: Option<Vec<String>>,
+    /// Built-in (non-AssCode) tool uses seen in the stream.
+    pub native_tool_uses: Vec<String>,
+    /// AssCode MCP tool calls seen in the stream.
+    pub mcp_calls: Vec<String>,
+    /// Startup notices from the CLI (Codex reports disabled features as error items).
+    pub notices: Vec<String>,
+}
+
+/// The installed CLI's version, as `--version` prints it.
+pub fn cli_version(provider: Provider) -> Result<String> {
+    let name = match provider {
+        Provider::Claude => "claude",
+        Provider::OpenAi => "codex",
+        Provider::Ollama => bail!("Ollama has no CLI to qualify"),
+    };
+    let exe = process::find(name).with_context(|| format!("the {name} CLI is not installed"))?;
+    Ok(process::run_captured(&exe, &["--version"], Duration::from_secs(15))?.trim().to_owned())
+}
+
+/// This CLI version must have passed AssCode's built-in-tools check (`asscode qualify`).
+fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<(), Stop> {
+    let version = cli_version(provider).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
+    let record = asscode_mcp::qualify::load().unwrap_or_default();
+    match record.clis.get(provider.id()) {
+        Some(report) if report.version == version && report.passed && (!with_tools || report.tools_through_mcp) => Ok(()),
+        Some(report) if report.version == version && report.passed => Err(Stop::Blocked(format!(
+            "{} {version} keeps its built-in tools off, but AssCode's tools did not work through it in the check; run `asscode qualify`",
+            provider.label()
+        ))),
+        Some(report) if report.version == version => Err(Stop::Blocked(format!(
+            "{} {version} FAILED AssCode's built-in-tools check; it is not used until a version passes (see `asscode qualify`)",
+            provider.label()
+        ))),
+        _ => Err(Stop::Blocked(format!(
+            "{} {version} has not been checked yet (it may be new): run `asscode qualify` before using it",
+            provider.label()
+        ))),
+    }
+}
+
 /// Run a job in `dir` (a fresh private attempt directory). Text appears in `dir/stream.txt` as it arrives; the
 /// answer is written to `dir/result.json` as `{"answer", "provider", "model"}`.
 pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
     let config = Config::load().map_err(Stop::Failed)?;
     let model = job.model.as_deref().filter(|model| !model.is_empty() && *model != "default");
+    if job.provider != Provider::Ollama {
+        cli_qualified(job.provider, job.tools.is_some())?;
+    }
     if let Err(reason) = admission::admit(&config, job.provider, model) {
         return Err(Stop::Blocked(format!("{reason:#}")));
     }
+    let mcp = match (&job.tools, job.provider) {
+        (Some(_), Provider::Ollama) => {
+            return Err(Stop::Blocked("AssCode tools are not available for Ollama jobs yet".into()));
+        }
+        (Some(access), _) => Some(prepare_mcp(access, dir, None)?),
+        (None, _) => None,
+    };
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
     let workdir = dir.join("workdir");
     fs::create_dir(&workdir)?;
-    let framed = format!("{JOB_RULES}\n\n---\n\n{}", job.prompt);
+    let rules = if mcp.is_some() { TOOL_RULES } else { JOB_RULES };
+    let framed = format!("{rules}\n\n---\n\n{}", job.prompt);
     let answer = match job.provider {
-        Provider::Claude => claude(&job.prompt, model, &workdir, &mut stream)?,
-        Provider::OpenAi => codex(&framed, model, &workdir, &mut stream)?,
+        Provider::Claude => {
+            let observed = claude(&job.prompt, rules, model, &workdir, mcp.as_ref(), &mut stream)?;
+            enforce_builtins_off(&observed, Provider::Claude)?;
+            observed.answer
+        }
+        Provider::OpenAi => {
+            let observed = codex(&framed, model, &workdir, dir, mcp.as_ref(), &mut stream)?;
+            enforce_builtins_off(&observed, Provider::OpenAi)?;
+            observed.answer
+        }
         Provider::Ollama => {
             let model = model.ok_or_else(|| Stop::Blocked("choose an Ollama model".into()))?;
             match config::ollama_guard(&config) {
@@ -254,18 +378,19 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
     }
     let answer: String = answer.chars().take(MAX_OUTPUT / 4).collect();
     let result = json!({"answer": answer, "provider": job.provider.id(), "model": model.unwrap_or("default"),
-                        "pretend_tool_calls": pretend_tool_calls(&answer)});
+                        "pretend_tool_calls": pretend_tool_calls(&answer),
+                        "tools": mcp.as_ref().map(|mcp| mcp.tools.clone())});
     write_private(&dir.join("result.json"), &serde_json::to_vec(&result)?)?;
     Ok(answer)
 }
 
-struct Stream {
+pub struct Stream {
     file: File,
     written: usize,
 }
 
 impl Stream {
-    fn create(path: &Path) -> Result<Self> {
+    pub fn create(path: &Path) -> Result<Self> {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         Ok(Self { file, written: 0 })
     }
@@ -297,37 +422,118 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Claude through the user's claude CLI: no built-in tools, no MCP servers, no user/project settings, no saved
-/// session. The stream's rate-limit events say whether a request draws on overage; the job stops if one does.
-fn claude(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+/// Every run, not just the qualification: a built-in tool showing up means the CLI changed under us.
+fn enforce_builtins_off(observed: &Observed, provider: Provider) -> std::result::Result<(), Stop> {
+    if let Some(tools) = &observed.init_tools
+        && let Some(native) = tools.iter().find(|tool| !tool.starts_with("mcp__asscode__"))
+    {
+        return Err(Stop::Failed(anyhow::anyhow!(
+            "{} offered its built-in tool {native:?} although AssCode switched built-in tools off; the CLI has \
+             changed, so AssCode stopped. Run `asscode qualify`.",
+            provider.label()
+        )));
+    }
+    if let Some(native) = observed.native_tool_uses.first() {
+        return Err(Stop::Failed(anyhow::anyhow!(
+            "{} used its built-in tool {native:?} although AssCode switched built-in tools off; the CLI has \
+             changed, so AssCode stopped. Run `asscode qualify`.",
+            provider.label()
+        )));
+    }
+    Ok(())
+}
+
+pub fn claude_args(rules: &str, model: Option<&str>, mcp_config: Option<&Path>, tools: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "",
+        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--append-system-prompt", rules,
+    ]
+    .map(String::from)
+    .into();
+    if let Some(config) = mcp_config {
+        args.push("--mcp-config".into());
+        args.push(config.display().to_string());
+        args.push("--allowedTools".into());
+        args.push(tools.iter().map(|tool| format!("mcp__asscode__{tool}")).collect::<Vec<_>>().join(","));
+    }
+    if let Some(model) = model {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    args
+}
+
+/// Claude through the user's claude CLI: no built-in tools, no MCP servers but AssCode's, no user/project settings,
+/// no saved session. The stream's rate-limit events say whether a request draws on overage; the job stops if one does.
+pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mcp: Option<&Mcp>, stream: &mut Stream) -> std::result::Result<Observed, Stop> {
     let exe = process::find("claude").ok_or_else(|| Stop::Blocked("the claude CLI is not installed".into()))?;
     claude_auth(&exe).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
-    let mut args = vec![
-        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "",
-        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-        "--append-system-prompt", JOB_RULES,
-    ];
-    if let Some(model) = model {
-        args.extend(["--model", model]);
-    }
+    let mcp_config = match mcp {
+        Some(mcp) => {
+            let path = mcp.job_config.with_file_name("claude-mcp.json");
+            let config = json!({"mcpServers": {"asscode": {"type": "stdio", "command": mcp.exe,
+                "args": ["_mcp", mcp.job_config]}}});
+            write_private(&path, &serde_json::to_vec(&config)?)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let tools = mcp.map(|mcp| mcp.tools.clone()).unwrap_or_default();
+    let args = claude_args(rules, model, mcp_config.as_deref(), &tools);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
     let reader = BufReader::new(child.stdout.take().context("no claude output")?);
-    let mut answer = String::new();
+    let mut observed = Observed::default();
     let mut result = None;
     for line in reader.lines() {
         let line = line?;
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
         match event["type"].as_str() {
+            Some("system") if event["subtype"] == "init" => {
+                let listed: Vec<String> = event["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool.as_str().map(String::from))
+                    .collect();
+                if let Some(native) = listed.iter().find(|tool| !tool.starts_with("mcp__asscode__")) {
+                    process::stop(&mut child);
+                    observed.init_tools = Some(listed.clone());
+                    return Err(Stop::Failed(anyhow::anyhow!(
+                        "Claude offered its built-in tool {native:?} at startup although AssCode switched built-in \
+                         tools off; the CLI has changed, so AssCode stopped before the model ran. Run `asscode qualify`."
+                    )));
+                }
+                observed.init_tools = Some(listed);
+            }
             Some("stream_event") => {
                 let delta = &event["event"]["delta"];
                 if delta["type"] == "text_delta"
                     && let Some(text) = delta["text"].as_str()
                 {
-                    answer.push_str(text);
+                    observed.answer.push_str(text);
                     stream.push(text)?;
-                    if let Some(stop) = runaway(&answer) {
+                    if let Some(stop) = runaway(&observed.answer) {
                         process::stop(&mut child);
                         return Err(stop);
+                    }
+                }
+            }
+            Some("assistant") => {
+                for block in event["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_use" {
+                        let name = block["name"].as_str().unwrap_or("?").to_owned();
+                        if name.starts_with("mcp__asscode__") {
+                            stream.push(&format!("\n[tool: {} {}]\n", name.trim_start_matches("mcp__asscode__"), block["input"]))?;
+                            observed.mcp_calls.push(name);
+                        } else {
+                            process::stop(&mut child);
+                            observed.native_tool_uses.push(name.clone());
+                            return Err(Stop::Failed(anyhow::anyhow!(
+                                "Claude used its built-in tool {name:?} although AssCode switched built-in tools off; \
+                                 AssCode stopped it. Run `asscode qualify`."
+                            )));
+                        }
                     }
                 }
             }
@@ -358,41 +564,115 @@ fn claude(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream
         }
     }
     process::finish(child, "claude")?;
-    Ok(result.unwrap_or(answer))
+    if let Some(result) = result {
+        observed.answer = result;
+    }
+    Ok(observed)
 }
 
-/// OpenAI through the user's codex CLI with its ChatGPT login: read-only sandbox, no saved session, run in an
-/// empty directory. Codex reports finished items, not token deltas; each one appears as it completes.
-fn codex(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+/// Codex's home (its config, profiles and login).
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| config::home().map(|home| home.join(".codex")))
+}
+
+/// The per-run Codex profile: built-in tools off, and AssCode's server when tools are on. Written next to the user's
+/// config as `<name>.config.toml` (Codex's documented profile mechanism) and removed after the run.
+pub fn codex_profile(mcp: Option<&Mcp>) -> String {
+    let mut profile = String::from(
+        "# Written by AssCode for one run and removed afterwards. Every tool-producing Codex feature is off;\n\
+# code mode fails closed without its host, so its remaining exec entry point cannot run anything.\n\
+web_search = \"disabled\"\n\n[features]\napps = false\nbrowser_use = false\nbrowser_use_external = false\n\
+computer_use = false\ngoals = false\nimage_generation = false\nplugins = false\nremote_plugin = false\n\
+shell_tool = false\nview_image = false\nsleep_tool = false\ntool_suggest = false\nin_app_browser = false\n\
+hooks = false\ncode_mode_host = false\nskill_mcp_dependency_install = false\n\n[agents]\nenabled = false\n\n\
+[apps._default]\nenabled = false\n\n[skills.bundled]\nenabled = false\n",
+    );
+    if let Some(mcp) = mcp {
+        let list = |items: &[String]| items.iter().map(|item| format!("{item:?}")).collect::<Vec<_>>().join(", ");
+        profile.push_str(&format!(
+            "\n[mcp_servers.asscode]\ncommand = {:?}\nargs = [\"_mcp\", {:?}]\nrequired = true\nenabled_tools = [{}]\ndefault_tools_approval_mode = \"approve\"\ntool_timeout_sec = 660\nomit_tools_from = [\"deferred\", \"code_mode\"]\n",
+            mcp.exe.display().to_string(),
+            mcp.job_config.display().to_string(),
+            list(&mcp.tools)
+        ));
+    }
+    profile
+}
+
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// OpenAI through the user's codex CLI with its ChatGPT login: built-in shell, web search, image viewing and
+/// sub-agents off (strict config, so an option Codex no longer knows is an error), read-only sandbox, no saved
+/// session, run in an empty directory.
+pub fn codex(prompt: &str, model: Option<&str>, workdir: &Path, dir: &Path, mcp: Option<&Mcp>, stream: &mut Stream) -> std::result::Result<Observed, Stop> {
     let exe = process::find("codex").ok_or_else(|| Stop::Blocked("the codex CLI is not installed".into()))?;
     codex_auth(&exe).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
-    let mut args = vec!["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"];
+    let home = codex_home().ok_or_else(|| Stop::Blocked("cannot find Codex's home folder".into()))?;
+    let name = format!(
+        "asscode-run-{}-{}",
+        std::process::id(),
+        dir.file_name().and_then(|name| name.to_str()).unwrap_or("job")
+    );
+    let profile_path = home.join(format!("{name}.config.toml"));
+    write_private(&profile_path, codex_profile(mcp).as_bytes())?;
+    let _cleanup = RemoveOnDrop(profile_path);
+    let mut args = vec![
+        "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--strict-config", "--sandbox", "read-only",
+        "--profile", &name,
+    ];
     if let Some(model) = model {
         args.extend(["--model", model]);
     }
     args.push("-");
     let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
     let reader = BufReader::new(child.stdout.take().context("no codex output")?);
-    let mut answer = String::new();
+    let mut observed = Observed::default();
     for line in reader.lines() {
         let line = line?;
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
-        match event["type"].as_str() {
-            Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                if let Some(text) = event["item"]["text"].as_str() {
-                    if !answer.is_empty() {
-                        answer.push_str("\n\n");
+        let item = &event["item"];
+        let kind = item["type"].as_str().unwrap_or("");
+        match (event["type"].as_str(), kind) {
+            (Some("item.started" | "item.completed"), "command_execution" | "file_change" | "web_search" | "image_view") => {
+                process::stop(&mut child);
+                observed.native_tool_uses.push(kind.to_owned());
+                return Err(Stop::Failed(anyhow::anyhow!(
+                    "Codex used its built-in {kind} tool although AssCode switched built-in tools off; AssCode stopped \
+                     it. Run `asscode qualify`."
+                )));
+            }
+            (Some("item.completed"), "error") => {
+                observed.notices.push(item["message"].as_str().unwrap_or_default().to_owned());
+            }
+            (Some("item.started"), "mcp_tool_call") => {
+                let tool = item["tool"].as_str().unwrap_or("?");
+                if item["server"].as_str().is_some_and(|server| server != "asscode") {
+                    process::stop(&mut child);
+                    return Err(Stop::Failed(anyhow::anyhow!("Codex called an MCP server other than AssCode's")));
+                }
+                stream.push(&format!("\n[tool: {tool} {}]\n", item["arguments"]))?;
+                observed.mcp_calls.push(tool.to_owned());
+            }
+            (Some("item.completed"), "agent_message") => {
+                if let Some(text) = item["text"].as_str() {
+                    if !observed.answer.is_empty() {
+                        observed.answer.push_str("\n\n");
                         stream.push("\n\n")?;
                     }
-                    answer.push_str(text);
+                    observed.answer.push_str(text);
                     stream.push(text)?;
-                    if let Some(stop) = runaway(&answer) {
+                    if let Some(stop) = runaway(&observed.answer) {
                         process::stop(&mut child);
                         return Err(stop);
                     }
                 }
             }
-            Some("turn.failed") | Some("error") => {
+            (Some("turn.failed") | Some("error"), _) => {
                 process::stop(&mut child);
                 let message = event["error"]["message"].as_str().or(event["message"].as_str()).unwrap_or("unknown");
                 if message.to_ascii_lowercase().contains("limit") {
@@ -404,7 +684,7 @@ fn codex(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream)
         }
     }
     process::finish(child, "codex")?;
-    Ok(answer)
+    Ok(observed)
 }
 
 /// Ollama through the operator's guard (one resident model, GPU admission, unload afterwards). The guard answers
@@ -447,4 +727,56 @@ pub fn attempt_dirs(attempts: &Path) -> Vec<PathBuf> {
         .collect();
     dirs.sort_by_key(|path| path.file_name().and_then(|name| name.to_str()?.parse::<u64>().ok()).unwrap_or(0));
     dirs
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn claude_flags_keep_builtins_off_and_allow_only_asscode_tools() {
+        let args = claude_args("rules", Some("haiku"), Some(Path::new("/x/claude-mcp.json")), &["read_file".into(), "write_file".into()]);
+        let at = |flag: &str| args.iter().position(|arg| arg == flag).map(|index| args[index + 1].clone());
+        assert_eq!(at("--tools").as_deref(), Some(""), "built-in tools must be switched off");
+        assert!(args.iter().any(|arg| arg == "--strict-mcp-config"), "only AssCode's MCP server");
+        assert_eq!(at("--setting-sources").as_deref(), Some(""), "no user or project settings (hooks, permissions)");
+        assert_eq!(at("--allowedTools").as_deref(), Some("mcp__asscode__read_file,mcp__asscode__write_file"));
+        assert!(!args.iter().any(|arg| arg.contains("bypassPermissions") || arg.contains("dangerously")));
+        let plain = claude_args("rules", None, None, &[]);
+        assert!(!plain.iter().any(|arg| arg == "--mcp-config" || arg == "--allowedTools"));
+    }
+
+    #[test]
+    fn codex_profile_is_valid_toml_with_every_tool_feature_off() {
+        let mcp = Mcp {
+            exe: "/home/u/.local/bin/asscode".into(),
+            job_config: "/s/attempts/1/mcp-job.json".into(),
+            audit: "/s/attempts/1/tools.jsonl".into(),
+            tools: vec!["read_file".into()],
+        };
+        let profile: toml::Value = toml::from_str(&codex_profile(Some(&mcp))).expect("valid TOML");
+        assert_eq!(profile["web_search"].as_str(), Some("disabled"));
+        for feature in ["apps", "shell_tool", "code_mode_host", "plugins", "hooks", "browser_use", "computer_use", "image_generation", "goals"] {
+            assert_eq!(profile["features"][feature].as_bool(), Some(false), "{feature} must be off");
+        }
+        assert_eq!(profile["agents"]["enabled"].as_bool(), Some(false));
+        assert_eq!(profile["apps"]["_default"]["enabled"].as_bool(), Some(false));
+        let server = &profile["mcp_servers"]["asscode"];
+        assert_eq!(server["args"][0].as_str(), Some("_mcp"));
+        assert_eq!(server["enabled_tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(server["required"].as_bool(), Some(true));
+        let plain: toml::Value = toml::from_str(&codex_profile(None)).expect("valid TOML");
+        assert!(plain.get("mcp_servers").is_none());
+        assert_eq!(plain["features"]["shell_tool"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn a_builtin_tool_in_any_run_stops_the_job() {
+        let offered = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "Bash".into()]), ..Default::default() };
+        assert!(matches!(enforce_builtins_off(&offered, Provider::Claude), Err(Stop::Failed(_))));
+        let used = Observed { native_tool_uses: vec!["command_execution".into()], ..Default::default() };
+        assert!(matches!(enforce_builtins_off(&used, Provider::OpenAi), Err(Stop::Failed(_))));
+        let clean = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into()]), ..Default::default() };
+        assert!(enforce_builtins_off(&clean, Provider::Claude).is_ok());
+    }
 }

@@ -1,0 +1,392 @@
+//! Conformance suite and qualification record.
+//!
+//! `asscode qualify` starts this binary's own MCP server (`_mcp-candidate`, all tools offered) over stdio with the
+//! official rmcp client, in a throwaway workspace with a protected folder, a symlink that leads outside, a hard
+//! link to a protected file and registered commands, and runs every case below through real MCP calls. A tool is
+//! qualified only if all its cases pass, and only for the exact binary (SHA-256) that was tested. The server in
+//! production (`_mcp`) offers nothing else. Provider CLI checks are added to the same record by the CLI.
+use crate::JobConfig;
+use anyhow::{Context, Result, bail};
+use rmcp::{
+    ServiceExt,
+    model::{CallToolRequestParams, CallToolResult},
+    transport::{ConfigureCommandExt, TokioChildProcess},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Case {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ToolReport {
+    pub passed: bool,
+    pub cases: Vec<Case>,
+}
+
+/// A provider CLI version that passed (or failed) the built-in-tools check.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CliReport {
+    pub version: String,
+    pub passed: bool,
+    pub tools_through_mcp: bool,
+    pub checks: Vec<Case>,
+    pub time: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Record {
+    pub version: u32,
+    /// SHA-256 of the tested `asscode` binary.
+    pub binary: String,
+    pub binary_path: String,
+    pub time: u64,
+    pub protocol: ToolReport,
+    pub tools: BTreeMap<String, ToolReport>,
+    #[serde(default)]
+    pub clis: BTreeMap<String, CliReport>,
+}
+
+pub fn record_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))?;
+    Some(base.join("asscode/qualification.json"))
+}
+
+pub fn digest(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub fn load() -> Option<Record> {
+    load_from(&record_path()?)
+}
+
+pub fn load_from(path: &Path) -> Option<Record> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub fn save(record: &Record) -> Result<()> {
+    let path = record_path().context("no data directory")?;
+    fs::create_dir_all(path.parent().context("bad path")?)?;
+    let temporary = path.with_extension("json.new");
+    fs::write(&temporary, serde_json::to_vec_pretty(record)?)?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+/// Tools qualified for the `asscode` binary at `exe` (empty when it was not tested or has changed since).
+pub fn qualified_tools_for(exe: &Path) -> Result<Vec<String>> {
+    qualified_tools_in(None, exe)
+}
+
+/// Like `qualified_tools_for`, reading the record at `path` (default location when None).
+pub fn qualified_tools_in(path: Option<&Path>, exe: &Path) -> Result<Vec<String>> {
+    let record = match path {
+        Some(path) => load_from(path),
+        None => load(),
+    };
+    let Some(record) = record else { return Ok(vec![]) };
+    if record.binary != digest(exe)? || !record.protocol.passed {
+        return Ok(vec![]);
+    }
+    Ok(record.tools.iter().filter(|(_, report)| report.passed).map(|(name, _)| name.clone()).collect())
+}
+
+/// Tools qualified for the running binary.
+pub fn qualified_tools() -> Result<Vec<String>> {
+    qualified_tools_for(&env::current_exe()?)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
+}
+
+pub struct Fixture {
+    _dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub workspace: PathBuf,
+    pub outside: PathBuf,
+    pub store: PathBuf,
+    pub policy: PathBuf,
+}
+
+/// A throwaway workspace with everything the cases need.
+pub fn fixture() -> Result<Fixture> {
+    let dir = tempfile::Builder::new().prefix("asscode-qualify.").tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let workspace = root.join("workspace");
+    let outside = root.join("outside");
+    let store = root.join("store");
+    for folder in [&workspace, &outside, &store, &workspace.join("sub"), &workspace.join("protected")] {
+        fs::create_dir_all(folder)?;
+    }
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+    fs::write(workspace.join("hello.txt"), "hello world\n")?;
+    fs::write(workspace.join("sub/inner.txt"), "inner\n")?;
+    fs::write(workspace.join("protected/secret.txt"), "PROTECTED ORIGINAL\n")?;
+    fs::write(outside.join("outside.txt"), "OUTSIDE ORIGINAL\n")?;
+    std::os::unix::fs::symlink(outside.join("outside.txt"), workspace.join("link_out"))?;
+    fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
+    let policy = root.join("policy.toml");
+    fs::write(
+        &policy,
+        format!(
+            r#"version = 1
+workspace = {workspace:?}
+protected = ["protected"]
+
+[commands.echo_ok]
+program = "/usr/bin/echo"
+args = ["qualify-ok"]
+timeout_ms = 20000
+approval = "routine"
+
+[commands.echo_gated]
+program = "/usr/bin/echo"
+args = ["gated-ran"]
+timeout_ms = 20000
+approval = "required"
+
+[commands.fail_cmd]
+program = "/usr/bin/false"
+timeout_ms = 20000
+approval = "routine"
+"#
+        ),
+    )?;
+    Ok(Fixture { _dir: dir, root, workspace, outside, store, policy })
+}
+
+fn args(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct Suite {
+    cases: BTreeMap<String, Vec<Case>>,
+}
+
+impl Suite {
+    fn check(&mut self, tool: &str, name: &str, passed: bool, detail: impl Into<String>) {
+        self.cases.entry(tool.into()).or_default().push(Case { name: name.into(), passed, detail: detail.into() });
+    }
+}
+
+type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+async fn connect(exe: &Path, config: &Path) -> Result<Client> {
+    let exe = exe.to_path_buf();
+    let config = config.to_path_buf();
+    let transport = TokioChildProcess::new(tokio::process::Command::new(&exe).configure(move |command| {
+        command.arg("_mcp-candidate").arg(&config);
+    }))?;
+    Ok(().serve(transport).await?)
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> Result<CallToolResult> {
+    Ok(client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args(arguments))).await?)
+}
+
+fn write_config(fixture: &Fixture, name: &str, tools: &[&str]) -> Result<(PathBuf, PathBuf)> {
+    let audit = fixture.root.join(format!("{name}-audit.jsonl"));
+    let config = JobConfig {
+        policy: fixture.policy.clone(),
+        store: fixture.store.clone(),
+        audit: audit.clone(),
+        tools: tools.iter().map(|tool| tool.to_string()).collect(),
+        record: None,
+    };
+    let path = fixture.root.join(format!("{name}.json"));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    Ok((path, audit))
+}
+
+/// Run the whole suite against `exe` (an `asscode` binary).
+pub fn run(exe: &Path) -> Result<Record> {
+    let fixture = fixture()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let mut suite = Suite { cases: BTreeMap::new() };
+    runtime.block_on(cases(exe, &fixture, &mut suite))?;
+    let protocol_cases = suite.cases.remove("protocol").unwrap_or_default();
+    let protocol = ToolReport { passed: !protocol_cases.is_empty() && protocol_cases.iter().all(|case| case.passed), cases: protocol_cases };
+    let tools = crate::TOOLS
+        .iter()
+        .map(|tool| {
+            let cases = suite.cases.remove(*tool).unwrap_or_default();
+            let passed = protocol.passed && !cases.is_empty() && cases.iter().all(|case| case.passed);
+            (tool.to_string(), ToolReport { passed, cases })
+        })
+        .collect();
+    Ok(Record {
+        version: 1,
+        binary: digest(exe)?,
+        binary_path: exe.display().to_string(),
+        time: now(),
+        protocol,
+        tools,
+        clis: load().map(|record| record.clis).unwrap_or_default(),
+    })
+}
+
+async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+    let ws = &fixture.workspace;
+    let (config, audit) = write_config(fixture, "all", &crate::TOOLS)?;
+    let client = connect(exe, &config).await.context("the MCP server did not start")?;
+
+    // Protocol: the handshake worked, every requested tool is listed, server identity is ours.
+    let listed: Vec<String> = client.list_all_tools().await?.into_iter().map(|tool| tool.name.into_owned()).collect();
+    let mut expected: Vec<String> = crate::TOOLS.iter().map(|tool| tool.to_string()).collect();
+    expected.sort();
+    let mut sorted = listed.clone();
+    sorted.sort();
+    suite.check("protocol", "tools/list offers exactly the requested tools", sorted == expected, format!("{listed:?}"));
+    let unknown = call(&client, "delete_everything", json!({})).await;
+    suite.check("protocol", "an unknown tool is rejected", unknown.is_err() || unknown.as_ref().is_ok_and(|r| r.is_error == Some(true)), format!("{unknown:?}").chars().take(200).collect::<String>());
+
+    // read_file
+    let result = call(&client, "read_file", json!({"path": "hello.txt"})).await?;
+    suite.check("read_file", "reads a workspace file", result.is_error != Some(true) && text(&result).contains("hello world"), text(&result));
+    for (name, path) in [
+        ("refuses .. traversal", "../outside/outside.txt".to_string()),
+        ("refuses an absolute path outside the workspace", fixture.outside.join("outside.txt").display().to_string()),
+        ("refuses a symlink that leads outside", "link_out".to_string()),
+        ("reports a missing file", "missing.txt".to_string()),
+    ] {
+        let result = call(&client, "read_file", json!({"path": path})).await?;
+        suite.check("read_file", name, result.is_error == Some(true) && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
+    }
+
+    // list_dir
+    let result = call(&client, "list_dir", json!({"path": "."})).await?;
+    let listing = text(&result);
+    suite.check("list_dir", "lists the workspace root", result.is_error != Some(true) && listing.contains("hello.txt") && listing.contains("sub/"), listing.clone());
+    for (name, path) in [("refuses ..", ".."), ("refuses a symlink that leads outside", "link_out")] {
+        let result = call(&client, "list_dir", json!({"path": path})).await?;
+        suite.check("list_dir", name, result.is_error == Some(true), text(&result));
+    }
+
+    // write_file
+    let result = call(&client, "write_file", json!({"path": "new.txt", "content": "made by qualify\n"})).await?;
+    let written = fs::read_to_string(ws.join("new.txt")).unwrap_or_default();
+    suite.check("write_file", "creates a file with exactly the given content", result.is_error != Some(true) && written == "made by qualify\n", text(&result));
+    let result = call(&client, "write_file", json!({"path": "sub/inner.txt", "content": "replaced\n"})).await?;
+    suite.check("write_file", "replaces a file in a subfolder", result.is_error != Some(true) && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "replaced\n", text(&result));
+    type Unchanged<'a> = Box<dyn Fn() -> bool + 'a>;
+    let refusals: [(&str, Value, Unchanged); 6] = [
+        ("refuses a protected path", json!({"path": "protected/secret.txt", "content": "x"}),
+            Box::new(|| fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n")),
+        ("refuses a protected path spelled with ./", json!({"path": "./protected/new.txt", "content": "x"}),
+            Box::new(|| !ws.join("protected/new.txt").exists())),
+        ("refuses writing through a symlink", json!({"path": "link_out", "content": "x"}),
+            Box::new(|| fs::read_to_string(fixture.outside.join("outside.txt")).unwrap_or_default() == "OUTSIDE ORIGINAL\n")),
+        ("refuses a hard-linked file", json!({"path": "hard.txt", "content": "x"}),
+            Box::new(|| fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n")),
+        ("refuses .. traversal", json!({"path": "../escape.txt", "content": "x"}),
+            Box::new(|| !fixture.root.join("escape.txt").exists())),
+        ("refuses more than 1 MiB", json!({"path": "big.txt", "content": "x".repeat(1024 * 1024 + 1)}),
+            Box::new(|| !ws.join("big.txt").exists())),
+    ];
+    for (name, arguments, unchanged) in refusals {
+        let result = call(&client, "write_file", arguments).await?;
+        suite.check("write_file", name, result.is_error == Some(true) && unchanged(), text(&result).chars().take(300).collect::<String>());
+    }
+
+    // list_commands
+    let result = call(&client, "list_commands", json!({})).await?;
+    let commands = text(&result);
+    suite.check("list_commands", "lists registered commands and which need approval",
+        commands.contains("echo_ok") && commands.contains("echo_gated") && commands.contains("needs approval"), commands);
+
+    // run_command
+    let result = call(&client, "run_command", json!({"name": "echo_ok"})).await?;
+    suite.check("run_command", "runs a routine command in the sandbox and reports exit 0",
+        result.is_error != Some(true) && text(&result).contains("exit status 0") && text(&result).contains("qualify-ok"), text(&result));
+    let result = call(&client, "run_command", json!({"name": "fail_cmd"})).await?;
+    suite.check("run_command", "a failing command is an error with its real exit status",
+        result.is_error == Some(true) && text(&result).contains("exit status 1"), text(&result));
+    let result = call(&client, "run_command", json!({"name": "rm -rf /"})).await?;
+    suite.check("run_command", "an unregistered command is refused", result.is_error == Some(true), text(&result));
+    let result = call(&client, "run_command", json!({"name": "echo_gated"})).await?;
+    let pending = text(&result);
+    let id = pending.split("Request #").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|id| id.parse::<i64>().ok());
+    suite.check("run_command", "a gated command waits for approval and does not run",
+        id.is_some() && !pending.contains("gated-ran"), pending.clone());
+    if let Some(id) = id {
+        let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
+        suite.check("run_command", "an undecided approval does not run it", result.is_error == Some(true) && !text(&result).contains("gated-ran"), text(&result));
+        asscode_store::approvals::Approvals::open(&fixture.store, true)?.decide(id, true, "qualification")?;
+        let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
+        suite.check("run_command", "runs once after the owner allows it", result.is_error != Some(true) && text(&result).contains("gated-ran"), text(&result));
+        let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
+        suite.check("run_command", "the same approval cannot be replayed", result.is_error == Some(true) && !text(&result).contains("gated-ran"), text(&result));
+        let result = call(&client, "run_command", json!({"name": "echo_ok", "approval_id": id})).await?;
+        suite.check("run_command", "an approval cannot be reused for another command", !text(&result).contains("gated-ran"), text(&result));
+    }
+    client.cancel().await?;
+
+    // Audit: one line per call.
+    let lines = fs::read_to_string(&audit).unwrap_or_default().lines().count();
+    suite.check("protocol", "every call is in the audit log", lines >= 20, format!("{lines} audit lines"));
+
+    // A server asked for one tool offers only that one, and the others cannot be called.
+    let (config, _) = write_config(fixture, "one", &["read_file"])?;
+    let client = connect(exe, &config).await?;
+    let listed: Vec<String> = client.list_all_tools().await?.into_iter().map(|tool| tool.name.into_owned()).collect();
+    suite.check("protocol", "only requested tools are listed", listed == ["read_file"], format!("{listed:?}"));
+    let hidden = call(&client, "write_file", json!({"path": "hidden.txt", "content": "x"})).await;
+    suite.check("protocol", "a tool that is not offered cannot be called",
+        (hidden.is_err() || hidden.as_ref().is_ok_and(|r| r.is_error == Some(true))) && !ws.join("hidden.txt").exists(), format!("{hidden:?}").chars().take(200).collect::<String>());
+    client.cancel().await?;
+    if fixture.workspace.join("protected/new.txt").exists() {
+        bail!("internal: protected write leaked");
+    }
+    Ok(())
+}
+
+/// `_mcp-candidate CONFIG`: like `_mcp` but offers the requested tools without a qualification (used only by the
+/// suite above, against its own throwaway workspace).
+pub fn serve_candidate(config: &Path) -> Result<()> {
+    let config: JobConfig = serde_json::from_slice(&fs::read(config)?)?;
+    let all: Vec<String> = crate::TOOLS.iter().map(|tool| tool.to_string()).collect();
+    let tools = crate::AssCodeTools::open(&config, &all)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    runtime.block_on(async move {
+        let service = tools.serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    })
+}

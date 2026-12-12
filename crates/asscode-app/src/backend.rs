@@ -24,6 +24,8 @@ pub enum Action {
         priority: i32,
         /// Brief file the job was made from; links the task to its handoff when the brief is registered.
         brief: Option<String>,
+        /// Give the model AssCode's qualified tools in the open policy's workspace.
+        use_tools: bool,
     },
     TaskJson(String),
     TaskDecision {
@@ -116,6 +118,8 @@ pub struct View {
     /// Text and name of the selected brief file, also while one of its conversations is shown.
     pub brief_text: String,
     pub brief_name: String,
+    /// The open policy profile (the workspace AssCode tools work in), when one is open.
+    pub policy_path: String,
 }
 
 pub struct Backend {
@@ -293,9 +297,16 @@ impl Backend {
                 model,
                 priority,
                 brief,
+                use_tools,
             } => {
                 let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
-                self.local(title, prompt, provider, model, priority, handoff)
+                let policy = if use_tools {
+                    let path = self.settings.policy.clone().context("open a policy on the Policy page first: it decides the workspace, protected paths and commands")?;
+                    Some(PathBuf::from(path))
+                } else {
+                    None
+                };
+                self.local(title, prompt, provider, model, priority, handoff, policy)
             }
             Action::Shutdown => {
                 let owned = self.service.is_some();
@@ -404,6 +415,7 @@ impl Backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn local(
         &mut self,
         title: String,
@@ -412,6 +424,7 @@ impl Backend {
         model: String,
         priority: i32,
         handoff_key: Option<String>,
+        policy: Option<PathBuf>,
     ) -> Result<String> {
         ensure!(
             !title.trim().is_empty() && title.len() <= 512,
@@ -457,6 +470,7 @@ impl Backend {
                     model: (model != "default").then_some(model),
                     prompt: prompt_file.clone(),
                     timeout_secs: 900,
+                    policy,
                 }],
                 kind: TaskKind::General,
                 gameplay: None,
@@ -500,6 +514,7 @@ impl Backend {
         let mut view = View {
             online,
             selection: self.selection.clone(),
+            policy_path: self.settings.policy.clone().unwrap_or_default(),
             ..View::default()
         };
         match self.page {
@@ -586,6 +601,23 @@ impl Backend {
         {
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
+            }
+            if let Ok(audit) = fs::read_to_string(attempt.join("tools.jsonl")) {
+                let calls: Vec<String> = audit
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .map(|call| {
+                        let mark = match call["verdict"].as_str() {
+                            Some("ok") => "✓",
+                            Some("pending") => "⏳",
+                            _ => "✗",
+                        };
+                        format!("{mark} {} {} — {}", string(&call, "tool"), call["args"], string(&call, "detail"))
+                    })
+                    .collect();
+                if !calls.is_empty() {
+                    view.detail.push_str(&format!("Tool calls ({}):\n{}\n\n", calls.len(), calls.join("\n")));
+                }
             }
             if let Some(text) = asscode_providers::live_text(&attempt)
                 && !text.is_empty()
@@ -855,7 +887,7 @@ mod tests {
         let brief_path = root.join("normal/Brief.md").display().to_string();
         backend.apply(Action::Local {
             title: "Brief".into(), prompt: "plan it".into(), provider: "ollama".into(), model: "tiny".into(),
-            priority: 1, brief: Some(brief_path),
+            priority: 1, brief: Some(brief_path), use_tools: false,
         }).unwrap();
         let task_key = backend.selection.clone();
         let task = Queue::open(&store, false).unwrap().list(false).unwrap().into_iter().find(|t| t.key == task_key).unwrap();

@@ -87,6 +87,9 @@ pub enum Step {
         prompt: PathBuf,
         #[serde(default = "provider_timeout")]
         timeout_secs: u64,
+        /// Operator policy whose workspace the model may work in through AssCode's MCP tools; None = no tools.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<PathBuf>,
     },
 }
 
@@ -234,7 +237,10 @@ impl Queue {
                 Step::Fixture { millis, .. } => {
                     ensure!(*millis <= 120_000, "invalid fixture runtime");
                 }
-                Step::Provider { model, prompt, timeout_secs, .. } => {
+                Step::Provider { model, prompt, timeout_secs, policy, .. } => {
+                    if let Some(policy) = policy {
+                        ensure!(policy.is_absolute(), "a tool policy requires an absolute path");
+                    }
                     if let Some(model) = model {
                         validate_label(model, 160)?;
                     }

@@ -4,6 +4,7 @@ members = [
     "crates/asscode-app",
     "crates/asscode-cli",
     "crates/asscode-core",
+    "crates/asscode-mcp",
     "crates/asscode-policy",
     "crates/asscode-providers",
     "crates/asscode-sandbox",
@@ -20,6 +21,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 anyhow = "1.0"
 asscode-core = { path = "crates/asscode-core" }
+asscode-mcp = { path = "crates/asscode-mcp" }
 asscode-policy = { path = "crates/asscode-policy" }
 asscode-providers = { path = "crates/asscode-providers" }
 asscode-sandbox = { path = "crates/asscode-sandbox" }

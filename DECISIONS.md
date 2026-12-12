@@ -12,3 +12,4 @@
 - **No typed paths in the desktop:** handoff folders are found or chosen once in a folder dialog and remembered (`desktop-settings.json` in the store); files come from GTK `FileDialog`; checkpoints from a list.
 - **Task pages:** Work queue = active (queued/starting/running); Review = needs the owner (waiting review, needs revision, blocked, paused, failed); History = approved/archived/cancelled. One queue, three views (owner choice, 2026-12-12).
 - **Queue from a handoff:** a brief becomes a provider job linked to its ledger entry, prompted as a planning request until the sandboxed agent loop exists (owner choice "plan now, real work next", 2026-12-12).
+- **Tool layer:** standard MCP over stdio only (no listener), official `rmcp` SDK. Tools are qualified per binary hash by a conformance suite and per CLI version by a built-in-tools probe before they reach production; every run re-checks for built-in tools (owner requirement, 2026-12-12).

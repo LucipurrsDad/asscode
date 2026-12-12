@@ -76,6 +76,14 @@ directory and a cleared environment; AssCode's policy stays in charge.
 See [provider setup](docs/providers.md) for admission (quota checks) and
 `~/.config/asscode/providers.toml`.
 
+## Tools (MCP, stdio)
+
+With **Let it use AssCode tools** ticked, the model works in the workspace of the policy you opened: read, list
+and write files (never protected paths) and run the policy's registered commands in the sandbox; commands marked
+approval-required wait for you on the Approvals page. The CLIs' own tools stay off. Nothing is offered until it
+has passed `asscode qualify` for this exact build and this exact CLI version; after updating `claude` or `codex`,
+run `asscode qualify` again. Details: [docs/tools.md](docs/tools.md).
+
 Run the GTK operator-action test on a display with
 `cargo test --locked -p asscode-app -- --ignored`. On headless Linux use
 `xvfb-run -a` in front of that command.

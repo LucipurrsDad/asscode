@@ -42,6 +42,7 @@ fn run() -> Result<()> {
   asscode serve STORE [SLOTS] [--fixtures]
   asscode stop STORE
   asscode providers                                # Claude, OpenAI and Ollama: login, models, admission
+  asscode qualify [--tools-only]                   # conformance suite: MCP tools and provider CLIs
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
   asscode approvals list STORE
@@ -78,6 +79,17 @@ fn run() -> Result<()> {
                 })
                 .collect();
             json!({"providers": statuses, "admission_mode": config.admission, "admission": admission})
+        }
+        [action, config] if action == "_mcp" => {
+            return asscode_mcp::serve_stdio(Path::new(config));
+        }
+        [action, config] if action == "_mcp-candidate" => {
+            return asscode_mcp::qualify::serve_candidate(Path::new(config));
+        }
+        [action, options @ ..] if action == "qualify" => {
+            let tools_only = matches!(options, [flag] if flag == "--tools-only");
+            anyhow::ensure!(tools_only || options.is_empty(), "usage: asscode qualify [--tools-only]");
+            return qualify(tools_only);
         }
         [action, attempt, step] if action == "_provider" => {
             std::process::exit(supervisor::provider_worker(Path::new(attempt), text(step)?));
@@ -178,6 +190,42 @@ fn run() -> Result<()> {
     serde_json::to_writer(io::stdout().lock(), &result)?;
     println!();
     Ok(())
+}
+
+/// Run the MCP tool conformance suite against this binary, then (unless --tools-only) the provider CLI
+/// built-in-tools check, and save the qualification record. Exit 1 if anything required failed.
+fn qualify(tools_only: bool) -> Result<()> {
+    let exe = env::current_exe()?;
+    let mut record = asscode_mcp::qualify::run(&exe)?;
+    let mut summary = json!({"binary": record.binary, "protocol": record.protocol.passed,
+        "tools": record.tools.iter().map(|(name, report)| (name.clone(), json!(report.passed))).collect::<serde_json::Map<_, _>>()});
+    asscode_mcp::qualify::save(&record)?;
+    if !tools_only {
+        let config = asscode_providers::Config::load()?;
+        let mut clis = serde_json::Map::new();
+        for provider in [asscode_providers::Provider::Claude, asscode_providers::Provider::OpenAi] {
+            let report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+            let value = match &report {
+                Ok(report) => json!({"version": report.version, "passed": report.passed, "tools_through_mcp": report.tools_through_mcp}),
+                Err(error) => json!({"error": format!("{error:#}")}),
+            };
+            clis.insert(provider.id().into(), value);
+            if let Ok(report) = report {
+                record.clis.insert(provider.id().into(), report);
+            }
+        }
+        asscode_mcp::qualify::save(&record)?;
+        summary["clis"] = json!(clis);
+    }
+    let failed: Vec<_> = record
+        .tools
+        .iter()
+        .flat_map(|(tool, report)| report.cases.iter().filter(|case| !case.passed).map(move |case| format!("{tool}: {}", case.name)))
+        .chain(record.protocol.cases.iter().filter(|case| !case.passed).map(|case| format!("protocol: {}", case.name)))
+        .collect();
+    summary["failed_cases"] = json!(failed);
+    summary["record"] = json!(asscode_mcp::qualify::record_path());
+    print_and_exit(&summary, if failed.is_empty() { 0 } else { 1 })
 }
 
 fn sandbox(profile: &Profile, command: &policy::profile::ApprovedCommand) -> Result<()> {
