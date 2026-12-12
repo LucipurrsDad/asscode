@@ -22,6 +22,8 @@ pub enum Action {
         provider: String,
         model: String,
         priority: i32,
+        /// Brief file the job was made from; links the task to its handoff when the brief is registered.
+        brief: Option<String>,
     },
     TaskJson(String),
     TaskDecision {
@@ -60,6 +62,23 @@ struct Settings {
     handoff_folder: Option<String>,
 }
 
+/// Work queue (active), Review (needs you) and History (done) are three views of the same task queue.
+pub const PAGE_QUEUE: i32 = 0;
+pub const PAGE_REVIEW: i32 = 5;
+pub const PAGE_HISTORY: i32 = 6;
+
+pub fn is_task_page(page: i32) -> bool {
+    matches!(page, PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY)
+}
+
+fn page_of(state: &str) -> i32 {
+    match state {
+        "queued" | "starting" | "running" => PAGE_QUEUE,
+        "approved" | "archived" | "cancelled" => PAGE_HISTORY,
+        _ => PAGE_REVIEW, // waiting_review, needs_revision, blocked, paused, failed
+    }
+}
+
 /// The nearest folder at or above `path` that holds a handoff ledger.
 fn ledger_root(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|dir| dir.join(".handoffs/ledger.json").is_file()).map(Path::to_path_buf)
@@ -94,6 +113,9 @@ pub struct View {
     pub checkpoints: Vec<(String, String)>,
     /// Ledger key of the selected brief when it is registered (conversations are saved under it).
     pub handoff_key: String,
+    /// Text and name of the selected brief file, also while one of its conversations is shown.
+    pub brief_text: String,
+    pub brief_name: String,
 }
 
 pub struct Backend {
@@ -270,7 +292,11 @@ impl Backend {
                 provider,
                 model,
                 priority,
-            } => self.local(title, prompt, provider, model, priority),
+                brief,
+            } => {
+                let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
+                self.local(title, prompt, provider, model, priority, handoff)
+            }
             Action::Shutdown => {
                 let owned = self.service.is_some();
                 if !owned || !supervisor::online(&self.store)? {
@@ -304,7 +330,7 @@ impl Backend {
                 reason,
             } => {
                 ensure!(
-                    self.page == 0 && self.selection == key,
+                    is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
                 Queue::open(&self.store, true)?.change(&key, &decision, &reason)?;
@@ -312,7 +338,7 @@ impl Backend {
             }
             Action::Attach { key, path } => {
                 ensure!(
-                    self.page == 0 && self.selection == key,
+                    is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
                 Queue::open(&self.store, true)?.gameplay_evidence(&key, Path::new(&path))?;
@@ -385,6 +411,7 @@ impl Backend {
         provider: String,
         model: String,
         priority: i32,
+        handoff_key: Option<String>,
     ) -> Result<String> {
         ensure!(
             !title.trim().is_empty() && title.len() <= 512,
@@ -422,7 +449,7 @@ impl Backend {
                 key,
                 title: title.trim().to_owned(),
                 priority,
-                handoff_key: None,
+                handoff_key,
                 resources: vec![],
                 after: vec![],
                 steps: vec![Step::Provider {
@@ -476,7 +503,7 @@ impl Backend {
             ..View::default()
         };
         match self.page {
-            0 => self.queue_view(&mut view)?,
+            PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => self.queue_view(&mut view)?,
             1 => self.handoff_view(&mut view)?,
             2 => self.approval_view(&mut view)?,
             3 => {
@@ -496,11 +523,14 @@ impl Backend {
 
     fn queue_view(&self, view: &mut View) -> Result<()> {
         let queue = Queue::open(&self.store, false)?;
-        let tasks = queue.list(view.online)?;
-        for task in &tasks {
+        let all = queue.list(view.online)?;
+        for task in &all {
             view.running += i32::from(matches!(task.state.as_str(), "running" | "starting"));
             view.queued += i32::from(task.state == "queued");
-            view.review += i32::from(task.state == "waiting_review");
+            view.review += i32::from(page_of(&task.state) == PAGE_REVIEW);
+        }
+        let tasks: Vec<_> = all.into_iter().filter(|task| page_of(&task.state) == self.page).collect();
+        for task in &tasks {
             view.rows.push(Row {
                 key: task.key.clone(),
                 title: task.title.clone(),
@@ -510,11 +540,11 @@ impl Backend {
         }
         let Some(task) = tasks.iter().find(|task| task.key == self.selection) else {
             view.title = "Task details".into();
-            view.detail = if tasks.is_empty() {
-                "Queue a local job to begin. Start the supervisor when you want queued work to run."
-                    .into()
-            } else {
-                "Select a task to see its live state, evidence, and recent decisions.".into()
+            view.detail = match (tasks.is_empty(), self.page) {
+                (true, PAGE_QUEUE) => "Nothing is being worked on. Queue a brief from Handoffs, or start a New job.".into(),
+                (true, PAGE_REVIEW) => "Nothing needs you right now. Finished, blocked and failed tasks land here.".into(),
+                (true, _) => "Approved and archived tasks are kept here.".into(),
+                (false, _) => "Select a task to see its live state, its answer and recent decisions.".into(),
             };
             return Ok(());
         };
@@ -541,6 +571,13 @@ impl Backend {
             && matches!(state, "blocked" | "waiting_review")
             && task.next_step == task.step_count;
         view.detail = format!("{}\n\n", task.reason);
+        if let Some(key) = &task.handoff_key
+            && let Some(store) = optional_store(|| Handoffs::open(&self.store, false))?
+            && let Ok(entry) = store.show(key)
+        {
+            let entry = serde_json::to_value(entry)?;
+            view.detail.push_str(&format!("Brief: {} ({})\n\n", string(&entry, "title"), string(&entry, "file")));
+        }
         // Provider jobs: the live transcript of the newest attempt, or why it stopped.
         if let Some(attempt) = asscode_providers::attempt_dirs(&self.store.join("attempts"))
             .into_iter()
@@ -644,6 +681,13 @@ impl Backend {
                     subtitle: "brief".into(),
                     state,
                 });
+            }
+        }
+        if let Some(file) = self.selection.strip_prefix("file:").map(Path::new) {
+            let mut text = String::new();
+            if File::open(file).and_then(|f| f.take(256 * 1024).read_to_string(&mut text)).is_ok() {
+                view.brief_text = text;
+                view.brief_name = file.file_stem().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
             }
         }
         if let Some((title, detail)) = &self.transcript {
@@ -790,11 +834,35 @@ mod tests {
         assert!(view.detail.contains("registered text"));
         let key = view.handoff_key.clone();
         assert!(!key.is_empty());
+        let view = backend.view().unwrap();
         let export = sandbox.path().join("export.json");
         fs::write(&export, r#"{"info":{"id":"ses_x","title":"T"},"messages":[{"id":"m1","type":"user","text":"hi"}]}"#).unwrap();
         backend.apply(Action::Capture { key, path: export.display().to_string() }).unwrap();
         backend.transcript = None;
         assert_eq!(backend.view().unwrap().checkpoints.len(), 1);
+        // A job made from the registered brief is linked to its handoff and appears as active work.
+        backend.providers = vec![asscode_providers::Status {
+            provider: "ollama".into(), label: "Ollama".into(), available: true,
+            models: vec!["tiny".into()], ..Default::default()
+        }];
+        let brief_path = root.join("normal/Brief.md").display().to_string();
+        backend.apply(Action::Local {
+            title: "Brief".into(), prompt: "plan it".into(), provider: "ollama".into(), model: "tiny".into(),
+            priority: 1, brief: Some(brief_path),
+        }).unwrap();
+        let task_key = backend.selection.clone();
+        let task = Queue::open(&store, false).unwrap().list(false).unwrap().into_iter().find(|t| t.key == task_key).unwrap();
+        assert_eq!(task.handoff_key.as_deref(), Some(view.handoff_key.as_str()));
+        backend.navigate(PAGE_QUEUE);
+        assert_eq!(backend.view().unwrap().rows.len(), 1);
+        backend.navigate(PAGE_REVIEW);
+        assert!(backend.view().unwrap().rows.is_empty());
+        // Cancelled work leaves the Work queue for History.
+        Queue::open(&store, true).unwrap().change(&task_key, "cancel", "test").unwrap();
+        backend.navigate(PAGE_QUEUE);
+        assert!(backend.view().unwrap().rows.is_empty());
+        backend.navigate(PAGE_HISTORY);
+        assert_eq!(backend.view().unwrap().rows.len(), 1);
         // The folder is remembered for the next window.
         let again = Backend::open(store).unwrap();
         assert_eq!(again.settings.handoff_folder.as_deref(), Some(root.join("normal").to_str().unwrap()));

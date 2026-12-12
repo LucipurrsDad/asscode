@@ -1,6 +1,6 @@
 use crate::{
     APP_ID,
-    backend::{Action, Backend, Row, View},
+    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_REVIEW, Row, View, is_task_page},
     glass,
     theme::{self, Appearance, MATERIALS},
 };
@@ -96,7 +96,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
             _ => {}
         }
         // Queue and command approvals can change independently of this window.
-        let view = if force || matches!(backend.page, 0 | 2) {
+        let view = if force || backend.page == 2 || is_task_page(backend.page) {
             match backend.view() {
                 Ok(view) if force || previous.as_ref() != Some(&view) => {
                     previous = Some(view.clone());
@@ -264,18 +264,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     side.append(&identity);
     side.append(&label("LOCAL WORKSPACE", "eyebrow"));
     let mut nav = Vec::new();
-    for (index, name) in [
-        "Work queue",
-        "Handoffs & sessions",
-        "Approvals",
-        "Policy",
-        "Appearance",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let mut nav_pages = Vec::new();
+    for (page, name) in [
+        (PAGE_QUEUE, "Work queue"),
+        (PAGE_REVIEW, "Review"),
+        (PAGE_HISTORY, "History"),
+        (1, "Handoffs"),
+        (2, "Approvals"),
+        (3, "Policy"),
+        (4, "Appearance"),
+    ] {
         let item = gtk::ToggleButton::with_label(name);
-        item.set_widget_name(&format!("nav-{index}"));
+        item.set_widget_name(&format!("nav-{page}"));
+        nav_pages.push(page);
         if let Some(first) = nav.first() {
             item.set_group(Some(first));
         }
@@ -306,8 +307,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     local.set_widget_name("new-job");
     local.add_css_class("suggested-action");
     let task_json = gtk::Button::with_label("Task JSON");
+    let queue_brief = gtk::Button::with_label("Queue this brief");
+    queue_brief.set_widget_name("queue-brief");
+    queue_brief.add_css_class("suggested-action");
+    queue_brief.set_tooltip_text(Some("Send this brief to a model for a written plan you then review"));
     heading_line.append(&task_json);
     heading_line.append(&local);
+    heading_line.append(&queue_brief);
     content.append(&heading_line);
     let summary = label("", "muted");
     content.append(&summary);
@@ -408,7 +414,17 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     title.set_widget_name("job-title");
     let make_title = label("New job", "detail-title");
     composer.append(&make_title);
+    let brief_row = horizontal(7);
+    let open_brief = gtk::Button::with_label("Open a handoff…");
+    open_brief.set_widget_name("open-brief");
+    let linked = label("Or start from an existing brief: its text becomes the prompt and the task is linked to it.", "muted");
+    linked.set_widget_name("linked-brief");
+    linked.set_hexpand(true);
+    brief_row.append(&open_brief);
+    brief_row.append(&linked);
+    composer.append(&brief_row);
     composer.append(&title);
+    let brief_path: Rc<RefCell<Option<String>>> = Rc::default();
     let choices = horizontal(7);
     let provider_names = gtk::StringList::new(&[]);
     let provider_pick = gtk::DropDown::builder().model(&provider_names).build();
@@ -532,7 +548,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         show_notice(&preview_notice, result);
     });
 
-    for (page, item) in nav.iter().enumerate() {
+    for (item, &page) in nav.iter().zip(&nav_pages) {
+        let page = page as usize;
         let controls = Rc::clone(&controls);
         let send = send.clone();
         let stack = stack.clone();
@@ -677,6 +694,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     });
 
+    // Fill the composer from a brief: its name, a planning instruction plus its text, and the link.
+    let load_brief = {
+        let title = title.clone();
+        let input = input.clone();
+        let linked = linked.clone();
+        let brief_path = Rc::clone(&brief_path);
+        move |path: &str, name: &str, text: &str| {
+            title.set_text(name);
+            input.buffer().set_text(&format!("Read the handoff brief below and write a concrete plan for doing it: the steps in order, the files and systems involved, risks and open questions, and how each part will be verified. This is planning only: do not claim anything has been done.\n\n---\n\n{text}"));
+            linked.set_text(&format!("Linked brief: {path}"));
+            *brief_path.borrow_mut() = Some(path.to_owned());
+        }
+    };
     for (button, json) in [(&local, false), (&task_json, true)] {
         let flags = Rc::clone(&composing_json);
         let stack = stack.clone();
@@ -684,7 +714,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let title = title.clone();
         let make_title = make_title.clone();
         let input = input.clone();
+        let brief_row = brief_row.clone();
+        let brief_path = Rc::clone(&brief_path);
+        let linked = linked.clone();
         button.connect_clicked(move |_| {
+            *brief_path.borrow_mut() = None;
+            linked.set_text("Or start from an existing brief: its text becomes the prompt and the task is linked to it.");
+            brief_row.set_visible(!json);
             if flags.replace(json) != json {
                 input.buffer().set_text("");
             }
@@ -703,12 +739,63 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             }
         });
     }
+    let parent = win.clone();
+    let from_file = load_brief.clone();
+    let open_notice = notice.clone();
+    open_brief.connect_clicked(move |_| {
+        let from_file = from_file.clone();
+        let open_notice = open_notice.clone();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Handoff briefs"));
+        filter.add_pattern("*.md");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder().title("Open a handoff brief").modal(true).filters(&filters).build();
+        let briefs = glib::user_special_dir(glib::UserDirectory::Documents).map(|docs| docs.join("to-do tasks"));
+        if let Some(folder) = briefs.filter(|folder| folder.is_dir()) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
+        dialog.open(Some(&parent), gio::Cancellable::NONE, move |result| {
+            let Ok(file) = result else { return };
+            let Some(path) = file.path() else { return };
+            let mut text = String::new();
+            use std::io::Read;
+            match std::fs::File::open(&path).and_then(|file| file.take(256 * 1024).read_to_string(&mut text)) {
+                Ok(_) => {
+                    let name = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Brief").to_owned();
+                    from_file(&path.to_string_lossy(), &name, &text);
+                }
+                Err(error) => show_notice(&open_notice, Err(anyhow::anyhow!("cannot read the brief: {error}"))),
+            }
+        });
+    });
+    // "Queue this brief" on the Handoffs page: the selected brief goes straight into the composer.
+    let state = Rc::clone(&controls);
+    let from_view = load_brief.clone();
+    let compose_stack = stack.clone();
+    let compose_flags = Rc::clone(&composing_json);
+    let compose_choices = choices.clone();
+    let compose_title = title.clone();
+    let compose_heading = make_title.clone();
+    let compose_row = brief_row.clone();
+    queue_brief.connect_clicked(move |_| {
+        let view = state.borrow().view.clone();
+        let Some(path) = view.selection.strip_prefix("file:") else { return };
+        compose_flags.set(false);
+        compose_heading.set_text("Queue this brief");
+        compose_title.set_visible(true);
+        compose_choices.set_visible(true);
+        compose_row.set_visible(true);
+        from_view(path, &view.brief_name, &view.brief_text);
+        compose_stack.set_visible_child_name("compose");
+    });
     let back_stack = stack.clone();
     back.connect_clicked(move |_| back_stack.set_visible_child_name("browser"));
     let submit_input = input.clone();
     let submit_title = title.clone();
     let chosen = Rc::clone(&providers);
     let submit_provider = provider_pick.clone();
+    let submit_brief = Rc::clone(&brief_path);
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
         let (provider, model_name) = chosen
@@ -727,6 +814,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 provider,
                 model: model_name,
                 priority: priority.selected().min(2) as i32,
+                brief: submit_brief.borrow().clone(),
             }
         });
     });
@@ -758,6 +846,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         deny,
         local,
         task_json,
+        queue_brief,
         submit,
         stack,
         title,
@@ -809,6 +898,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 show_notice(&widgets.notice, message);
             }
             if update.close_composer {
+                // A queued job is active work: show it in the Work queue.
+                if let Some(queue) = nav.first() {
+                    queue.set_active(true);
+                }
                 widgets.stack.set_visible_child_name("browser");
                 widgets.title.set_text("");
                 widgets.input.buffer().set_text("");
@@ -949,6 +1042,7 @@ struct Widgets {
     deny: gtk::Button,
     local: gtk::Button,
     task_json: gtk::Button,
+    queue_brief: gtk::Button,
     submit: gtk::Button,
     stack: gtk::Stack,
     title: gtk::Entry,
@@ -964,10 +1058,11 @@ impl Widgets {
     }
 
     fn visible(&self, page: i32, view: &View) {
-        let queue = page == 0;
-        self.scroll.set_visible(page < 3);
-        self.local.set_visible(queue);
-        self.task_json.set_visible(queue);
+        let queue = is_task_page(page);
+        self.scroll.set_visible(page != 3 && page != 4);
+        self.local.set_visible(queue || page == 1);
+        self.task_json.set_visible(page == PAGE_QUEUE);
+        self.queue_brief.set_visible(page == 1 && view.selection.starts_with("file:"));
         self.files
             .set_visible(page == 1 || page == 3 || queue && view.can_attach);
         self.import.set_visible(page == 1);
@@ -996,6 +1091,7 @@ impl Widgets {
         } else {
             self.local.set_visible(false);
             self.task_json.set_visible(false);
+            self.queue_brief.set_visible(false);
         }
         if control.view.rows != view.rows || control.view.selection != view.selection {
             let replace = control.view.rows != view.rows;
@@ -1036,8 +1132,8 @@ impl Widgets {
             "Supervisor stopped"
         });
         let heading = match control.page {
-            0 => format!(
-                "{} running  •  {} queued  •  {} ready for review",
+            PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => format!(
+                "{} running  •  {} queued  •  {} need you in Review",
                 view.running, view.queued, view.review
             ),
             1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
@@ -1046,7 +1142,7 @@ impl Widgets {
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),
         };
         self.heading.set_text(&heading);
-        if control.page == 0
+        if is_task_page(control.page)
             && let Some(row) = view.rows.iter().find(|row| row.key == view.selection)
         {
             if row.state == "running" || row.state == "starting" {

@@ -157,6 +157,20 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::Button>(&root, "open-checkpoint").emit_clicked();
     wait_for(|| edit_text(&detail).contains("Restored test message."));
 
+    // Queue the brief from the Handoffs page: the composer is filled from it and the task is linked.
+    records.select_row(row_named("/Brief.md").as_ref());
+    wait_for(|| widget::<gtk::Button>(&root, "queue-brief").is_visible());
+    widget::<gtk::Button>(&root, "queue-brief").emit_clicked();
+    assert_eq!(widget::<gtk::Entry>(&root, "job-title").text(), "Brief");
+    assert!(edit_text(&widget::<gtk::TextView>(&root, "job-input")).contains("write a concrete plan"));
+    assert!(widget::<gtk::Label>(&root, "linked-brief").text().contains("Brief.md"));
+    widget::<gtk::Button>(&root, "submit-job").emit_clicked();
+    wait_for(|| notice.text().contains("Task queued"));
+    let linked = Queue::open(&store, false).unwrap().list(false).unwrap();
+    assert!(linked.iter().any(|task| task.title == "Brief" && task.handoff_key.as_deref() == Some(key.as_str())));
+    // It switched to the Work queue, which lists active tasks only.
+    wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_active() && records.row_at_index(1).is_some());
+
     widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);
     let material = widget::<gtk::DropDown>(&root, "material-picker");
     material.set_selected(4);

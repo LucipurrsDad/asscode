@@ -31,6 +31,15 @@ Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launche
 or run `asscode-desktop`. The desktop builds against GTK 4 and GDK Wayland.
 An optional install root stages both the binary and the desktop entry.
 
+**Pages.** *Work queue* lists active work only (queued, starting, running).
+*Review* holds what needs you: answers waiting for approval, and blocked,
+paused or failed tasks. *History* keeps approved, archived and cancelled tasks.
+*Handoffs* browses a folder of brief files; **Queue this brief** (or **Open a
+handoff…** in New job) turns a brief into a job linked to its handoff. For now
+a job is one model answer: the brief becomes a planning request and the plan
+lands in Review. Agents doing the brief themselves in the sandbox is the next
+milestone.
+
 The supervisor starts with the desktop. When you close the window it stops,
 unless queued or running work is left; then it keeps working and the next
 window reconnects to it. **New job** sends a prompt to Claude, OpenAI or Ollama
