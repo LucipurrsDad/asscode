@@ -1,5 +1,12 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Settings, network on request, developer/Unreal support
+
+- Settings page (all off by default): network for bash (outgoing only, listen() always blocked), owner's own MCP servers. A bash command that fails for lack of network asks the owner in the desktop and waits up to 90 s; the model is told to retry or to report it.
+- bash now runs over an overlay of the workspace (no up-front copy; build output kept per job, removed at job end). Policy `read_only` (toolchains/engine, secrets refused) and `sandbox_only`; Unreal build folders kept out automatically; search skips build folders and binary assets.
+- Policy `[mcp_servers]` passthrough (e.g. EngineWire): only listed tools, tokens from files into 0600 per-run config removed after, calls logged as external. Verified with a stand-in server through Claude haiku and Codex: allowed tool works, setting off hides it, an unlisted tool stops the job and never reaches the server. Not yet run against a live EngineWire editor.
+- 75 conformance cases; all nine tools pass through Claude Code 2.1.337 and Codex 0.176.0.
+
 ## 2026-12-12 (evening) — Full bash, search, find, edit
 
 - New tools: `bash` (any command line in a reflinked sandbox copy; created/changed/deleted files applied back through the write checks, each checkpointed and undoable; git-ignored output stays out; protected and hard-linked files hidden), `search_files`, `find_files`, `edit_file`. Deletion checkpoints in undo.

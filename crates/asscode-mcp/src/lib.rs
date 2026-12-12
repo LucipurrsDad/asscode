@@ -39,9 +39,11 @@ const WRITE_LIMIT: usize = 1024 * 1024;
 const LIST_LIMIT: usize = 500;
 const SEARCH_LIMIT: usize = 200;
 const SEARCH_FILE_LIMIT: u64 = 2 * 1024 * 1024;
-const WALK_LIMIT: usize = 200_000;
 const BASH_CHANGE_LIMIT: usize = 500;
 const BASH_FILE_LIMIT: usize = 16 * 1024 * 1024;
+const BIG_WALK_LIMIT: usize = 3_000_000;
+/// How long a bash call waits for the owner to answer "turn network on?".
+const NETWORK_QUESTION_WAIT: Duration = Duration::from_secs(90);
 
 /// Written by the provider runner for one job, read by `asscode _mcp CONFIG`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -284,107 +286,98 @@ impl AssCodeTools {
         walk_root(self.workspace())
     }
 
-    /// The bash tool's work: copy, run, compare, apply. Returns the report and whether the command succeeded.
+    /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders when
+    /// the workspace is an Unreal project without git.
+    fn sandbox_only(&self) -> Vec<globset::GlobMatcher> {
+        let ws = self.workspace();
+        let mut globs = self.state.profile.sandbox_only.clone();
+        if globs.is_empty() && !ws.join(".git").exists() && is_unreal_project(ws) {
+            globs = UNREAL_BUILD_GLOBS.iter().map(|glob| glob.to_string()).collect();
+        }
+        globs.iter().filter_map(|glob| compile_glob(glob).ok()).collect()
+    }
+
+    /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
+    /// whether the command succeeded.
     fn run_bash(&self, args: &BashArgs) -> std::result::Result<(String, bool), String> {
         if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
             return Err("give a command line of at most 64 KiB".into());
         }
         let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
         let ws = self.workspace().to_path_buf();
-        // Baseline of the real workspace: what each file held when the command started.
-        let baseline: std::collections::HashMap<String, String> = self
-            .walk()?
-            .into_iter()
-            .filter(|(relative, _)| !self.protected(Path::new(relative)))
-            .filter_map(|(relative, path)| Some((relative, changes::sha(&fs::read(path).ok()?))))
-            .collect();
-        // A private copy through the OS: reflinks on btrfs/XFS make it instant and free; elsewhere a real copy.
-        let scratch_base = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
-        let scratch = tempfile::Builder::new().prefix("bash.").tempdir_in(&scratch_base).map_err(|error| error.to_string())?;
-        let copy = scratch.path().join("ws");
-        fs::create_dir(&copy).map_err(|error| error.to_string())?;
-        let status = std::process::Command::new("/usr/bin/cp")
-            .args(["-a", "--reflink=auto", "--no-target-directory", "--"])
-            .arg(&ws)
-            .arg(&copy)
-            .env_clear()
-            .status()
-            .map_err(|error| format!("could not copy the workspace: {error}"))?;
-        if !status.success() {
-            return Err("could not copy the workspace for the sandbox".into());
+        let settings = asscode_store::settings::load(&self.state.store);
+        // One overlay per job: build output written by one call is still there for the next.
+        let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
+        let upper = job.join("bash-overlay/upper");
+        let work = job.join("bash-overlay/work");
+        for dir in [&upper, &work] {
+            fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         }
-        // Hard-linked files can share contents with protected files or files outside the workspace: left out.
-        let mut hidden_links = 0;
-        for (relative, path) in walk_root(&ws)? {
-            if fs::metadata(&path).is_ok_and(|meta| meta.nlink() > 1) {
-                fs::remove_file(copy.join(&relative)).map_err(|error| format!("could not hide a hard-linked file: {error}"))?;
-                hidden_links += 1;
-            }
-        }
+        // Hidden in the sandbox: protected paths, and every file with more than one hard link (it may share its
+        // contents with a protected file or a file outside the workspace).
+        let mut hidden_dirs = Vec::new();
+        let mut hidden_files = Vec::new();
         let mut hidden_protected = Vec::new();
         for protected in &self.state.profile.protected {
-            let relative = protected.strip_prefix(&ws).unwrap_or(protected);
-            let hidden = copy.join(relative);
-            if hidden.starts_with(&copy) && fs::symlink_metadata(&hidden).is_ok() {
+            let relative = protected.strip_prefix(&ws).unwrap_or(protected).to_path_buf();
+            if let Ok(meta) = fs::symlink_metadata(ws.join(&relative)) {
                 hidden_protected.push(relative.display().to_string());
-                let removed = if hidden.is_dir() { fs::remove_dir_all(&hidden) } else { fs::remove_file(&hidden) };
-                removed.map_err(|error| format!("could not hide a protected path from the sandbox: {error}"))?;
+                if meta.is_dir() { hidden_dirs.push(relative) } else { hidden_files.push(relative) }
             }
         }
-        let output = asscode_sandbox::run_shell(&copy, &args.command, timeout).map_err(|error| format!("the sandbox refused to run it: {error}"))?;
-        // Compare the copy with the baseline.
-        let after: std::collections::HashMap<String, PathBuf> = walk_root(&copy)?.into_iter().collect();
-        let mut candidates: Vec<(String, Option<PathBuf>)> = Vec::new();
-        for (relative, path) in &after {
-            if self.protected(Path::new(relative)) {
-                candidates.push((relative.clone(), Some(path.clone())));
-                continue;
-            }
-            let Ok(bytes) = fs::read(path) else { continue };
-            if baseline.get(relative) != Some(&changes::sha(&bytes)) {
-                candidates.push((relative.clone(), Some(path.clone())));
-            }
-        }
-        for relative in baseline.keys() {
-            if !after.contains_key(relative) {
-                candidates.push((relative.clone(), None));
-            }
-        }
-        candidates.sort();
-        let ignored = self.git_ignored(candidates.iter().map(|(relative, _)| relative.as_str()));
+        let linked = linked_files(&ws)?;
+        let hidden_links = linked.len();
+        hidden_files.extend(linked);
+        let started = SystemTime::now();
+        let output = asscode_sandbox::run_shell(
+            &asscode_sandbox::Overlay {
+                lower: &ws,
+                upper: &upper,
+                work: &work,
+                hidden_dirs: &hidden_dirs,
+                hidden_files: &hidden_files,
+                read_only: &self.state.profile.read_only,
+                network: settings.network,
+            },
+            &args.command,
+            timeout,
+        )
+        .map_err(|error| format!("the sandbox refused to run it: {error}"))?;
+        let changes = overlay_changes(&upper, &ws);
+        let sandbox_only = self.sandbox_only();
+        let ignored = self.git_ignored(changes.iter().map(|change| change.path.as_str()));
         let mut applied = Vec::new();
         let mut skipped = Vec::new();
         let mut held_back = 0usize;
-        for (relative, source) in candidates {
-            if ignored.contains(&relative) {
-                held_back += 1;
+        for change in &changes {
+            if ignored.contains(&change.path) || sandbox_only.iter().any(|glob| glob.is_match(&change.path)) {
+                held_back += 1; // stays in the overlay for the rest of the job
                 continue;
             }
-            if applied.len() + skipped.len() >= BASH_CHANGE_LIMIT {
-                skipped.push(format!("{relative}: not applied, more than {BASH_CHANGE_LIMIT} changed files in one command"));
-                continue;
-            }
-            // Leave anything the owner (or another tool) changed while the command ran.
-            let now = fs::read(ws.join(&relative)).ok().map(|bytes| changes::sha(&bytes));
-            if now.as_ref() != baseline.get(&relative) {
-                skipped.push(format!("{relative}: not applied, the workspace copy changed while the command ran"));
-                continue;
-            }
-            let result = match source {
-                Some(path) => fs::read(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| self.store_checked_up_to(&relative, |_| Ok(bytes), BASH_FILE_LIMIT))
-                    .map(|(_, bytes, seq)| format!("{} {relative} ({bytes} bytes, checkpoint {seq})", if now.is_some() { "M" } else { "A" })),
-                None => self.delete_checked(&relative).map(|seq| format!("D {relative} (checkpoint {seq})")),
+            let outcome = if applied.len() + skipped.len() >= BASH_CHANGE_LIMIT {
+                Err(format!("more than {BASH_CHANGE_LIMIT} changed files in one command"))
+            } else if fs::symlink_metadata(ws.join(&change.path)).and_then(|meta| meta.modified()).is_ok_and(|modified| modified > started) {
+                Err("the workspace copy changed while the command ran".into())
+            } else {
+                match &change.source {
+                    Some(source) => fs::read(source)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| self.store_checked_up_to(&change.path, |_| Ok(bytes), BASH_FILE_LIMIT))
+                        .map(|(_, bytes, seq)| format!("{} {} ({bytes} bytes, checkpoint {seq})", if change.existed { "M" } else { "A" }, change.path)),
+                    None => self.delete_checked(&change.path).map(|seq| format!("D {} (checkpoint {seq})", change.path)),
+                }
             };
-            match result {
+            match outcome {
                 Ok(line) => applied.push(line),
-                Err(reason) => skipped.push(format!("{relative}: not applied, {reason}")),
+                Err(reason) => skipped.push(format!("{}: not applied, {reason}", change.path)),
             }
+            // Applied or not, the sandbox goes back to showing the real workspace for this path.
+            forget(&upper, &change.path);
         }
-        // Symlinks, devices and the like are never copied back.
-        let odd = walk_odd(&copy);
+        clean_overlay(&upper, &changes, &ignored, &sandbox_only);
+        let odd = walk_odd(&upper);
         let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
+        let success = !output.timed_out && output.code == Some(0);
         let mut text = format!(
             "exit status {code}{}\n--- stdout ---\n{}\n--- stderr ---\n{}{}\n",
             if output.timed_out { " (timed out)" } else { "" },
@@ -411,12 +404,34 @@ impl AssCodeTools {
             text.push_str(&format!("({hidden_links} hard-linked file(s) were not visible in the sandbox)\n"));
         }
         if held_back > 0 {
-            text.push_str(&format!("({held_back} git-ignored file(s), such as build output, stayed in the sandbox)\n"));
+            text.push_str(&format!("({held_back} build-output file(s) stayed in the sandbox for later commands in this job)\n"));
         }
         if !odd.is_empty() {
             text.push_str(&format!("(not copied back: {} symlink(s) or special file(s): {})\n", odd.len(), odd.join(", ")));
         }
-        Ok((text, !output.timed_out && output.code == Some(0)))
+        if !settings.network && !success && needs_network(&output.stdout, &output.stderr) {
+            // Ask the owner (the desktop shows the question) and wait a little for the answer.
+            let store = &self.state.store;
+            let answer = asscode_store::settings::request(store, "network", &args.command).ok().map(|id| {
+                let asked = std::time::Instant::now();
+                while asked.elapsed() < NETWORK_QUESTION_WAIT && asscode_store::settings::is_pending(store, &id) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                asscode_store::settings::load(store).network
+            });
+            text.push_str(match answer {
+                Some(true) => {
+                    "NETWORK WAS OFF: this command seems to need network access. The owner has now switched network \
+                     on: run the command again.\n"
+                }
+                _ => {
+                    "NETWORK IS OFF: this command seems to need network access, which the owner has switched off in \
+                     AssCode's settings. AssCode asked the owner whether to turn it on and it is still off. Do not work \
+                     around it; report that this step needs network.\n"
+                }
+            });
+        }
+        Ok((text, success))
     }
 
     /// Paths the real workspace's git would ignore. Runs against the owner's repository, never the sandbox copy
@@ -473,6 +488,186 @@ impl AssCodeTools {
     }
 }
 
+/// File types that are never text (engine assets, media, archives, objects): skipped by search.
+fn is_binary_name(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "uasset" | "umap" | "ubulk" | "uexp" | "uptnl" | "upk" | "pak" | "utoc" | "ucas" | "ddc" | "png" | "jpg" | "jpeg"
+            | "tga" | "exr" | "hdr" | "dds" | "psd" | "wav" | "ogg" | "mp3" | "flac" | "mp4" | "mov" | "fbx" | "obj"
+            | "glb" | "gltf" | "blend" | "abc" | "usd" | "usdc" | "zip" | "7z" | "gz" | "xz" | "zst" | "tar" | "so" | "a"
+            | "o" | "dll" | "exe" | "pdb" | "lib" | "dylib" | "bin" | "ttf" | "otf" | "woff" | "woff2" | "sqlite" | "db"
+    )
+}
+
+/// Unreal build folders, kept in the bash sandbox for an Unreal project without git.
+const UNREAL_BUILD_GLOBS: [&str; 6] = [
+    "Binaries/**", "Intermediate/**", "Saved/**", "DerivedDataCache/**", "Plugins/**/Binaries/**", "Plugins/**/Intermediate/**",
+];
+
+fn is_unreal_project(ws: &Path) -> bool {
+    fs::read_dir(ws).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "uproject"))
+}
+
+/// Network failures as common tools report them.
+fn needs_network(stdout: &str, stderr: &str) -> bool {
+    let text = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    [
+        "could not resolve host", "temporary failure in name resolution", "name or service not known", "network is unreachable",
+        "failed to connect", "connection refused", "could not connect", "unable to access", "getaddrinfo", "no route to host",
+        "failed to lookup address", "dns error", "network unreachable", "operation not permitted (os error 1)", "socket: operation not permitted",
+        "failed to download", "error sending request", "network error",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// Files under `root` with more than one hard link (stat only, no reads), relative paths.
+fn linked_files(root: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > BIG_WALK_LIMIT {
+                return Err(format!("the workspace has more than {BIG_WALK_LIMIT} entries"));
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && entry.metadata().is_ok_and(|meta| meta.nlink() > 1) {
+                if let Ok(relative) = entry.path().strip_prefix(root) {
+                    found.push(relative.to_path_buf());
+                }
+                if found.len() > 4000 {
+                    return Err("the workspace has more than 4000 hard-linked files; bash cannot hide them all".into());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// One change the command made, read from the overlay's upper layer.
+struct OverlayChange {
+    path: String,
+    /// The new contents (in the upper layer); None = deleted.
+    source: Option<PathBuf>,
+    existed: bool,
+}
+
+fn is_whiteout(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    meta.file_type().is_char_device() && meta.rdev() == 0
+}
+
+fn is_opaque(dir: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return false };
+    let mut value = [0u8; 4];
+    for name in [c"user.overlay.opaque", c"trusted.overlay.opaque"] {
+        let read = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        if read > 0 && value[0] == b'y' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Created, changed and deleted files in the upper layer, compared with the real workspace (`lower`).
+fn overlay_changes(upper: &Path, lower: &Path) -> Vec<OverlayChange> {
+    let mut changes = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative_dir) = pending.pop() {
+        let dir = upper.join(&relative_dir);
+        if !relative_dir.as_os_str().is_empty() && is_opaque(&dir) {
+            // The folder was replaced: whatever the real one had and the new one lacks was deleted.
+            if let Ok(files) = walk_root(&lower.join(&relative_dir)) {
+                for (inner, _) in files {
+                    let relative = relative_dir.join(&inner);
+                    if fs::symlink_metadata(upper.join(&relative)).is_err() {
+                        changes.push(OverlayChange { path: relative.display().to_string(), source: None, existed: true });
+                    }
+                }
+            }
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let relative = relative_dir.join(entry.file_name());
+            let Ok(meta) = entry.metadata() else { continue };
+            let real = lower.join(&relative);
+            if relative.starts_with(".git") {
+                continue;
+            }
+            if is_whiteout(&meta) {
+                match fs::symlink_metadata(&real) {
+                    Ok(real_meta) if real_meta.is_dir() => {
+                        for (inner, _) in walk_root(&real).unwrap_or_default() {
+                            changes.push(OverlayChange { path: relative.join(inner).display().to_string(), source: None, existed: true });
+                        }
+                    }
+                    Ok(_) => changes.push(OverlayChange { path: relative.display().to_string(), source: None, existed: true }),
+                    Err(_) => {}
+                }
+            } else if meta.is_dir() {
+                pending.push(relative);
+            } else if meta.is_file() {
+                let existed = fs::symlink_metadata(&real).is_ok_and(|real_meta| real_meta.is_file());
+                // A copy-up without a content change (chmod, touch) is not a change.
+                if existed && fs::read(&real).ok() == fs::read(entry.path()).ok() {
+                    continue;
+                }
+                changes.push(OverlayChange { path: relative.display().to_string(), source: Some(entry.path()), existed });
+            }
+        }
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes
+}
+
+/// Drop a path from the upper layer so the sandbox shows the real workspace there again.
+fn forget(upper: &Path, relative: &str) {
+    let path = upper.join(relative);
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// After applying: remove whiteouts and now-empty folders that would hide the real workspace, and clear the
+/// opaque mark of folders whose remaining contents are only kept build output.
+fn clean_overlay(upper: &Path, changes: &[OverlayChange], ignored: &std::collections::HashSet<String>, keep: &[globset::GlobMatcher]) {
+    let kept = |path: &str| ignored.contains(path) || keep.iter().any(|glob| glob.is_match(path));
+    let mut dirs = Vec::new();
+    let mut pending = vec![upper.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let relative = path.strip_prefix(upper).map(|p| p.display().to_string()).unwrap_or_default();
+            if meta.is_dir() {
+                dirs.push(path.clone());
+                pending.push(path);
+            } else if is_whiteout(&meta) && !kept(&relative) {
+                let _ = fs::remove_file(&path);
+            } else if !meta.is_file() {
+                let _ = fs::remove_file(&path); // symlinks and other special files never come back
+            }
+        }
+    }
+    let _ = changes;
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in dirs {
+        if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
+            unsafe {
+                libc::lremovexattr(path.as_ptr(), c"user.overlay.opaque".as_ptr());
+            }
+        }
+        let _ = fs::remove_dir(&dir); // only succeeds when empty
+    }
+}
+
 /// Symlinks and special files under `root` (relative paths), which bash results never copy back.
 fn walk_odd(root: &Path) -> Vec<String> {
     let mut odd = Vec::new();
@@ -508,8 +703,8 @@ fn walk_root(root: &Path) -> std::result::Result<Vec<(String, PathBuf)>, String>
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 visited += 1;
-                if visited > WALK_LIMIT {
-                    return Err(format!("the workspace has more than {WALK_LIMIT} entries; narrow it with a glob on a subfolder"));
+                if visited > BIG_WALK_LIMIT {
+                    return Err(format!("the workspace has more than {BIG_WALK_LIMIT} entries"));
                 }
                 let Ok(kind) = entry.file_type() else { continue };
                 let path = entry.path();
@@ -712,11 +907,15 @@ impl AssCodeTools {
                 .build()
                 .map_err(|error| format!("invalid regular expression: {error}"))?;
             let filter = args.glob.as_deref().map(compile_glob).transpose()?;
+            // Without an explicit glob, build output and binary assets are not searched.
+            let build = self.sandbox_only();
             let mut lines = Vec::new();
             let mut more = false;
             for (relative, path) in self.walk()? {
-                if filter.as_ref().is_some_and(|glob| !glob.is_match(&relative)) {
-                    continue;
+                match &filter {
+                    Some(glob) if !glob.is_match(&relative) => continue,
+                    None if build.iter().any(|glob| glob.is_match(&relative)) || is_binary_name(&relative) => continue,
+                    _ => {}
                 }
                 let Ok(meta) = fs::metadata(&path) else { continue };
                 if meta.len() > SEARCH_FILE_LIMIT || meta.nlink() > 1 {
@@ -889,6 +1088,25 @@ impl ServerHandler for AssCodeTools {
                  run_command returned its exit status.",
             )
     }
+}
+
+/// Remove a job's bash overlay (build output kept between its bash calls). The overlay's work folder can hold
+/// entries without permissions, so permissions are restored first. Checkpoints (`undo/`) are kept.
+pub fn remove_overlay(job: &Path) {
+    let base = job.join("bash-overlay");
+    if !base.exists() {
+        return;
+    }
+    let mut pending = vec![base.clone()];
+    while let Some(dir) = pending.pop() {
+        let _ = fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&base);
 }
 
 /// Where a job's checkpoints live: `undo/` next to its audit log.

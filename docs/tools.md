@@ -15,14 +15,58 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 | `search_files` | regex search with path:line results (200 cap), optional glob | follows symlinks; reads hard-linked or binary files |
 | `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected path, through a symlink, or a hard-linked file |
 | `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
-| `bash` | any command line, in a sandboxed copy of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network; home folder; protected or hard-linked files (hidden); symlinks back into the workspace; git-ignored build output back into the workspace; files changed meanwhile |
+| `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected or hard-linked files (hidden); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `list_commands` | lists the policy's registered commands | |
 | `run_command` | runs a registered command by name in the sandbox | runs an approval-required command before the owner allows it once |
 
-`bash` copies the workspace with the OS's `cp -a --reflink=auto` (instant on btrfs), runs `/usr/bin/bash -c` in
-bwrap (no network namespace route plus a seccomp socket filter, read-only `/usr`, private `/tmp`, no home, all
-capabilities dropped), then compares the copy with the workspace as it was when the command started. Git-ignored
-paths are decided by `git check-ignore` on the owner's real repository, never on the model's copy.
+`bash` runs `/usr/bin/bash -c` in bwrap over an overlay: the real workspace is the read-only lower layer and every
+write lands in the job's own upper layer, so nothing is copied up front (a 224 GB Unreal project costs nothing).
+No network (own namespace plus a seccomp socket filter), read-only `/usr`, private `/tmp`, no home, all
+capabilities dropped. Afterwards AssCode reads the upper layer (files, whiteouts, opaque folders) and applies each
+change through the `write_file` checks with a checkpoint. Build output stays in the job's overlay for the next
+bash call and never reaches the workspace: git-ignored paths (decided by `git check-ignore` on the owner's real
+repository, never the model's copy), the policy's `sandbox_only` globs, or for an Unreal project without git
+`Binaries/`, `Intermediate/`, `Saved/`, `DerivedDataCache/` (also in plugins). The overlay is removed when the job ends.
+
+### Settings (desktop: Settings page; all off by default)
+
+| Setting | On means |
+| --- | --- |
+| Network for bash commands | `--share-net` and sockets allowed; `listen()` stays blocked, so commands can connect out but never serve |
+| My own MCP servers | the policy's `[mcp_servers]` are given to the model, limited to the tools listed there |
+
+Settings live in `STORE/settings.json` and are read on every call, so a change applies to the next command, also in
+a running job. When network is off and a bash command fails the way network failures look (`Could not resolve
+host`, `socket: Operation not permitted`, ...), the call asks the owner: the desktop shows "A command needs network
+access" with the command; the call waits up to 90 s. Turned on, the model is told to run it again; declined or
+unanswered, the model is told to report that the step needs network and not to work around it.
+
+### Developers and Unreal
+
+Policy keys for build-heavy projects:
+
+```toml
+# Toolchains or an engine install the bash sandbox may read (read-only, same path).
+# Never /, your home folder, the workspace, or anything holding keys (~/.ssh, ~/.claude, ...).
+read_only = ["/opt/unreal-engine"]
+# Workspace globs whose changes stay in the sandbox (default: git-ignored paths; Unreal folders, see above).
+sandbox_only = ["build/**"]
+
+# The owner's own MCP server, for example EngineWire in the Unreal editor. Used only when the
+# "My own MCP servers" setting is on; only the listed tools are allowed.
+[mcp_servers.enginewire]
+url = "http://127.0.0.1:3000/mcp"     # https:// or loopback http:// only
+headers_from_files = { "X-MCP-Capability-Token" = "/home/you/Documents/Unreal Projects/MyGame/Saved/MCP/capability-token" }
+tools = ["unreal"]
+```
+
+Header values are read from their files at job start and written only into the run's private (0600) CLI config,
+which is removed when the run ends; they never appear in the policy, logs or the stream. Every call to an owner
+server is logged in `tools.jsonl` as `external` with its arguments. Those servers act outside AssCode's sandbox,
+so AssCode cannot undo what they do; the model is told so. A call to a tool of that server that is not listed
+stops the job (verified with Claude: the server never received it; Codex is configured with `enabled_tools` and
+never sees the others). `search_files` without a glob skips build folders and binary assets (`.uasset`, `.umap`,
+images, archives, objects).
 
 Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the desktop task view).
 

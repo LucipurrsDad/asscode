@@ -72,6 +72,7 @@ struct Settings {
 pub const PAGE_QUEUE: i32 = 0;
 pub const PAGE_REVIEW: i32 = 5;
 pub const PAGE_HISTORY: i32 = 6;
+pub const PAGE_SETTINGS: i32 = 7;
 
 pub fn is_task_page(page: i32) -> bool {
     matches!(page, PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY)
@@ -543,6 +544,7 @@ impl Backend {
                 }
             }
             4 => view.title = "Appearance".into(),
+            PAGE_SETTINGS => view.title = "Settings".into(),
             _ => bail!("unrecognized desktop view"),
         }
         Ok(view)

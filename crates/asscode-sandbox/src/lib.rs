@@ -181,15 +181,32 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
     })
 }
 
-/// A shell command over a writable private copy of the workspace (`root`, bound at /workspace). Same isolation as
-/// `run`: no network (its own namespace plus a seccomp filter on sockets), read-only /usr, private /tmp, no home,
-/// all capabilities dropped, its own PID namespace torn down with it. The caller decides what of the copy, if
-/// anything, goes back to the real workspace.
-pub fn run_shell(root: &Path, script: &str, timeout: Duration) -> Result<Output> {
-    ensure!(root.is_absolute() && root.is_dir(), "shell root must be an existing absolute folder");
+/// The workspace as an overlay for a shell command: `lower` (the real workspace) read-only underneath, writes in
+/// `upper` (a folder the caller inspects afterwards), `work` the overlay's scratch folder on the same filesystem.
+pub struct Overlay<'a> {
+    pub lower: &'a Path,
+    pub upper: &'a Path,
+    pub work: &'a Path,
+    /// Workspace-relative folders and files hidden in the sandbox (protected paths, hard-linked files).
+    pub hidden_dirs: &'a [PathBuf],
+    pub hidden_files: &'a [PathBuf],
+    /// Absolute host paths visible read-only at the same place (toolchains, an engine install).
+    pub read_only: &'a [PathBuf],
+    /// The owner switched network access on in AssCode's settings: share the host network and allow sockets.
+    pub network: bool,
+}
+
+/// A shell command over the workspace overlay. Same isolation as `run`: no network (its own namespace plus a
+/// seccomp filter on sockets), read-only /usr, private /tmp, no home, all capabilities dropped, its own PID namespace
+/// torn down with it. The real workspace is never written: every change lands in `upper`.
+pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Result<Output> {
+    for path in [overlay.lower, overlay.upper, overlay.work] {
+        ensure!(path.is_absolute() && path.is_dir(), "overlay folders must exist and be absolute");
+    }
     ensure!(script.len() <= 64 * 1024 && !script.contains('\0'), "command is too long or contains a NUL byte");
     ensure!((Duration::from_millis(50)..=Duration::from_secs(1800)).contains(&timeout), "sandbox timeout out of range");
-    let filter = filter()?;
+    ensure!(overlay.hidden_dirs.len() + overlay.hidden_files.len() <= 4096, "too many hidden paths");
+    let filter = if overlay.network { filter_allowing_network()? } else { filter()? };
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
@@ -199,16 +216,35 @@ pub fn run_shell(root: &Path, script: &str, timeout: Duration) -> Result<Output>
             "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/sbin",
-            "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
             "--ro-bind-try", "/etc/ssl", "/etc/ssl",
             "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
             "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--proc", "/proc", "--dev", "/dev",
             "--size", "268435456", "--tmpfs", "/tmp",
-        ])
-        .arg("--bind")
-        .arg(root)
-        .arg("/workspace")
+        ]);
+    if overlay.network {
+        command.args([
+            "--share-net",
+            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
+            "--ro-bind-try", "/etc/hosts", "/etc/hosts",
+            "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf",
+            "--ro-bind-try", "/etc/gai.conf", "/etc/gai.conf",
+        ]);
+    }
+    for path in overlay.read_only {
+        ensure!(path.is_absolute(), "read-only paths must be absolute");
+        command.arg("--ro-bind-try").arg(path).arg(path);
+    }
+    command.arg("--overlay-src").arg(overlay.lower).arg("--overlay").arg(overlay.upper).arg(overlay.work).arg("/workspace");
+    for dir in overlay.hidden_dirs {
+        ensure!(dir.is_relative() && dir.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
+        command.arg("--tmpfs").arg(Path::new("/workspace").join(dir));
+    }
+    for file in overlay.hidden_files {
+        ensure!(file.is_relative() && file.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
+        command.arg("--ro-bind").arg("/dev/null").arg(Path::new("/workspace").join(file));
+    }
+    command
         .args([
             "--chdir", "/workspace",
             "--setenv", "HOME", "/tmp",
@@ -319,6 +355,15 @@ fn memfd(name: &str, bytes: &[u8]) -> Result<File> {
 }
 
 fn filter() -> Result<File> {
+    build_filter(true)
+}
+
+/// The same filter without the socket rules, for commands the owner allowed onto the network.
+fn filter_allowing_network() -> Result<File> {
+    build_filter(false)
+}
+
+fn build_filter(deny_network: bool) -> Result<File> {
     // seccomp_data starts with syscall number at byte 0 and audit arch at byte 4.
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -350,11 +395,10 @@ fn filter() -> Result<File> {
         instruction(JUMP_BITS_SET, 0, 1, 0x4000_0000);
         instruction(RETURN, 0, 0, KILL);
     }
-    for number in [
-        libc::SYS_socket,
-        libc::SYS_bind,
+    // listen() stays blocked even with network on: commands may connect out, never serve.
+    let network = [libc::SYS_socket, libc::SYS_bind, libc::SYS_connect];
+    for number in network.into_iter().filter(|_| deny_network).chain([
         libc::SYS_listen,
-        libc::SYS_connect,
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
@@ -363,7 +407,7 @@ fn filter() -> Result<File> {
         libc::SYS_process_vm_writev,
         libc::SYS_open_by_handle_at,
         libc::SYS_bpf,
-    ] {
+    ]) {
         instruction(JUMP_EQUAL, 0, 1, number as u32);
         instruction(RETURN, 0, 0, DENY);
     }

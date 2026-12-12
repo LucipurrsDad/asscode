@@ -1,6 +1,6 @@
 use crate::{
     APP_ID,
-    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_REVIEW, Row, View, is_task_page},
+    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
     glass,
     theme::{self, Appearance, MATERIALS},
 };
@@ -273,6 +273,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (2, "Approvals"),
         (3, "Policy"),
         (4, "Appearance"),
+        (PAGE_SETTINGS, "Settings"),
     ] {
         let item = gtk::ToggleButton::with_label(name);
         item.set_widget_name(&format!("nav-{page}"));
@@ -316,6 +317,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     heading_line.append(&queue_brief);
     content.append(&heading_line);
     let summary = label("", "muted");
+    summary.set_widget_name("page-summary");
     content.append(&summary);
     let notice = label("Ready.", "muted");
     notice.set_widget_name("notice");
@@ -595,7 +597,117 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         show_notice(&preview_notice, result);
     });
 
+    // Settings: everything off until the owner switches it on; read again whenever the page is shown.
+    let settings_view = vertical(10);
+    margins(&settings_view, 17);
+    settings_view.add_css_class("material-card");
+    stack.add_named(&settings_view, Some("settings"));
+    settings_view.append(&label("Settings", "detail-title"));
+    settings_view.append(&label("Everything here starts switched off. A change applies to the next tool call, also in running jobs.", "muted"));
+    let toggles: Vec<(gtk::CheckButton, &str)> = [
+        ("network", "Network for bash commands",
+         "Lets a model's bash commands reach the internet, for example to download packages (cargo fetch, pip, npm, git clone). \
+          Outgoing only: they can never open a server. While it is off, AssCode asks you when a command needs it."),
+        ("external_mcp", "My own MCP servers (for example Unreal EngineWire)",
+         "Gives the model the MCP servers listed under [mcp_servers] in the open policy, limited to the tools listed there. \
+          They act outside AssCode's sandbox (for example in the Unreal editor), so AssCode cannot undo what they do."),
+    ]
+    .into_iter()
+    .map(|(key, title, detail)| {
+        let row = vertical(2);
+        let switch = gtk::CheckButton::with_label(title);
+        switch.set_widget_name(&format!("setting-{key}"));
+        let explanation = label(detail, "muted");
+        explanation.set_wrap(true);
+        explanation.set_margin_start(28);
+        row.append(&switch);
+        row.append(&explanation);
+        row.set_margin_top(6);
+        settings_view.append(&row);
+        (switch, key)
+    })
+    .collect();
+    let loading_settings = Rc::new(Cell::new(false));
+    let show_settings = {
+        let toggles = toggles.clone();
+        let store = store.clone();
+        let loading = Rc::clone(&loading_settings);
+        move || {
+            let current = asscode_store::settings::load(&store);
+            loading.set(true);
+            for (switch, key) in &toggles {
+                switch.set_active(match *key { "network" => current.network, _ => current.external_mcp });
+            }
+            loading.set(false);
+        }
+    };
+    show_settings();
+    for (switch, key) in toggles.iter().cloned() {
+        let store = store.clone();
+        let notice = notice.clone();
+        let loading = Rc::clone(&loading_settings);
+        switch.connect_active_notify(move |switch| {
+            if loading.get() {
+                return;
+            }
+            let mut current = asscode_store::settings::load(&store);
+            match key { "network" => current.network = switch.is_active(), _ => current.external_mcp = switch.is_active() }
+            show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));
+        });
+    }
+    // A tool call needed a setting that is off: ask the owner (one question at a time).
+    {
+        let store = store.clone();
+        let parent = win.clone();
+        let asking = Rc::new(Cell::new(false));
+        let show_settings = show_settings.clone();
+        let weak = win.downgrade();
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            if weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            if asking.get() {
+                return glib::ControlFlow::Continue;
+            }
+            let Some(request) = asscode_store::settings::pending(&store).into_iter().next() else {
+                return glib::ControlFlow::Continue;
+            };
+            if request.setting != "network" {
+                let _ = asscode_store::settings::answer(&store, &request.id);
+                return glib::ControlFlow::Continue;
+            }
+            asking.set(true);
+            let dialog = gtk::AlertDialog::builder()
+                .modal(true)
+                .message("A command needs network access")
+                .detail(format!(
+                    "A job's bash command seems to need the internet, and network is switched off:\n\n{}\n\nTurn network on \
+                     for bash commands? The job is waiting for your answer. You can switch it off again under Settings.",
+                    request.reason
+                ))
+                .buttons(["Keep it off", "Turn network on"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            let store = store.clone();
+            let asking = Rc::clone(&asking);
+            let show_settings = show_settings.clone();
+            dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+                if choice == Ok(1) {
+                    let mut current = asscode_store::settings::load(&store);
+                    current.network = true;
+                    let _ = asscode_store::settings::save(&store, &current);
+                    show_settings();
+                }
+                let _ = asscode_store::settings::answer(&store, &request.id);
+                asking.set(false);
+            });
+            glib::ControlFlow::Continue
+        });
+    }
+
     for (item, &page) in nav.iter().zip(&nav_pages) {
+        let show_settings = show_settings.clone();
         let page = page as usize;
         let controls = Rc::clone(&controls);
         let send = send.clone();
@@ -609,7 +721,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 controls.borrow_mut().page = page as i32;
                 heading.set_text(&name);
                 reason.set_text("");
-                stack.set_visible_child_name(if page == 4 { "appearance" } else { "browser" });
+                stack.set_visible_child_name(match page as i32 {
+                    4 => "appearance",
+                    PAGE_SETTINGS => "settings",
+                    _ => "browser",
+                });
+                if page as i32 == PAGE_SETTINGS {
+                    show_settings();
+                }
                 let _ = send.send(Request::Navigate(page as i32));
             }
         });
@@ -1089,8 +1208,8 @@ fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
 }
 
 fn capture_view(
-    window: &gtk::ApplicationWindow,
-    shell: &gtk::Box,
+    window: &impl IsA<gtk::Native>,
+    shell: &impl IsA<gtk::Widget>,
     path: &std::path::Path,
 ) -> Result<()> {
     let paint = gtk::WidgetPaintable::new(Some(shell));
@@ -1235,6 +1354,7 @@ impl Widgets {
             1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
             2 => "Allow or deny the exact sandbox command.".into(),
             3 => "Read-only operator policy.".into(),
+            PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),
         };
         self.heading.set_text(&heading);

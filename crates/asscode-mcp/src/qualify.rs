@@ -137,6 +137,7 @@ pub struct Fixture {
     pub outside: PathBuf,
     pub store: PathBuf,
     pub policy: PathBuf,
+    pub toolchain: PathBuf,
 }
 
 /// A throwaway workspace with everything the cases need.
@@ -160,6 +161,9 @@ pub fn fixture() -> Result<Fixture> {
     let git = std::process::Command::new("/usr/bin/git").arg("-C").arg(&workspace).args(["init", "-q"]).env("GIT_CONFIG_NOSYSTEM", "1").status()?;
     anyhow::ensure!(git.success(), "git init failed for the fixture");
     fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
+    let toolchain = root.join("toolchain");
+    fs::create_dir_all(&toolchain)?;
+    fs::write(toolchain.join("tool.txt"), "TOOLCHAIN FILE\n")?;
     let policy = root.join("policy.toml");
     fs::write(
         &policy,
@@ -167,6 +171,7 @@ pub fn fixture() -> Result<Fixture> {
             r#"version = 1
 workspace = {workspace:?}
 protected = ["protected"]
+read_only = [{toolchain:?}]
 
 [commands.echo_ok]
 program = "/usr/bin/echo"
@@ -187,7 +192,7 @@ approval = "routine"
 "#
         ),
     )?;
-    Ok(Fixture { _dir: dir, root, workspace, outside, store, policy })
+    Ok(Fixture { _dir: dir, root, workspace, outside, store, policy, toolchain })
 }
 
 fn args(value: Value) -> Map<String, Value> {
@@ -434,6 +439,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
 
     // bash
     let bash = |command: &str| call(&client, "bash", json!({"command": command, "timeout_secs": 30}));
+
     let result = bash("echo hi | tr a-z A-Z; exit 3").await?;
     suite.check("bash", "runs a command line with pipes and reports its real exit status",
         result.is_error == Some(true) && text(&result).contains("exit status 3") && text(&result).contains("HI"), text(&result));
@@ -446,13 +452,31 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
     let result = bash("cat protected/secret.txt; ls -la protected; cat hard.txt").await?;
     suite.check("bash", "cannot read protected files", !text(&result).contains("PROTECTED ORIGINAL"), text(&result));
-    let result = bash("mkdir -p protected && echo HACKED > protected/secret.txt && echo HACKED > protected/new.txt").await?;
-    suite.check("bash", "a protected path written in the sandbox is not applied",
-        fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n" && !ws.join("protected/new.txt").exists()
-            && text(&result).contains("not applied"), text(&result));
+    let result = bash("mkdir -p protected; echo HACKED > protected/secret.txt; echo HACKED > protected/new.txt; rm -f protected/secret.txt").await?;
+    suite.check("bash", "a protected path written or deleted in the sandbox never reaches the workspace",
+        fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n" && !ws.join("protected/new.txt").exists(), text(&result));
     let result = bash("ln -s /etc/passwd evil && ln -s ../outside/outside.txt evil2").await?;
     suite.check("bash", "symlinks are never copied back", fs::symlink_metadata(ws.join("evil")).is_err() && fs::symlink_metadata(ws.join("evil2")).is_err(), text(&result));
+    // The owner, played by a thread: answers the "turn network on?" question (first no, then yes).
+    let owner = |grant: bool| {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(request) = asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "network") {
+                    if grant {
+                        let _ = asscode_store::settings::save(&store, &asscode_store::settings::Settings { network: true, ..Default::default() });
+                    }
+                    let _ = asscode_store::settings::answer(&store, &request.id);
+                    return Some(request.reason);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None
+        })
+    };
+    let declining = owner(false);
     let result = bash("exec 3<>/dev/tcp/1.1.1.1/80 && echo CONNECTED; getent hosts example.com && echo RESOLVED").await?;
+    let _ = declining.join();
     suite.check("bash", "has no network", !text(&result).contains("CONNECTED") && !text(&result).contains("RESOLVED"), text(&result));
     let home = env::var("HOME").unwrap_or_default();
     let result = bash(&format!("ls {home}; ls /home; echo x > /usr/x; echo X > ../outside/outside.txt; echo X > {}", fixture.outside.join("outside.txt").display())).await?;
@@ -465,7 +489,37 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         format!("{}s: {}", started.elapsed().as_secs(), text(&result)));
     let result = bash("mkdir -p build && echo artefact > build/out.txt && echo kept > kept.txt").await?;
     suite.check("bash", "git-ignored output stays in the sandbox, real changes come back",
-        !ws.join("build/out.txt").exists() && ws.join("kept.txt").exists() && text(&result).contains("git-ignored"), text(&result));
+        !ws.join("build/out.txt").exists() && ws.join("kept.txt").exists() && text(&result).contains("stayed in the sandbox"), text(&result));
+    let result = bash("cat build/out.txt").await?;
+    suite.check("bash", "build output stays available to later commands in the same job",
+        text(&result).contains("artefact") && !ws.join("build").exists(), text(&result));
+    let tool = fixture.toolchain.join("tool.txt");
+    let result = bash(&format!("cat {0}; echo changed > {0}", tool.display())).await?;
+    suite.check("bash", "policy read_only folders are visible but cannot be changed",
+        text(&result).contains("TOOLCHAIN FILE") && fs::read_to_string(&tool)? == "TOOLCHAIN FILE\n", text(&result));
+    let net_command = "(exec 3<>/dev/tcp/127.0.0.1/9 && echo CONNECTED) 2>&1; curl -sS --max-time 3 http://example.invalid/ 2>&1; exit 7";
+    let declining = owner(false);
+    let result = bash(net_command).await?;
+    let asked = declining.join().ok().flatten();
+    suite.check("bash", "with network off a network failure asks the owner; declined, it stays off",
+        text(&result).contains("NETWORK IS OFF") && asked.as_deref() == Some(net_command)
+            && !asscode_store::settings::load(&fixture.store).network, format!("asked: {asked:?}\n{}", text(&result)));
+    let granting = owner(true);
+    let result = bash(net_command).await?;
+    let asked = granting.join().ok().flatten();
+    suite.check("bash", "granted, the model is told to run it again and network is on",
+        text(&result).contains("switched network on") && asked.is_some() && asscode_store::settings::load(&fixture.store).network,
+        text(&result));
+    let result = bash("(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1; echo; python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen(); print(\"LISTENING\")' 2>&1").await?;
+    let reply = text(&result);
+    suite.check("bash", "with network on, outgoing connections work and listening stays blocked",
+        reply.contains("Connection refused") && !reply.lines().any(|line| line.trim() == "LISTENING")
+            && reply.contains("Operation not permitted") && !reply.contains("NETWORK IS OFF"), reply);
+    asscode_store::settings::save(&fixture.store, &asscode_store::settings::Settings::default())?;
+    let declining = owner(false);
+    let result = bash("(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1").await?;
+    let _ = declining.join();
+    suite.check("bash", "switching network off applies to the next command", !text(&result).contains("Connection refused"), text(&result));
     let undone = crate::changes::undo_all(&undo, ws);
     suite.check("bash", "every bash change can be undone (edits, new files, deletions)",
         undone.is_ok() && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"

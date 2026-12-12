@@ -19,3 +19,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (later):** diff view and undo for model writes (checkpoint-or-refuse, conflict-safe undo), and the CLI gate now proves every tool through every CLI version. Resume: Ollama tool loop, AUR packaging.
 
 **2026-12-12 (evening):** full bash (sandboxed copy, changes applied back with checkpoints), search_files, find_files, edit_file; hard-link leak fixed; 69 cases, all nine tools through both CLIs. Resume: Ollama tool loop.
+
+**2026-12-12 (night):** Settings page (network, own MCP servers; all off), network question dialog, overlay bash, read_only/sandbox_only, [mcp_servers] passthrough verified with a stand-in server via both CLIs. Resume: try EngineWire live when an editor is up; Ollama tool loop.

@@ -80,8 +80,11 @@ See [provider setup](docs/providers.md) for admission (quota checks) and
 
 With **Let it use AssCode tools** ticked, the model works in the workspace of the policy you opened: read, find,
 search, write and edit files (never protected paths), run any bash command line in a sandboxed copy of the
-workspace (no network; its file changes come back for review), and run the policy's registered commands; commands
-marked approval-required wait for you on the Approvals page. Every file change is shown as a diff and can be undone. The CLIs' own tools stay off. Nothing is offered until it
+workspace (its file changes come back for review), and run the policy's registered commands; commands
+marked approval-required wait for you on the Approvals page. Every file change is shown as a diff and can be undone.
+The **Settings** page (everything off by default) lets bash use the network, and lets the model use your own MCP
+servers from the policy, for example an Unreal editor's EngineWire; when a command needs network while it is off,
+AssCode asks you. The CLIs' own tools stay off. Nothing is offered until it
 has passed `asscode qualify` for this exact build and this exact CLI version; after updating `claude` or `codex`,
 run `asscode qualify` again. Details: [docs/tools.md](docs/tools.md).
 

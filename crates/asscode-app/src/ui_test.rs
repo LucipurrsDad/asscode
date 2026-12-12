@@ -198,6 +198,42 @@ fn desktop_commits_real_operator_actions() {
         let path = PathBuf::from(path);
         wait_for(|| capture_view(&window, &child, &path).is_ok());
     }
+    // Settings: all off at first; a switch saves at once; a tool's question shows a dialog, and dismissing it
+    // answers "no" without changing anything.
+    material.set_selected(0);
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    let network = widget::<gtk::CheckButton>(&root, "setting-network");
+    let external = widget::<gtk::CheckButton>(&root, "setting-external_mcp");
+    assert!(!network.is_active() && !external.is_active());
+    assert_eq!(asscode_store::settings::load(&store), asscode_store::settings::Settings::default());
+    network.set_active(true);
+    assert!(asscode_store::settings::load(&store).network);
+    let heading_line = || widget::<gtk::Label>(&root, "page-summary").text().contains("All off by default");
+    wait_for(heading_line);
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SETTINGS") {
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &child, &path).is_ok());
+    }
+    network.set_active(false);
+    assert!(!asscode_store::settings::load(&store).network);
+    let before = gtk::Window::list_toplevels().len();
+    asscode_store::settings::request(&store, "network", "cargo fetch").unwrap();
+    wait_for(|| gtk::Window::list_toplevels().len() > before);
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        .find(|candidate| candidate != &window.clone().downcast::<gtk::Window>().unwrap() && candidate.is_visible())
+        .expect("the question dialog");
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_QUESTION") {
+        let dialog_child = dialog.child().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| dialog_child.width() > 0 && capture_view(&dialog, &dialog_child, &path).is_ok());
+    }
+    dialog.close();
+    wait_for(|| asscode_store::settings::pending(&store).is_empty());
+    assert!(!asscode_store::settings::load(&store).network);
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());
 }

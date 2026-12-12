@@ -14,3 +14,5 @@
 - **Queue from a handoff:** a brief becomes a provider job linked to its ledger entry, prompted as a planning request until the sandboxed agent loop exists (owner choice "plan now, real work next", 2026-12-12).
 - **Tool layer:** standard MCP over stdio only (no listener), official `rmcp` SDK. Tools are qualified per binary hash by a conformance suite and per CLI version by a built-in-tools probe before they reach production; every run re-checks for built-in tools (owner requirement, 2026-12-12).
 - **Full bash (owner requirement, 2026-12-12):** the model may run any command line, inside the sandbox on a copy of the workspace; only file changes come back, through the same checks and checkpoints as write_file. No network inside. Files with more than one hard link are never read or copied.
+- **Settings, all off by default (owner, 2026-12-12):** network for bash and the owner's own MCP servers are toggles; a command that needs network while it is off asks the owner. Network on still blocks listen(): connect out, never serve.
+- **bash over an overlay, not a copy:** large projects (Unreal) cost nothing up front; build output stays in the job's overlay.

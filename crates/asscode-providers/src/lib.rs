@@ -244,6 +244,70 @@ pub struct Mcp {
     pub job_config: PathBuf,
     pub audit: PathBuf,
     pub tools: Vec<String>,
+    /// The owner's own MCP servers for this run (only when the setting is on).
+    pub externals: Vec<External>,
+}
+
+/// One of the owner's own MCP servers, resolved for a run (header values read from their files).
+#[derive(Clone, Debug, Default)]
+pub struct External {
+    pub name: String,
+    pub url: Option<String>,
+    pub command: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub tools: Vec<String>,
+}
+
+impl Mcp {
+    /// Model-facing tool names that are allowed in this run (Claude's naming).
+    pub fn allows(&self, name: &str) -> bool {
+        if let Some(tool) = name.strip_prefix("mcp__asscode__") {
+            return self.tools.iter().any(|allowed| allowed == tool);
+        }
+        self.externals.iter().any(|server| {
+            name.strip_prefix(&format!("mcp__{}__", server.name)).is_some_and(|tool| server.tools.iter().any(|allowed| allowed == tool))
+        })
+    }
+
+    fn external(&self, server: &str, tool: &str) -> bool {
+        self.externals.iter().any(|external| external.name == server && external.tools.iter().any(|allowed| allowed == tool))
+    }
+
+    /// Log a call to one of the owner's servers in the job's audit (arguments only, never headers).
+    fn log_external(&self, server: &str, tool: &str, arguments: &Value) {
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let arguments: String = arguments.to_string().chars().take(500).collect();
+        let line = json!({"time": time, "tool": format!("{server}.{tool}"), "args": arguments, "verdict": "external",
+            "detail": "owner's own MCP server (not sandboxed or qualified by AssCode)"});
+        if let Ok(mut file) = OpenOptions::new().append(true).open(&self.audit) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+/// The owner's own MCP servers from the policy, when the setting allows them.
+pub fn external_servers(access: &ToolAccess) -> std::result::Result<Vec<External>, Stop> {
+    if !asscode_store::settings::load(&access.store).external_mcp {
+        return Ok(vec![]);
+    }
+    let (profile, _) = asscode_policy::profile::Profile::load(&access.policy).map_err(Stop::Failed)?;
+    let mut servers = Vec::new();
+    for (name, server) in profile.mcp_servers {
+        let mut headers = std::collections::BTreeMap::new();
+        for (header, file) in &server.headers_from_files {
+            let value = fs::read_to_string(file).map_err(|_| {
+                Stop::Blocked(format!("the token file for your MCP server {name} ({}) cannot be read", file.display()))
+            })?;
+            let value = value.trim();
+            if value.is_empty() || value.len() > 4096 || value.contains(['\n', '\r']) {
+                return Err(Stop::Blocked(format!("the token file for your MCP server {name} is empty or malformed")));
+            }
+            headers.insert(header.clone(), value.to_owned());
+        }
+        servers.push(External { name, url: server.url, command: server.command, args: server.args, headers, tools: server.tools });
+    }
+    Ok(servers)
 }
 
 pub fn prepare_mcp(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>) -> std::result::Result<Mcp, Stop> {
@@ -278,7 +342,8 @@ pub fn prepare_mcp_for(access: &ToolAccess, dir: &Path, requested: Option<&[&str
         record: asscode_mcp::qualify::record_path(),
     };
     write_private(&job_config, &serde_json::to_vec(&config)?)?;
-    Ok(Mcp { exe, job_config, audit, tools })
+    let externals = external_servers(access)?;
+    Ok(Mcp { exe, job_config, audit, tools, externals })
 }
 
 /// What a CLI run showed besides its answer: the checks that keep built-in tools off.
@@ -348,17 +413,38 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
     let workdir = dir.join("workdir");
     fs::create_dir(&workdir)?;
-    let rules = if mcp.is_some() { TOOL_RULES } else { JOB_RULES };
+    let owner_tools = mcp.as_ref().map(|mcp| {
+        mcp.externals.iter().map(|server| format!("{} ({})", server.name, server.tools.join(", "))).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    let rules_owned = if mcp.is_none() {
+        JOB_RULES.to_owned()
+    } else if owner_tools.is_empty() {
+        TOOL_RULES.to_owned()
+    } else {
+        format!(
+            "{TOOL_RULES} You also have the owner's own MCP tools: {}. They act outside AssCode's sandbox (for example \
+             in the Unreal editor) and cannot be undone by AssCode: use them only as far as the task needs.",
+            owner_tools.join("; ")
+        )
+    };
+    let rules = rules_owned.as_str();
     let framed = format!("{rules}\n\n---\n\n{}", job.prompt);
+    struct Overlay<'a>(&'a Path);
+    impl Drop for Overlay<'_> {
+        fn drop(&mut self) {
+            asscode_mcp::remove_overlay(self.0);
+        }
+    }
+    let _overlay = Overlay(dir);
     let answer = match job.provider {
         Provider::Claude => {
             let observed = claude(&job.prompt, rules, model, &workdir, mcp.as_ref(), &mut stream)?;
-            enforce_builtins_off(&observed, Provider::Claude)?;
+            enforce_builtins_off(&observed, Provider::Claude, mcp.as_ref())?;
             observed.answer
         }
         Provider::OpenAi => {
             let observed = codex(&framed, model, &workdir, dir, mcp.as_ref(), &mut stream)?;
-            enforce_builtins_off(&observed, Provider::OpenAi)?;
+            enforce_builtins_off(&observed, Provider::OpenAi, mcp.as_ref())?;
             observed.answer
         }
         Provider::Ollama => {
@@ -435,9 +521,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Every run, not just the qualification: a built-in tool showing up means the CLI changed under us.
-fn enforce_builtins_off(observed: &Observed, provider: Provider) -> std::result::Result<(), Stop> {
+/// Tools of the owner's own MCP servers (only those the setting let into this run) are not built-in tools.
+fn enforce_builtins_off(observed: &Observed, provider: Provider, mcp: Option<&Mcp>) -> std::result::Result<(), Stop> {
+    let declared = |tool: &String| {
+        tool.starts_with("mcp__asscode__")
+            || mcp.is_some_and(|mcp| mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name))))
+    };
     if let Some(tools) = &observed.init_tools
-        && let Some(native) = tools.iter().find(|tool| !tool.starts_with("mcp__asscode__"))
+        && let Some(native) = tools.iter().find(|tool| !declared(tool))
     {
         return Err(Stop::Failed(anyhow::anyhow!(
             "{} offered its built-in tool {native:?} although AssCode switched built-in tools off; the CLI has \
@@ -483,15 +574,32 @@ pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mc
     let mcp_config = match mcp {
         Some(mcp) => {
             let path = mcp.job_config.with_file_name("claude-mcp.json");
-            let config = json!({"mcpServers": {"asscode": {"type": "stdio", "command": mcp.exe,
-                "args": ["_mcp", mcp.job_config]}}});
-            write_private(&path, &serde_json::to_vec(&config)?)?;
+            let mut servers = serde_json::Map::new();
+            servers.insert("asscode".into(), json!({"type": "stdio", "command": mcp.exe, "args": ["_mcp", mcp.job_config]}));
+            for external in &mcp.externals {
+                servers.insert(external.name.clone(), match &external.url {
+                    Some(url) => json!({"type": "http", "url": url, "headers": external.headers}),
+                    None => json!({"type": "stdio", "command": external.command, "args": external.args}),
+                });
+            }
+            // Holds header tokens: private, and removed as soon as the run ends.
+            write_private(&path, &serde_json::to_vec(&json!({"mcpServers": servers}))?)?;
             Some(path)
         }
         None => None,
     };
-    let tools = mcp.map(|mcp| mcp.tools.clone()).unwrap_or_default();
-    let args = claude_args(rules, model, mcp_config.as_deref(), &tools);
+    let _config_cleanup = mcp_config.clone().map(RemoveOnDrop);
+    let mut tools: Vec<String> = mcp.map(|mcp| mcp.tools.clone()).unwrap_or_default();
+    let externals: Vec<String> = mcp
+        .map(|mcp| mcp.externals.iter().flat_map(|server| server.tools.iter().map(move |tool| format!("mcp__{}__{tool}", server.name))).collect())
+        .unwrap_or_default();
+    let mut args = claude_args(rules, model, mcp_config.as_deref(), &tools);
+    if !externals.is_empty()
+        && let Some(index) = args.iter().position(|arg| arg == "--allowedTools")
+    {
+        args[index + 1] = format!("{},{}", args[index + 1], externals.join(","));
+    }
+    tools.clear();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
     let reader = BufReader::new(child.stdout.take().context("no claude output")?);
@@ -508,7 +616,11 @@ pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mc
                     .flatten()
                     .filter_map(|tool| tool.as_str().map(String::from))
                     .collect();
-                if let Some(native) = listed.iter().find(|tool| !tool.starts_with("mcp__asscode__")) {
+                let declared = |tool: &&String| {
+                    tool.starts_with("mcp__asscode__")
+                        || mcp.is_some_and(|mcp| mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name))))
+                };
+                if let Some(native) = listed.iter().find(|tool| !declared(tool)) {
                     process::stop(&mut child);
                     observed.init_tools = Some(listed.clone());
                     return Err(Stop::Failed(anyhow::anyhow!(
@@ -538,9 +650,20 @@ pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mc
                         if name.starts_with("mcp__asscode__") {
                             stream.push(&format!("\n[tool: {} {}]\n", name.trim_start_matches("mcp__asscode__"), block["input"]))?;
                             observed.mcp_calls.push(name);
+                        } else if let Some(mcp) = mcp.filter(|mcp| mcp.allows(&name)) {
+                            let (server, tool) = name.trim_start_matches("mcp__").split_once("__").unwrap_or(("?", "?"));
+                            stream.push(&format!("\n[{server}: {tool} {}]\n", block["input"]))?;
+                            mcp.log_external(server, tool, &block["input"]);
+                            observed.mcp_calls.push(name.clone());
                         } else {
                             process::stop(&mut child);
                             observed.native_tool_uses.push(name.clone());
+                            if name.starts_with("mcp__") {
+                                return Err(Stop::Failed(anyhow::anyhow!(
+                                    "Claude tried {name:?}, an MCP tool you did not allow (only the tools listed in the \
+                                     policy's [mcp_servers] are); AssCode stopped the job."
+                                )));
+                            }
                             return Err(Stop::Failed(anyhow::anyhow!(
                                 "Claude used its built-in tool {name:?} although AssCode switched built-in tools off; \
                                  AssCode stopped it. Run `asscode qualify`."
@@ -607,6 +730,26 @@ hooks = false\ncode_mode_host = false\nskill_mcp_dependency_install = false\n\n[
             mcp.job_config.display().to_string(),
             list(&mcp.tools)
         ));
+        for external in &mcp.externals {
+            profile.push_str(&format!("\n[mcp_servers.{}]\n", external.name));
+            match (&external.url, &external.command) {
+                (Some(url), _) => {
+                    profile.push_str(&format!("url = {url:?}\n"));
+                    if !external.headers.is_empty() {
+                        let headers: Vec<String> = external.headers.iter().map(|(key, value)| format!("{key:?} = {value:?}")).collect();
+                        profile.push_str(&format!("http_headers = {{ {} }}\n", headers.join(", ")));
+                    }
+                }
+                (None, Some(command)) => {
+                    profile.push_str(&format!("command = {:?}\nargs = [{}]\n", command.display().to_string(), list(&external.args)));
+                }
+                (None, None) => {}
+            }
+            profile.push_str(&format!(
+                "required = false\nenabled_tools = [{}]\ndefault_tools_approval_mode = \"approve\"\nomit_tools_from = [\"deferred\", \"code_mode\"]\n",
+                list(&external.tools)
+            ));
+        }
     }
     profile
 }
@@ -663,9 +806,22 @@ pub fn codex(prompt: &str, model: Option<&str>, workdir: &Path, dir: &Path, mcp:
             }
             (Some("item.started"), "mcp_tool_call") => {
                 let tool = item["tool"].as_str().unwrap_or("?");
-                if item["server"].as_str().is_some_and(|server| server != "asscode") {
-                    process::stop(&mut child);
-                    return Err(Stop::Failed(anyhow::anyhow!("Codex called an MCP server other than AssCode's")));
+                let server = item["server"].as_str().unwrap_or("?");
+                if server != "asscode" {
+                    match mcp.filter(|mcp| mcp.external(server, tool)) {
+                        Some(mcp) => {
+                            stream.push(&format!("\n[{server}: {tool} {}]\n", item["arguments"]))?;
+                            mcp.log_external(server, tool, &item["arguments"]);
+                            observed.mcp_calls.push(format!("{server}.{tool}"));
+                            continue;
+                        }
+                        None => {
+                            process::stop(&mut child);
+                            return Err(Stop::Failed(anyhow::anyhow!(
+                                "Codex called {server}.{tool}, which is not one of the MCP tools you allowed; AssCode stopped it"
+                            )));
+                        }
+                    }
                 }
                 stream.push(&format!("\n[tool: {tool} {}]\n", item["arguments"]))?;
                 observed.mcp_calls.push(tool.to_owned());
@@ -742,6 +898,13 @@ pub fn attempt_dirs(attempts: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+impl Mcp {
+    fn clone_for_test(&self) -> Mcp {
+        Mcp { exe: self.exe.clone(), job_config: self.job_config.clone(), audit: self.audit.clone(), tools: self.tools.clone(), externals: self.externals.clone() }
+    }
+}
+
+#[cfg(test)]
 mod launch_tests {
     use super::*;
 
@@ -765,8 +928,16 @@ mod launch_tests {
             job_config: "/s/attempts/1/mcp-job.json".into(),
             audit: "/s/attempts/1/tools.jsonl".into(),
             tools: vec!["read_file".into()],
+            externals: vec![],
         };
         let profile: toml::Value = toml::from_str(&codex_profile(Some(&mcp))).expect("valid TOML");
+        let mut with_external = mcp.clone_for_test();
+        with_external.externals.push(External { name: "enginewire".into(), url: Some("http://127.0.0.1:3000/mcp".into()),
+            headers: [("X-MCP-Capability-Token".to_string(), "secret".to_string())].into(), tools: vec!["unreal".into()], ..Default::default() });
+        let external: toml::Value = toml::from_str(&codex_profile(Some(&with_external))).expect("valid TOML with an external server");
+        assert_eq!(external["mcp_servers"]["enginewire"]["enabled_tools"][0].as_str(), Some("unreal"));
+        assert_eq!(external["mcp_servers"]["enginewire"]["required"].as_bool(), Some(false));
+        assert!(with_external.allows("mcp__enginewire__unreal") && !with_external.allows("mcp__enginewire__other") && !with_external.allows("mcp__other__unreal"));
         assert_eq!(profile["web_search"].as_str(), Some("disabled"));
         for feature in ["apps", "shell_tool", "code_mode_host", "plugins", "hooks", "browser_use", "computer_use", "image_generation", "goals"] {
             assert_eq!(profile["features"][feature].as_bool(), Some(false), "{feature} must be off");
@@ -785,10 +956,18 @@ mod launch_tests {
     #[test]
     fn a_builtin_tool_in_any_run_stops_the_job() {
         let offered = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "Bash".into()]), ..Default::default() };
-        assert!(matches!(enforce_builtins_off(&offered, Provider::Claude), Err(Stop::Failed(_))));
+        assert!(matches!(enforce_builtins_off(&offered, Provider::Claude, None), Err(Stop::Failed(_))));
         let used = Observed { native_tool_uses: vec!["command_execution".into()], ..Default::default() };
-        assert!(matches!(enforce_builtins_off(&used, Provider::OpenAi), Err(Stop::Failed(_))));
+        assert!(matches!(enforce_builtins_off(&used, Provider::OpenAi, None), Err(Stop::Failed(_))));
         let clean = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into()]), ..Default::default() };
-        assert!(enforce_builtins_off(&clean, Provider::Claude).is_ok());
+        assert!(enforce_builtins_off(&clean, Provider::Claude, None).is_ok());
+        // The owner's own servers, when the setting lets them in, are not built-in tools; anything else still is.
+        let mcp = Mcp { exe: "/x".into(), job_config: "/x".into(), audit: "/x".into(), tools: vec![],
+            externals: vec![External { name: "enginewire".into(), tools: vec!["unreal".into()], ..Default::default() }] };
+        let owner = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "mcp__enginewire__unreal".into()]), ..Default::default() };
+        assert!(enforce_builtins_off(&owner, Provider::Claude, Some(&mcp)).is_ok());
+        assert!(enforce_builtins_off(&owner, Provider::Claude, None).is_err());
+        let stranger = Observed { init_tools: Some(vec!["mcp__other__unreal".into()]), ..Default::default() };
+        assert!(enforce_builtins_off(&stranger, Provider::Claude, Some(&mcp)).is_err());
     }
 }

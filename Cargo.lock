@@ -112,6 +112,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "asscode-mcp",
+ "asscode-policy",
+ "asscode-store",
  "libc",
  "serde",
  "serde_json",
