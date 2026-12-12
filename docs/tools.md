@@ -81,6 +81,12 @@ and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. They are not read, liste
 in bash they read as empty files and changes to them are not applied. `secrets_allowed` lists exceptions.
 Public certificates (`cacert.pem`) stay visible because tools need them.
 
+Before each bash call the workspace is scanned for secrets and hard-linked files incrementally
+(`asscode-mcp/src/scan.rs`): like git's index, a cache keeps each folder's modification time and inode, and only
+folders whose time changed are read again (adding, removing or renaming an entry always changes it). The cache
+holds raw facts, never policy decisions, and is rebuilt when older than an hour. Measured on a 744k-entry
+workspace: 3.7 s cold, 0.57 s warm.
+
 ## Diff and undo
 
 Before `write_file` changes anything it saves a checkpoint in the job's `undo/` folder: the old bytes and

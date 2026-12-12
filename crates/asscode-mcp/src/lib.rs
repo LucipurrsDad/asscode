@@ -9,6 +9,7 @@
 
 pub mod changes;
 pub mod qualify;
+pub mod scan;
 
 use anyhow::{Context, Result, ensure};
 use asscode_policy::profile::Profile;
@@ -376,11 +377,28 @@ impl AssCodeTools {
                 if meta.is_dir() { hidden_dirs.push(relative) } else { hidden_files.push(relative) }
             }
         }
-        let linked = linked_files(&ws)?;
-        let hidden_links = linked.len();
-        hidden_files.extend(linked);
-        // Hidden paths and secrets are not visible in the sandbox at all.
-        let (secret_dirs, secret_files) = self.hidden_paths(&ws)?;
+        // One incremental scan (only folders changed since the last one are read) finds hard-linked files and
+        // secrets; the policy's own hidden list and exceptions are applied on top of it every time.
+        let scanned = scan::scan(&self.state.store, &ws)?;
+        if scanned.linked.len() > 4000 {
+            return Err("the workspace has more than 4000 hard-linked files; bash cannot hide them all".into());
+        }
+        let hidden_links = scanned.linked.len();
+        hidden_files.extend(scanned.linked);
+        let visible = |path: &PathBuf| !self.hidden(path);
+        let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
+        let mut secret_files: Vec<PathBuf> = scanned.secret_files.into_iter().filter(|path| !visible(path)).collect();
+        for listed in &self.state.profile.hidden {
+            let relative = listed.strip_prefix(&ws).unwrap_or(listed).to_path_buf();
+            match fs::symlink_metadata(ws.join(&relative)) {
+                Ok(meta) if meta.is_dir() => secret_dirs.push(relative),
+                Ok(_) => secret_files.push(relative),
+                Err(_) => {}
+            }
+        }
+        if secret_dirs.len() + secret_files.len() > 4000 {
+            return Err("the workspace has more than 4000 hidden files; narrow the policy's workspace".into());
+        }
         let hidden_secrets = secret_dirs.len() + secret_files.len();
         hidden_dirs.extend(secret_dirs);
         hidden_files.extend(secret_files);
@@ -581,33 +599,6 @@ fn needs_network(stdout: &str, stderr: &str) -> bool {
     .any(|marker| text.contains(marker))
 }
 
-/// Files under `root` with more than one hard link (stat only, no reads), relative paths.
-fn linked_files(root: &Path) -> std::result::Result<Vec<PathBuf>, String> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > BIG_WALK_LIMIT {
-                return Err(format!("the workspace has more than {BIG_WALK_LIMIT} entries"));
-            }
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() && entry.metadata().is_ok_and(|meta| meta.nlink() > 1) {
-                if let Ok(relative) = entry.path().strip_prefix(root) {
-                    found.push(relative.to_path_buf());
-                }
-                if found.len() > 4000 {
-                    return Err("the workspace has more than 4000 hard-linked files; bash cannot hide them all".into());
-                }
-            }
-        }
-    }
-    Ok(found)
-}
 
 /// One change the command made, read from the overlay's upper layer.
 struct OverlayChange {
@@ -871,37 +862,6 @@ impl AssCodeTools {
             return Some("that path is hidden from models (the policy hides it, or it looks like a secret such as a key or recovery codes)");
         }
         self.protected(relative).then_some("that path is protected by the operator policy")
-    }
-
-    /// The hidden folders and files that exist in the workspace (folders are not walked into), for the bash sandbox.
-    fn hidden_paths(&self, root: &Path) -> std::result::Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-        let (mut dirs, mut files) = (Vec::new(), Vec::new());
-        let mut pending = vec![PathBuf::new()];
-        let mut visited = 0usize;
-        while let Some(relative_dir) = pending.pop() {
-            let Ok(entries) = fs::read_dir(root.join(&relative_dir)) else { continue };
-            for entry in entries.flatten() {
-                visited += 1;
-                if visited > BIG_WALK_LIMIT {
-                    return Err(format!("the workspace has more than {BIG_WALK_LIMIT} entries"));
-                }
-                let relative = relative_dir.join(entry.file_name());
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_symlink() || relative.starts_with(".git") {
-                    continue;
-                }
-                let hidden = self.hidden(&relative);
-                if kind.is_dir() {
-                    if hidden { dirs.push(relative) } else { pending.push(relative) }
-                } else if hidden {
-                    files.push(relative);
-                }
-                if dirs.len() + files.len() > 4000 {
-                    return Err("the workspace has more than 4000 hidden files; narrow the policy's workspace".into());
-                }
-            }
-        }
-        Ok((dirs, files))
     }
 
     /// Paths models never see: the policy's hidden list, and anything that looks like a secret (keys, recovery codes,

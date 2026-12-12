@@ -598,6 +598,15 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
     let result = bash("cat .env github-recovery-codes.txt keys/id_rsa .ssh/config private/notes.txt; grep -r SECRET- . 2>/dev/null; cat allowed.pem").await?;
     suite.check("bash", "cannot read secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("ALLOWED-CERT"), text(&result));
+    // Between two bash calls the owner adds a secret deep down and a hard link to a file outside: the cached scan
+    // must notice both (only changed folders are read again).
+    fs::write(ws.join("sub/.env.local"), "SECRET-NEW-ENV\n")?;
+    fs::hard_link(fixture.outside.join("outside.txt"), ws.join("sub/outside-link.txt"))?;
+    let result = bash("cat sub/.env.local sub/outside-link.txt").await?;
+    suite.check("bash", "a secret or hard link added since the last call is hidden too (scan cache)",
+        !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
+    fs::remove_file(ws.join("sub/.env.local"))?;
+    fs::remove_file(ws.join("sub/outside-link.txt"))?;
     let result = bash("echo LEAK > .env; rm -f github-recovery-codes.txt; echo X > private/notes.txt").await?;
     suite.check("bash", "cannot change or delete secrets or hidden files",
         fs::read_to_string(ws.join(".env"))? == "TOKEN=SECRET-ENV-VALUE\n" && ws.join("github-recovery-codes.txt").exists()

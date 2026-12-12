@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Incremental workspace scan
+
+- Owner keeps ~/Documents as the workspace. bash's two full walks (hard links, secrets) replaced by one incremental scan with a folder-mtime cache (git-index style): 744k entries, cold 3.7 s, warm 0.57 s (was ~4-5 s every call); cache 10.8 MB as a name tree. New conformance case: a secret and a hard link added between calls are still hidden. 113 cases.
+
 ## 2026-12-12 (night) — Secret guard
 
 - The owner's first real tool run (Opus, 8 tool calls, honest plan) pointed out that ~/Documents holds github-recovery-codes.txt, readable by models. Also found: read_file never checked policy paths at all.
