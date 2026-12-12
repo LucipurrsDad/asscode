@@ -94,6 +94,22 @@ fn page_of(state: &str) -> i32 {
     }
 }
 
+/// A brief's review page: the newest HTML file among its evidence in the handoff ledger that still exists (read live,
+/// so a page added by `handoff submit` shows at once).
+fn review_page(root: &Path, file: &str) -> Option<PathBuf> {
+    let bytes = fs::read(root.join(".handoffs/ledger.json")).ok()?;
+    let ledger: Value = serde_json::from_slice(&bytes).ok()?;
+    let entry = ledger["entries"].as_array()?.iter().find(|entry| entry["file"].as_str() == Some(file))?;
+    entry["evidence"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter_map(Value::as_str)
+        .filter(|path| path.to_ascii_lowercase().ends_with(".html"))
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute() && path.is_file())
+}
+
 /// The nearest folder at or above `path` that holds a handoff ledger.
 fn ledger_root(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|dir| dir.join(".handoffs/ledger.json").is_file()).map(Path::to_path_buf)
@@ -143,6 +159,8 @@ pub struct View {
     pub can_continue: bool,
     /// Videos the selected job made (for the system video player).
     pub videos: usize,
+    /// The review page (HTML) of the selected job's brief or the selected brief, from the handoff ledger's evidence.
+    pub review_page: String,
 }
 
 pub struct Backend {
@@ -673,6 +691,9 @@ impl Backend {
         {
             let entry = serde_json::to_value(entry)?;
             view.detail.push_str(&format!("Brief: {} ({})\n\n", string(&entry, "title"), string(&entry, "file")));
+            if let Some(page) = review_page(Path::new(&string(&entry, "source_root")), &entry["entry"]["file"].as_str().unwrap_or_default().to_owned()) {
+                view.review_page = page.to_string_lossy().into_owned();
+            }
         }
         // Provider jobs: the live transcript of the newest attempt, or why it stopped.
         if let Some(attempt) = asscode_providers::attempt_dirs(&self.store.join("attempts"))
@@ -840,6 +861,12 @@ the brief itself, or request a revision.\n\n",
             }
         }
         if let Some(file) = self.selection.strip_prefix("file:").map(Path::new) {
+            if let Some(root) = ledger_root(file)
+                && let Ok(relative) = file.strip_prefix(&root)
+                && let Some(page) = review_page(&root, &relative.to_string_lossy())
+            {
+                view.review_page = page.to_string_lossy().into_owned();
+            }
             let mut text = String::new();
             if File::open(file).and_then(|f| f.take(256 * 1024).read_to_string(&mut text)).is_ok() {
                 view.brief_text = text;

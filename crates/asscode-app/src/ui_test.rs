@@ -67,7 +67,9 @@ fn desktop_commits_real_operator_actions() {
     fs::create_dir_all(root.join("normal")).unwrap();
     fs::write(root.join("normal/Brief.md"), "# GTK brief\nbrief body").unwrap();
     fs::write(root.join(".handoffs/ledger.json"),
-        r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"GTK brief","status":"open","archived":null}]}"#).unwrap();
+        serde_json::to_vec(&json!({"version": 1, "entries": [{"file": "normal/Brief.md", "title": "GTK brief", "status": "open",
+            "archived": null, "evidence": [root.join("normal/notes.txt"), root.join("normal/Review.html")]}]})).unwrap()).unwrap();
+    fs::write(root.join("normal/Review.html"), "<html><body>review</body></html>").unwrap();
     fs::create_dir_all(&store).unwrap();
     std::os::unix::fs::PermissionsExt::set_mode(&mut fs::metadata(&store).unwrap().permissions(), 0o700);
     fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
@@ -242,6 +244,10 @@ fn desktop_commits_real_operator_actions() {
     }
     assert!(row_named("/Brief.md").is_some(), "the list walked away from the opened folder");
     records.select_row(row_named("/Brief.md").as_ref());
+    // The brief has a review page in the ledger: one click opens it in the browser.
+    wait_for(|| widget::<gtk::Button>(&root, "open-review").is_visible());
+    let tip = widget::<gtk::Button>(&root, "open-review").tooltip_text().unwrap_or_default();
+    assert!(tip.contains("normal/Review.html"), "{tip}");
     wait_for(|| edit_text(&detail).contains("brief body"));
     let key = asscode_store::handoffs::Handoffs::open(&store, false).unwrap().list().unwrap();
     let key = serde_json::to_value(&key).unwrap()[0]["key"].as_str().unwrap().to_owned();

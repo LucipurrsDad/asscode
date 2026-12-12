@@ -475,6 +475,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("open-evidence");
     evidence.set_tooltip_text(Some("A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser"));
+    let review = gtk::Button::with_label("Open review page");
+    review.set_widget_name("open-review");
+    review.set_tooltip_text(Some("The brief's review page (from the handoff ledger), opened in your browser"));
     let videos = gtk::Button::with_label("Open videos");
     videos.set_widget_name("open-videos");
     videos.set_tooltip_text(Some("Play the videos this job made in your system video player"));
@@ -487,7 +490,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &videos, &continue_chat, &undo, &allow, &deny] {
+    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &review, &videos, &continue_chat, &undo, &allow, &deny] {
         decisions.append(button);
     }
 
@@ -1297,6 +1300,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
     {
+        let state = Rc::clone(&controls);
+        let notice = notice.clone();
+        review.connect_clicked(move |_| {
+            let page = state.borrow().view.review_page.clone();
+            show_notice(&notice, open_in_browser(std::path::Path::new(&page)));
+        });
+    }
+    {
         let store = store.clone();
         let state = Rc::clone(&controls);
         let notice = notice.clone();
@@ -1698,6 +1709,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         continue_chat: continue_chat.clone(),
         evidence: evidence.clone(),
         videos: videos.clone(),
+        review: review.clone(),
         allow,
         deny,
         local,
@@ -1918,6 +1930,7 @@ struct Widgets {
     continue_chat: gtk::Button,
     evidence: gtk::Button,
     videos: gtk::Button,
+    review: gtk::Button,
     allow: gtk::Button,
     deny: gtk::Button,
     local: gtk::Button,
@@ -1957,6 +1970,10 @@ impl Widgets {
         self.continue_chat.set_visible(queue && view.can_continue);
         self.evidence.set_visible(queue && !view.selection.is_empty());
         self.videos.set_visible(queue && view.videos > 0);
+        self.review.set_visible((queue || page == 1) && !view.review_page.is_empty());
+        if !view.review_page.is_empty() {
+            self.review.set_tooltip_text(Some(&format!("Opens {} in your browser", view.review_page)));
+        }
         self.allow.set_visible(page == 2 && view.can_decide);
         self.deny.set_visible(page == 2 && view.can_decide);
         self.reason.set_visible(
