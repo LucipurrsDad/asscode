@@ -761,7 +761,9 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              - Projects keep their own instructions: before working in a project folder, read its AGENTS.md, CLAUDE.md or \
              README and use the scripts, pipelines and checks it documents instead of writing new ones.\n\
              - bash runs at the folders' real paths ({}; /workspace links there), so absolute paths in scripts, project \
-             files and logs work. It starts in that folder.\n\
+             files and logs work. It starts in that folder. Every bash call gets a fresh, empty /tmp: keep anything a \
+             later call needs in a project folder (or do the whole job in one call or one background job). Debuggers \
+             cannot attach (ptrace is blocked); use logs, LD_DEBUG and the program's own crash output instead.\n\
              - To search, use search_files (it pages long results with max_results and offset, files_only for an overview, \
              and skips build output and dependencies unless the glob names them) or rg in bash; avoid grep -r over whole \
              folders.\n\
