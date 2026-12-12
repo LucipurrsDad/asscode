@@ -50,6 +50,8 @@ pub enum Action {
     },
     Session(String),
     Policy(String),
+    /// Make a policy for a project folder (chosen in a folder dialog) and open it.
+    NewPolicy(String),
     /// Stop the supervisor this window started, unless it still has work.
     Shutdown,
     /// Undo every file change the selected task's model made (newest first; refuses on conflicts).
@@ -217,6 +219,7 @@ impl Backend {
     }
 
     fn open_policy(&mut self, path: String) -> Result<()> {
+        self.policy = None;
         let (profile, digest) = asscode_policy::profile::Profile::load(Path::new(&path))?;
         let content = pretty(
             &json!({"workspace": profile.workspace, "protected": profile.protected,
@@ -419,6 +422,17 @@ impl Backend {
                 self.open_session(id)?;
                 Ok(format!("Opened checkpoint {id}."))
             }
+            Action::NewPolicy(folder) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).context("no home folder")?;
+                let path = new_policy(Path::new(&folder), &home)?;
+                self.open_policy(path.clone())?;
+                self.settings.policy = Some(path.clone());
+                self.save_settings()?;
+                Ok(format!(
+                    "Policy made for {folder} and opened. Models may now use AssCode tools there (tick it in New job). \
+                     To protect files, list them under protected in {path}."
+                ))
+            }
             Action::Policy(path) => {
                 self.open_policy(path.clone())?;
                 self.settings.policy = Some(path);
@@ -540,7 +554,7 @@ impl Backend {
                     view.subtitle = path.clone();
                     view.detail = detail.clone();
                 } else {
-                    view.detail = "Choose a versioned TOML policy profile to view its protected paths and registered commands. It opens again automatically next time.".into();
+                    view.detail = "No policy is open, so models cannot use AssCode tools yet. Press New policy for a folder… and pick the project folder models may work in (AssCode writes the policy), or Open policy… for one you have. It opens again automatically next time.".into();
                 }
             }
             4 => view.title = "Appearance".into(),
@@ -840,8 +854,75 @@ fn glib_documents() -> Option<PathBuf> {
     gtk::glib::user_special_dir(gtk::glib::UserDirectory::Documents)
 }
 
+/// Write a starter policy for `folder` in `~/.config/asscode/policies/` (outside the workspace) and return its path.
+fn new_policy(folder: &Path, home: &Path) -> Result<String> {
+    let folder = folder.canonicalize().context("could not open that folder")?;
+    let home = home.to_path_buf();
+    ensure!(folder.is_dir(), "choose a folder");
+    ensure!(
+        !home.starts_with(&folder),
+        "choose a project folder, not your home folder or one that contains it (a model would see your keys and settings)"
+    );
+    for private in [".ssh", ".gnupg", ".config", ".local/share", ".claude", ".codex", ".mozilla"] {
+        ensure!(!folder.starts_with(home.join(private)), "that folder holds private settings or keys; choose a project folder");
+    }
+    let dir = home.join(".config/asscode/policies");
+    fs::create_dir_all(&dir)?;
+    let base: String = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect())
+        .unwrap_or_else(|| "project".into());
+    let workspace = toml::Value::String(folder.to_string_lossy().into_owned());
+    let text = format!(
+        "# AssCode policy for {name}. Made by the desktop; edit freely.\n\
+         version = 1\n\
+         # The only folder models may work in.\n\
+         workspace = {workspace}\n\
+         # Files or folders (relative to the workspace) models may never read or change, e.g. [\"secrets\", \".env\"].\n\
+         protected = []\n\n\
+         # Commands models may run by name (bash covers most needs), e.g.\n\
+         # [commands.test]\n\
+         # program = \"/usr/bin/cargo\"\n\
+         # args = [\"test\"]\n\
+         [commands]\n",
+        name = folder.display()
+    );
+    for number in 1..1000 {
+        let name = if number == 1 { format!("{base}.toml") } else { format!("{base}-{number}.toml") };
+        let path = dir.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(text.as_bytes())?;
+                return Ok(path.to_string_lossy().into_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!("too many policies named {base}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_policy_is_valid_and_refuses_private_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let project = home.join("My Game");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let first = super::new_policy(&project, &home).unwrap();
+        let second = super::new_policy(&project, &home).unwrap();
+        assert!(first.ends_with(".config/asscode/policies/My-Game.toml") && second.ends_with("My-Game-2.toml"));
+        let (profile, _) = asscode_policy::profile::Profile::load(std::path::Path::new(&first)).unwrap();
+        assert_eq!(profile.workspace, project);
+        assert!(profile.protected.is_empty() && profile.commands.is_empty());
+        assert!(super::new_policy(&home, &home).is_err(), "home folder refused");
+        assert!(super::new_policy(std::path::Path::new("/"), &home).is_err(), "root refused");
+        assert!(super::new_policy(&home.join(".ssh"), &home).is_err(), "keys refused");
+    }
+
     use super::*;
 
     #[test]

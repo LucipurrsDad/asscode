@@ -364,8 +364,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let import = gtk::Button::with_label("Choose folder…");
     import.set_widget_name("import-handoffs");
     let policy = gtk::Button::with_label("Open policy…");
+    let new_policy = gtk::Button::with_label("New policy for a folder…");
+    new_policy.set_widget_name("new-policy");
+    new_policy.add_css_class("suggested-action");
+    new_policy.set_tooltip_text(Some("Pick the project folder models may work in; AssCode writes the policy for you."));
     let attach = gtk::Button::with_label("Attach gameplay evidence…");
-    for button in [&import, &policy, &attach] {
+    for button in [&import, &new_policy, &policy, &attach] {
         files_top.append(button);
     }
     files.append(&files_top);
@@ -455,7 +459,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let provider_note = label("", "muted");
     provider_note.set_widget_name("provider-note");
     composer.append(&provider_note);
-    let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (open a policy on the Policy page first)");
+    let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (first make or open a policy on the Policy page)");
     use_tools.set_widget_name("use-tools");
     use_tools.set_tooltip_text(Some(
         "The model may read and write files in the policy's workspace (never its protected paths) and run the \
@@ -874,6 +878,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     });
     let send_action = dispatch.clone();
     let parent = win.clone();
+    new_policy.connect_clicked(move |_| {
+        let send_action = send_action.clone();
+        let dialog = gtk::FileDialog::builder().title("Choose the project folder models may work in").modal(true).build();
+        dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
+            if let Ok(folder) = result
+                && let Some(path) = folder.path()
+            {
+                send_action(Action::NewPolicy(path.to_string_lossy().into_owned()));
+            }
+        });
+    });
+    let send_action = dispatch.clone();
+    let parent = win.clone();
     policy.connect_clicked(move |_| {
         let send_action = send_action.clone();
         choose_file(&parent, "Policy profile", &["*.toml"], move |path| send_action(Action::Policy(path)));
@@ -1051,6 +1068,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         attach,
         import,
         policy,
+        new_policy: new_policy.clone(),
         approve,
         revise,
         archive,
@@ -1137,7 +1155,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 widgets.open_checkpoint.set_sensitive(!view.checkpoints.is_empty());
                 use_tools.set_sensitive(!view.policy_path.is_empty());
                 use_tools.set_label(Some(&if view.policy_path.is_empty() {
-                    "Let it use AssCode tools (open a policy on the Policy page first)".to_owned()
+                    "Let it use AssCode tools (first make or open a policy on the Policy page)".to_owned()
                 } else {
                     format!("Let it use AssCode tools in the workspace of {}", view.policy_path)
                 }));
@@ -1262,6 +1280,7 @@ struct Widgets {
     attach: gtk::Button,
     import: gtk::Button,
     policy: gtk::Button,
+    new_policy: gtk::Button,
     approve: gtk::Button,
     revise: gtk::Button,
     archive: gtk::Button,
@@ -1298,6 +1317,7 @@ impl Widgets {
         self.import.set_visible(page == 1);
         self.sessions.set_visible(page == 1);
         self.policy.set_visible(page == 3);
+        self.new_policy.set_visible(page == 3);
         self.attach.set_visible(queue && view.can_attach);
         self.approve.set_visible(queue && view.can_review);
         self.revise.set_visible(queue && view.can_review);

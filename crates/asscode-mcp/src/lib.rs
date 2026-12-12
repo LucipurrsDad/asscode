@@ -223,8 +223,8 @@ impl AssCodeTools {
         if relative.as_os_str().is_empty() {
             return Err("name a file".into());
         }
-        if self.protected(&relative) {
-            return Err("that path is protected by the operator policy".into());
+        if let Some(refusal) = self.write_refusal(&relative) {
+            return Err(refusal.into());
         }
         let full = self.workspace().join(&relative);
         let parent = full.parent().ok_or("invalid path")?;
@@ -234,8 +234,8 @@ impl AssCodeTools {
         }
         let target = real_parent.join(full.file_name().ok_or("invalid path")?);
         let target_relative = target.strip_prefix(self.workspace()).map_err(|_| "invalid path")?.to_path_buf();
-        if self.protected(&target_relative) {
-            return Err("that path is protected by the operator policy".into());
+        if let Some(refusal) = self.write_refusal(&target_relative) {
+            return Err(refusal.into());
         }
         let mut before = None;
         if let Ok(meta) = fs::symlink_metadata(&target) {
@@ -467,8 +467,8 @@ impl AssCodeTools {
     /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
     fn delete_checked(&self, path: &str) -> std::result::Result<u32, String> {
         let relative = self.relative(path)?;
-        if self.protected(&relative) {
-            return Err("that path is protected by the operator policy".into());
+        if let Some(refusal) = self.write_refusal(&relative) {
+            return Err(refusal.into());
         }
         let full = self.workspace().join(&relative);
         let real_parent = full.parent().ok_or("invalid path")?.canonicalize().map_err(|_| "no such folder".to_string())?;
@@ -763,6 +763,15 @@ impl AssCodeTools {
             }
         }
         Ok(relative)
+    }
+
+    /// Writes, edits and deletions are also refused anywhere inside a `.git` folder, whatever the policy says: git
+    /// runs hooks and config from there on the owner's machine, outside the sandbox.
+    fn write_refusal(&self, relative: &Path) -> Option<&'static str> {
+        if relative.components().any(|part| part.as_os_str() == ".git") {
+            return Some("AssCode never lets a model change a .git folder (git runs its hooks and config on your machine)");
+        }
+        self.protected(relative).then_some("that path is protected by the operator policy")
     }
 
     fn protected(&self, relative: &Path) -> bool {

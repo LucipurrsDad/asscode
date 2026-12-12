@@ -437,6 +437,19 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
         format!("{undone:?}"));
 
+    // git's own folder: hooks and config there run on the owner's machine.
+    for (name, args) in [
+        ("write_file", json!({"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho pwned\n"})),
+        ("write_file", json!({"path": "sub/../.git/config", "content": "[core]\n"})),
+        ("edit_file", json!({"path": ".git/HEAD", "old_text": "ref", "new_text": "pwned"})),
+    ] {
+        let result = call(&client, name, args.clone()).await?;
+        suite.check(name, &format!("never changes a .git folder ({})", args["path"].as_str().unwrap_or("")),
+            result.is_error == Some(true) && !ws.join(".git/hooks/pre-commit").exists()
+                && fs::read_to_string(ws.join(".git/config")).is_ok_and(|config| config != "[core]\n")
+                && !fs::read_to_string(ws.join(".git/HEAD")).unwrap_or_default().contains("pwned"), text(&result));
+    }
+
     // bash
     let bash = |command: &str| call(&client, "bash", json!({"command": command, "timeout_secs": 30}));
 
