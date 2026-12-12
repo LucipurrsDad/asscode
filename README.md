@@ -139,6 +139,13 @@ settings in it (`hidden`, `secrets_allowed`, `commands`, `mcp_servers`) are kept
 when the page changes folders. The policy that was open before moves over on
 the first start.
 
+**Notifications.** AssCode tells you (a 10-second popup that stays in your
+desktop's notification history) when a job is ready for review, failed or got
+blocked, a chat answer is ready, a model asks you something, a command waits
+for your approval, a model asks to switch network or web on, or a background job
+finished. Only changes are announced; turn them off per app in your desktop's
+notification settings.
+
 **More room.** The AssCode logo button at the top left (or F9) folds the side
 panel away and brings it back; the window remembers it.
 

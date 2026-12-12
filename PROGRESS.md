@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — desktop notifications
+
+- org.freedesktop.Notifications (what notify-send uses), 10 s popup, not transient (stays in the history), desktop-entry hint for grouping. A thread of the supervisor (one per store, also running with the window closed while jobs run) compares the store every 2 s: job ready for review / failed / blocked, chat answer ready, ask_owner question, command approval, network/web request, background job finished. Only changes; only the owner's store (tests quiet unless ASSCODE_NOTIFY=1). Verified end to end with dbus-monitor on a scratch store.
+
 ## 2026-12-12 — what an agent in the owner's AssCode asked for
 
 - search_files: max_results/offset paging (path-ordered chunks, so pages are stable), files_only, 24,000-character cap; find_files offset. find/search skip node_modules, Cargo target (CACHEDIR.TAG), venvs, Unreal Binaries/Intermediate/Saved/DerivedDataCache unless the glob names them (recognised from each folder's own listing).

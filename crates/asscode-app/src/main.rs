@@ -4,6 +4,7 @@ mod glass;
 mod folders;
 mod folders_ui;
 mod memory_ui;
+mod notify;
 mod questions_ui;
 mod theme;
 mod ui;
@@ -44,6 +45,9 @@ fn run() -> Result<()> {
                 args.next().is_none(),
                 "unexpected arguments after --supervise"
             );
+            // Desktop notifications for this store (only the owner's own store), alongside the supervisor.
+            let watched = path.clone();
+            std::thread::spawn(move || notify::watch(watched));
             return asscode_core::supervisor::serve(&path, 2, false);
         }
         if argument == "--help" {
