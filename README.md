@@ -2,6 +2,48 @@
 
 AssCode is a Linux coding-agent harness. Models propose actions; the harness controls execution, workspace writes, phase completion, and approvals. The first milestone is a native Rust policy, sandbox, and state layer. A pinned OpenCode adapter is used for compatibility and regression tests only. OpenCode inspired the workflow; this repository contains no translated or copied OpenCode source.
 
+## What you need
+
+AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with KDE Plasma on Wayland.
+
+**To build and run it**
+
+| What | Why | Arch / CachyOS package |
+| --- | --- | --- |
+| Rust 1.89 or newer (cargo) | builds AssCode | `rust` (or rustup) |
+| GTK 4.10 or newer | the desktop app | `gtk4` |
+| SQLite 3 | handoffs, sessions, approvals | `sqlite` |
+| Bubblewrap 0.11 or newer (`/usr/bin/bwrap`) | the sandbox; 0.11 added the overlay the bash tool uses | `bubblewrap` |
+| Unprivileged user namespaces and overlayfs (kernel 5.11 or newer) | bwrap needs both; enabled on most current distro kernels | (kernel) |
+| Git | the tools tell build output apart from real changes; optional for non-git projects | `git` |
+| Python 3 | the test suites only | `python` |
+
+```sh
+sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python
+```
+
+Other distributions: the same libraries, plus the GTK 4 development headers (for example `libgtk-4-dev` on
+Debian/Ubuntu, `gtk4-devel` on Fedora).
+
+**At least one model provider.** The New job page only offers providers AssCode finds working on this
+computer; the ones it cannot use are listed with the reason, and **Refresh** looks again.
+
+| Provider | Install | Sign in |
+| --- | --- | --- |
+| Claude | Claude Code, the `claude` command ([install guide](https://code.claude.com/docs/en/setup)) | run `claude` once and log in with your Claude plan (not an API key) |
+| OpenAI | Codex CLI, the `codex` command (CachyOS: `openai-codex`; elsewhere `npm i -g @openai/codex`) | `codex login` with your ChatGPT plan |
+| Ollama | [Ollama](https://ollama.com) running on `localhost:11434` with at least one model pulled (`ollama pull <model>`) | none |
+
+The `claude` and `codex` commands must be on your `PATH` or in `~/.local/bin`. A CLI signed in with an API key is
+refused, because that bills per token.
+
+**Optional:** KDE Plasma's blur effect (or any compositor offering Wayland background blur) with GTK 4.24 for the
+glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
+own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
+
+After installing (below), run `asscode qualify` once. It tests every tool and checks each CLI you have, and
+AssCode only offers what passed. Run it again after updating `claude` or `codex`.
+
 ## Build and verify
 
 ```sh
@@ -65,7 +107,7 @@ you already have, so jobs count against your subscription's included usage:
 | Provider | Needs | Signed in with |
 | --- | --- | --- |
 | Claude | `claude` (Claude Code) | `claude` → your Claude plan (claude.ai) |
-| OpenAI | `codex` (OpenAI Codex CLI; Arch: `openai-codex`) | `codex login` → ChatGPT |
+| OpenAI | `codex` (OpenAI Codex CLI; CachyOS: `openai-codex`) | `codex login` → ChatGPT |
 | Ollama | a running Ollama with a pulled model | (local) |
 
 They are optional dependencies, not bundled: install the ones you want and

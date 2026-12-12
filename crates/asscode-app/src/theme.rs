@@ -187,7 +187,33 @@ impl Appearance {
     }
 }
 
+/// Icons AssCode needs even when the desktop's icon theme lacks them (some themes have no `pan-down-symbolic`,
+/// which leaves every dropdown without its arrow, and do not fall back to hicolor for the app's own icon). GTK uses
+/// these only when the theme has no icon of that name.
+const FALLBACK_ICONS: [(&str, &str); 2] = [
+    (
+        "pan-down-symbolic.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M3.5 6h9L8 11z"/></svg>"##,
+    ),
+    ("org.asscode.Desktop.svg", include_str!("../assets/asscode.svg")),
+];
+
+fn install_fallback_icons(display: &gdk::Display) {
+    let dir = gtk::glib::user_cache_dir().join("asscode/icons");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (name, svg) in FALLBACK_ICONS {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(svg) {
+            let _ = std::fs::write(&path, svg);
+        }
+    }
+    gtk::IconTheme::for_display(display).add_search_path(&dir);
+}
+
 pub fn install(display: &gdk::Display) -> gtk::CssProvider {
+    install_fallback_icons(display);
     let provider = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(
         display,
@@ -262,6 +288,7 @@ window.asscode {{
 .asscode button:disabled {{ opacity: 0.45; }}
 .asscode popover > contents {{ color: {ink}; background: {surface}; border: 1px solid alpha({edge}, 0.50); }}
 .asscode textview text selection, .asscode entry selection {{ background: alpha({accent}, 0.35); color: {ink}; }}
+.asscode dropdown arrow {{ -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); min-width: 16px; min-height: 16px; color: {ink}; opacity: 0.85; }}
 .asscode progressbar trough {{ background: alpha({neutral}, 0.60); border-radius: 5px; }}
 .asscode progressbar progress, .asscode scale highlight {{ background: {accent}; border-radius: 5px; }}
 .asscode .muted {{ color: {secondary}; }}

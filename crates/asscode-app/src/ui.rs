@@ -463,9 +463,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          Only tools that passed `asscode qualify` for this build are offered.",
     ));
     composer.append(&use_tools);
+    // Only providers AssCode found working on this computer are offered; the others are named with the reason.
     let providers: Rc<RefCell<Vec<asscode_providers::Status>>> = Rc::default();
+    let missing: Rc<RefCell<Vec<String>>> = Rc::default();
     let show_models = {
         let providers = Rc::clone(&providers);
+        let missing = Rc::clone(&missing);
         let model_names = model_names.clone();
         let provider_note = provider_note.clone();
         move |index: u32| {
@@ -473,7 +476,17 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             model_names.splice(0, model_names.n_items(), &[]);
             // Item 0 is "Choose a provider…"; providers start at 1.
             let Some(status) = index.checked_sub(1).and_then(|index| providers.get(index as usize)) else {
-                provider_note.set_text("Pick who should do this job: Claude, OpenAI or a local Ollama model.");
+                let found: Vec<String> = providers.iter().map(|status| status.label.clone()).collect();
+                let missing = missing.borrow();
+                let mut hint = if found.is_empty() {
+                    "AssCode found no provider it can use yet. See the README (What you need) and press Refresh.".to_owned()
+                } else {
+                    format!("Pick who should do this job. Found on this computer: {}.", found.join(", "))
+                };
+                if !missing.is_empty() {
+                    hint.push_str(&format!(" Not available: {}.", missing.join("; ")));
+                }
+                provider_note.set_text(&hint);
                 return;
             };
             for name in &status.models {
@@ -1063,22 +1076,23 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         for update in receive.try_iter() {
             starting = update.starting;
             if let Some(list) = update.providers {
-                let previous = provider_pick.selected();
-                *providers.borrow_mut() = list;
-                let names: Vec<String> = providers
-                    .borrow()
+                let previous_name = provider_pick
+                    .selected()
+                    .checked_sub(1)
+                    .and_then(|index| providers.borrow().get(index as usize).map(|status| status.label.clone()));
+                *missing.borrow_mut() = list
                     .iter()
-                    .map(|status| {
-                        if status.available { status.label.clone() } else { format!("{} (unavailable)", status.label) }
-                    })
+                    .filter(|status| !status.available)
+                    .map(|status| format!("{} ({})", status.label, status.note))
                     .collect();
-                let mut items = vec!["Choose a provider…"];
+                *providers.borrow_mut() = list.into_iter().filter(|status| status.available).collect();
+                let names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();
+                let mut items = vec![if names.is_empty() { "No provider found" } else { "Choose a provider…" }];
                 items.extend(names.iter().map(String::as_str));
                 provider_names.splice(0, provider_names.n_items(), &items);
                 // Keep the user's own earlier choice when it is still usable; never pick one for them.
-                let keep = previous > 0
-                    && providers.borrow().get(previous as usize - 1).is_some_and(|status| status.available);
-                provider_pick.set_selected(if keep { previous } else { 0 });
+                let keep = previous_name.and_then(|name| names.iter().position(|label| *label == name));
+                provider_pick.set_selected(keep.map_or(0, |index| index as u32 + 1));
                 show_models(provider_pick.selected());
                 label_submit();
                 let ready: Vec<String> = providers
@@ -1088,7 +1102,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     .map(|status| status.label.clone())
                     .collect();
                 provider_summary.set_text(&if ready.is_empty() {
-                    "No model provider is available. Install and sign in to claude, codex or Ollama, then Refresh.".into()
+                    "No model provider found. Install and sign in to claude, codex or Ollama (see the README), then Refresh.".into()
                 } else {
                     format!("Providers: {}", ready.join(", "))
                 });

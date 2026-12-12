@@ -94,6 +94,28 @@ fn desktop_commits_real_operator_actions() {
     let provider = widget::<gtk::DropDown>(&root, "provider");
     assert_eq!(provider.model().unwrap().n_items(), 4, "placeholder plus three providers");
     assert_eq!(provider.selected(), 0, "no provider is picked for the user");
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_PROVIDERS") {
+        provider.emit_by_name::<()>("activate", &[]);
+        let popover: std::cell::RefCell<Option<gtk::Popover>> = Default::default();
+        wait_for(|| {
+            let mut child = provider.first_child();
+            while let Some(widget) = child {
+                if let Ok(found) = widget.clone().downcast::<gtk::Popover>() {
+                    *popover.borrow_mut() = Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            popover.borrow().as_ref().is_some_and(|popover| popover.is_visible() && popover.width() > 0)
+        });
+        let popover = popover.take().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&popover, &popover, &path).is_ok());
+        let composer = path.with_file_name("composer.png");
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        wait_for(|| capture_view(&app_window, &child, &composer).is_ok());
+        popover.popdown();
+    }
     let submit = widget::<gtk::Button>(&root, "submit-job");
     assert_eq!(submit.label().unwrap(), "Choose a provider first");
     submit.emit_clicked();
