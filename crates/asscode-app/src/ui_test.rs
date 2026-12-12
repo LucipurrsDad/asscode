@@ -60,6 +60,8 @@ fn desktop_commits_real_operator_actions() {
     unsafe { std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1") };
     let root = sandbox.path().join("briefs");
     fs::create_dir_all(root.join(".handoffs")).unwrap();
+    fs::create_dir_all(root.join("normal")).unwrap();
+    fs::write(root.join("normal/Brief.md"), "# GTK brief\nbrief body").unwrap();
     fs::write(root.join(".handoffs/ledger.json"),
         r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"GTK brief","status":"open","archived":null}]}"#).unwrap();
     fs::create_dir_all(&store).unwrap();
@@ -123,13 +125,19 @@ fn desktop_commits_real_operator_actions() {
         "allowed"
     );
 
-    // Handoffs: the remembered folder was imported at startup; pick the brief, then its saved checkpoint.
+    // Handoffs: the remembered folder is listed; open normal/, pick the brief, then its saved checkpoint.
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
-    wait_for(|| records.row_at_index(0).is_some_and(|row| row.widget_name().starts_with("handoff_")));
-    let key = records.row_at_index(0).unwrap().widget_name().to_string();
+    let row_named = |name: &str| (0..20).filter_map(|i| records.row_at_index(i)).find(|row| row.widget_name().ends_with(name));
+    wait_for(|| row_named("/normal").is_some());
+    records.select_row(row_named("/normal").as_ref());
+    wait_for(|| row_named("/Brief.md").is_some());
+    records.select_row(row_named("/Brief.md").as_ref());
+    wait_for(|| edit_text(&detail).contains("brief body"));
+    let key = asscode_store::handoffs::Handoffs::open(&store, false).unwrap().list().unwrap();
+    let key = serde_json::to_value(&key).unwrap()[0]["key"].as_str().unwrap().to_owned();
     asscode_store::sessions::Store::open(&store, true).unwrap()
         .capture(&key, asscode_store::sessions::read_export(fs::File::open(&export).unwrap()).unwrap()).unwrap();
-    records.select_row(records.row_at_index(0).as_ref());
+    widget::<gtk::Button>(&root, "refresh").emit_clicked();
     let checkpoint = widget::<gtk::DropDown>(&root, "checkpoint");
     wait_for(|| checkpoint.model().unwrap().n_items() == 1);
     widget::<gtk::Button>(&root, "open-checkpoint").emit_clicked();

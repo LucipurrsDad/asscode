@@ -241,6 +241,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let titlebar = gtk::HeaderBar::new();
     titlebar.set_title_widget(Some(&label("AssCode", "detail-title")));
     let refresh = gtk::Button::with_label("Refresh");
+    refresh.set_widget_name("refresh");
     titlebar.pack_end(&refresh);
     win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
@@ -352,7 +353,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     // No typed paths: folders and files come from the standard GTK dialogs, everything else from the selection.
     let files = vertical(6);
     let files_top = horizontal(5);
-    let import = gtk::Button::with_label("Choose handoff folder…");
+    let import = gtk::Button::with_label("Choose folder…");
     import.set_widget_name("import-handoffs");
     let policy = gtk::Button::with_label("Open policy…");
     let attach = gtk::Button::with_label("Attach gameplay evidence…");
@@ -627,7 +628,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     import.connect_clicked(move |_| {
         let send_action = send_action.clone();
         let dialog = gtk::FileDialog::builder()
-            .title("Choose the folder that holds your handoffs (.handoffs/ledger.json)")
+            .title("Choose a folder of briefs")
             .modal(true)
             .build();
         dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
@@ -656,7 +657,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let state = Rc::clone(&controls);
     let parent = win.clone();
     capture.connect_clicked(move |_| {
-        let key = state.borrow().view.selection.clone();
+        let key = state.borrow().view.handoff_key.clone();
         let send_action = send_action.clone();
         choose_file(&parent, "OpenCode conversation export", &["*.json"], move |path| {
             send_action(Action::Capture { key: key.clone(), path })
@@ -808,7 +809,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     checkpoint_ids.splice(0, checkpoint_ids.n_items(), &labels);
                 }
                 widgets.open_checkpoint.set_sensitive(!view.checkpoints.is_empty());
-                widgets.capture.set_sensitive(!view.selection.is_empty());
+                widgets.capture.set_sensitive(!view.handoff_key.is_empty());
                 widgets.update(&controls, view, starting);
             }
         }
@@ -1026,7 +1027,7 @@ impl Widgets {
                 "{} running  •  {} queued  •  {} ready for review",
                 view.running, view.queued, view.review
             ),
-            1 => "Imported briefs and saved conversation checkpoints.".into(),
+            1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
             2 => "Allow or deny the exact sandbox command.".into(),
             3 => "Read-only operator policy.".into(),
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),

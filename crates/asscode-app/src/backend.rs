@@ -56,6 +56,13 @@ pub enum Action {
 struct Settings {
     handoff_roots: Vec<String>,
     policy: Option<String>,
+    /// Folder shown on the Handoffs page: its own brief files and subfolders.
+    handoff_folder: Option<String>,
+}
+
+/// The nearest folder at or above `path` that holds a handoff ledger.
+fn ledger_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find(|dir| dir.join(".handoffs/ledger.json").is_file()).map(Path::to_path_buf)
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -85,6 +92,8 @@ pub struct View {
     pub can_decide: bool,
     /// Saved conversation checkpoints of the selected handoff: (id, label).
     pub checkpoints: Vec<(String, String)>,
+    /// Ledger key of the selected brief when it is registered (conversations are saved under it).
+    pub handoff_key: String,
 }
 
 pub struct Backend {
@@ -188,8 +197,28 @@ impl Backend {
     }
 
     pub fn select(&mut self, key: String) {
-        self.selection = key;
         self.transcript = None;
+        // A folder row opens that folder.
+        if let Some(folder) = key.strip_prefix("dir:") {
+            self.settings.handoff_folder = Some(folder.to_owned());
+            let _ = self.save_settings();
+            self.selection.clear();
+            return;
+        }
+        self.selection = key;
+    }
+
+    /// The registered ledger entry for a brief file: (key, title, status).
+    fn registered(&self, file: &Path) -> Option<(String, String, String)> {
+        let root = ledger_root(file.parent()?)?.canonicalize().ok()?;
+        let relative = file.strip_prefix(&root).ok()?.to_str()?.to_owned();
+        let store = optional_store(|| Handoffs::open(&self.store, false)).ok()??;
+        let entries = serde_json::to_value(store.list().ok()?).ok()?;
+        entries.as_array()?.iter().find_map(|entry| {
+            (entry["source_root"].as_str() == root.to_str() && entry["file"].as_str() == Some(&relative)).then(|| {
+                (string(entry, "key"), string(entry, "title"), string(entry, "status"))
+            })
+        })
     }
 
     pub fn lifecycle_notice(&mut self) -> Result<Option<String>> {
@@ -299,20 +328,27 @@ impl Backend {
                 }
                 .into())
             }
-            Action::Import(root) => {
-                ensure!(
-                    Path::new(&root).join(".handoffs/ledger.json").is_file(),
-                    "that folder has no handoff ledger (.handoffs/ledger.json)"
-                );
-                let count = Handoffs::open(&self.store, true)?.import(Path::new(&root))?;
-                if !self.settings.handoff_roots.contains(&root) {
-                    self.settings.handoff_roots.push(root);
-                    self.save_settings()?;
+            Action::Import(folder) => {
+                let folder = Path::new(&folder).canonicalize().context("cannot open that folder")?;
+                ensure!(folder.is_dir(), "choose a folder");
+                self.settings.handoff_folder = Some(folder.to_string_lossy().into_owned());
+                // Statuses and saved conversations come from the ledger above it, when there is one.
+                let mut note = String::new();
+                if let Some(root) = ledger_root(&folder) {
+                    Handoffs::open(&self.store, true)?.import(&root)?;
+                    let root = root.to_string_lossy().into_owned();
+                    if !self.settings.handoff_roots.contains(&root) {
+                        self.settings.handoff_roots.push(root);
+                    }
+                } else {
+                    note = " No handoff ledger above it, so files show as not registered.".into();
                 }
-                Ok(format!("Imported {count} handoff records read-only; this folder is now imported automatically."))
+                self.save_settings()?;
+                self.selection.clear();
+                Ok(format!("Showing {}.{note}", folder.display()))
             }
             Action::Capture { key, path } => {
-                ensure!(!key.trim().is_empty(), "select the handoff this conversation belongs to");
+                ensure!(!key.trim().is_empty(), "select a registered brief; the conversation is saved under its ledger entry");
                 let export = sessions::read_export(
                     File::open(&path).context("cannot open session export")?,
                 )?;
@@ -563,52 +599,81 @@ impl Backend {
     }
 
     fn handoff_view(&self, view: &mut View) -> Result<()> {
-        let handoffs = optional_store(|| Handoffs::open(&self.store, false))?;
-        if let Some(store) = &handoffs {
-            for entry in store.list()? {
-                let entry = serde_json::to_value(entry)?;
+        let folder = self
+            .settings
+            .handoff_folder
+            .clone()
+            .or_else(|| self.settings.handoff_roots.first().cloned())
+            .map(PathBuf::from);
+        let Some(folder) = folder.filter(|folder| folder.is_dir()) else {
+            view.title = "Handoffs".into();
+            view.detail = "Choose a folder with “Choose folder…”. Its brief files are listed here; it is remembered.".into();
+            return Ok(());
+        };
+        view.subtitle = folder.display().to_string();
+        if let Some(parent) = folder.parent() {
+            view.rows.push(Row {
+                key: format!("dir:{}", parent.display()),
+                title: "↑ Up".into(),
+                subtitle: parent.display().to_string(),
+                state: "folder".into(),
+            });
+        }
+        let mut entries: Vec<_> = fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).collect();
+        entries.sort_by_key(|path| (!path.is_dir(), path.file_name().map(|name| name.to_ascii_lowercase())));
+        for path in entries {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
                 view.rows.push(Row {
-                    key: string(&entry, "key"),
-                    title: string(&entry, "title"),
-                    subtitle: string(&entry, "file"),
-                    state: display_state(&string(&entry, "status")),
+                    key: format!("dir:{}", path.display()),
+                    title: format!("{name}/"),
+                    subtitle: "folder".into(),
+                    state: "folder".into(),
+                });
+            } else if name.ends_with(".md") {
+                let state = self.registered(&path).map_or("not registered".into(), |(_, _, status)| display_state(&status));
+                view.rows.push(Row {
+                    key: format!("file:{}", path.display()),
+                    title: name.trim_end_matches(".md").to_owned(),
+                    subtitle: "brief".into(),
+                    state,
                 });
             }
         }
         if let Some((title, detail)) = &self.transcript {
             view.title = title.clone();
             view.detail = detail.clone();
-        } else if !self.selection.is_empty()
-            && let Some(store) = handoffs
-        {
-            view.title = "Imported handoff".into();
-            view.subtitle = self.selection.clone();
-            let checkpoints = match optional_store(|| sessions::Store::open(&self.store, false))? {
-                Some(sessions) => serde_json::to_value(sessions.list(&self.selection)?)?,
-                None => json!([]),
-            };
-            for checkpoint in checkpoints.as_array().into_iter().flatten() {
-                let id = checkpoint["checkpoint_id"].as_i64().unwrap_or_default().to_string();
-                let label = format!(
-                    "Checkpoint {id} · {} messages",
-                    checkpoint["message_count"].as_i64().unwrap_or_default()
-                );
-                view.checkpoints.push((id, label));
-            }
-            view.detail = pretty(
-                &json!({"handoff":store.show(&self.selection)?, "checkpoints":checkpoints}),
-            )?;
-        } else {
-            view.title = "Handoff and conversation history".into();
-            view.detail = if self.settings.handoff_roots.is_empty() {
-                "Choose your handoff folder once (the folder that contains .handoffs/ledger.json); it is imported automatically from then on.".into()
-            } else {
-                format!(
-                    "Imported automatically from:\n{}\n\nSelect a handoff to see it, save a conversation export for it, or open one of its saved checkpoints.",
-                    self.settings.handoff_roots.join("\n")
-                )
-            };
+            return Ok(());
         }
+        let Some(file) = self.selection.strip_prefix("file:").map(PathBuf::from) else {
+            view.title = folder.file_name().and_then(|name| name.to_str()).unwrap_or("Handoffs").to_owned();
+            view.detail = "Select a brief to read it. Open a folder to browse into it; “↑ Up” goes back.".into();
+            return Ok(());
+        };
+        view.title = file.file_stem().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+        let mut text = String::new();
+        File::open(&file).context("cannot open the brief")?.take(256 * 1024).read_to_string(&mut text)?;
+        match self.registered(&file) {
+            Some((key, _, status)) => {
+                view.subtitle = format!("{} · {}", display_state(&status), file.display());
+                if let Some(sessions) = optional_store(|| sessions::Store::open(&self.store, false))? {
+                    for checkpoint in serde_json::to_value(sessions.list(&key)?)?.as_array().into_iter().flatten() {
+                        let id = checkpoint["checkpoint_id"].as_i64().unwrap_or_default().to_string();
+                        let label = format!(
+                            "Checkpoint {id} · {} messages",
+                            checkpoint["message_count"].as_i64().unwrap_or_default()
+                        );
+                        view.checkpoints.push((id, label));
+                    }
+                }
+                view.handoff_key = key;
+            }
+            None => view.subtitle = format!("not registered in a handoff ledger · {}", file.display()),
+        }
+        view.detail = text;
         Ok(())
     }
 
@@ -678,32 +743,49 @@ mod tests {
     }
 
     #[test]
-    fn handoff_folder_is_remembered_and_checkpoints_listed() {
+    fn handoffs_page_lists_the_chosen_folder() {
         let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
         let root = sandbox.path().join("briefs");
         fs::create_dir_all(root.join(".handoffs")).unwrap();
+        fs::create_dir_all(root.join("normal")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
         fs::write(root.join(".handoffs/ledger.json"),
             r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"Brief","status":"open","archived":null}]}"#).unwrap();
+        fs::write(root.join("normal/Brief.md"), "# Brief\nregistered text").unwrap();
+        fs::write(root.join("tests/Provider test.md"), "# Provider test\nnot in the ledger").unwrap();
         let store = sandbox.path().join("store");
         let mut backend = Backend::open(store.clone()).unwrap();
-        backend.settings.handoff_roots.clear();
-        assert!(backend.apply(Action::Import(sandbox.path().display().to_string())).is_err());
-        backend.apply(Action::Import(root.display().to_string())).unwrap();
-        // A new window remembers the folder and imports it without asking.
-        let again = Backend::open(store.clone()).unwrap();
-        assert_eq!(again.settings.handoff_roots, [root.display().to_string()]);
-        assert_eq!(again.import_roots().unwrap(), 1);
+        backend.page = 1;
+        // Pick the tests folder: only its own files are listed, unregistered ones included.
+        backend.apply(Action::Import(root.join("tests").display().to_string())).unwrap();
+        let view = backend.view().unwrap();
+        let titles: Vec<_> = view.rows.iter().map(|row| (row.title.as_str(), row.state.as_str())).collect();
+        assert_eq!(titles, [("↑ Up", "folder"), ("Provider test", "not registered")]);
+        backend.select(view.rows[1].key.clone());
+        let view = backend.view().unwrap();
+        assert!(view.detail.contains("not in the ledger"));
+        assert!(view.handoff_key.is_empty());
+        // Up, then into normal/: the registered brief shows its status, contents and checkpoints.
+        backend.select(format!("dir:{}", root.display()));
+        let view = backend.view().unwrap();
+        assert!(view.rows.iter().any(|row| row.title == "normal/") && view.rows.iter().any(|row| row.title == "tests/"));
+        backend.select(format!("dir:{}", root.join("normal").display()));
+        let view = backend.view().unwrap();
+        let brief = view.rows.iter().find(|row| row.title == "Brief").unwrap();
+        assert_eq!(brief.state, "open");
+        backend.select(brief.key.clone());
+        let view = backend.view().unwrap();
+        assert!(view.detail.contains("registered text"));
+        let key = view.handoff_key.clone();
+        assert!(!key.is_empty());
         let export = sandbox.path().join("export.json");
         fs::write(&export, r#"{"info":{"id":"ses_x","title":"T"},"messages":[{"id":"m1","type":"user","text":"hi"}]}"#).unwrap();
-        backend.page = 1;
-        let key = Handoffs::open(&store, false).unwrap().list().unwrap();
-        let key = serde_json::to_value(&key).unwrap()[0]["key"].as_str().unwrap().to_owned();
-        assert!(backend.apply(Action::Capture { key: String::new(), path: export.display().to_string() }).is_err());
-        backend.apply(Action::Capture { key: key.clone(), path: export.display().to_string() }).unwrap();
-        backend.select(key);
-        let view = backend.view().unwrap();
-        assert_eq!(view.checkpoints.len(), 1);
-        assert!(view.checkpoints[0].1.contains("1 messages"));
+        backend.apply(Action::Capture { key, path: export.display().to_string() }).unwrap();
+        backend.transcript = None;
+        assert_eq!(backend.view().unwrap().checkpoints.len(), 1);
+        // The folder is remembered for the next window.
+        let again = Backend::open(store).unwrap();
+        assert_eq!(again.settings.handoff_folder.as_deref(), Some(root.join("normal").to_str().unwrap()));
     }
 }
 

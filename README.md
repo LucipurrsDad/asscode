@@ -36,10 +36,12 @@ unless queued or running work is left; then it keeps working and the next
 window reconnects to it. **New job** sends a prompt to Claude, OpenAI or Ollama
 and streams the answer into the task view. Review task results and gameplay
 bundles, approve exact sandbox commands, and browse handoffs and saved
-sessions. Nothing asks for a typed path: your handoff folder is found (or
-chosen once in a folder dialog) and imported automatically, checkpoints are
-picked from a list, and policy, evidence and conversation exports come from the
-standard file chooser. Its Appearance page applies material
+sessions. Nothing asks for a typed path. The Handoffs page browses a real
+folder (your `to-do tasks` folder by default, or one picked with **Choose
+folder…**, remembered): its brief files and subfolders, **↑ Up** to go back.
+A brief shows its ledger status, or "not registered" when it is not in a
+handoff ledger; click it to read it. Checkpoints are picked from a list, and
+policy, evidence and conversation exports come from the standard file chooser. Its Appearance page applies material
 palettes to the whole GTK interface and can request the real compositor
 background effect. On KDE, the optical material follows the active **Mineral
 Glass** setting. The native backdrop uses GTK 4.24 or newer and a compositor
