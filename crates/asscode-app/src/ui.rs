@@ -51,6 +51,9 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
     });
     let _ = backend.import_roots();
     let mut providers = backend.detect_providers().ok().map(|()| backend.providers.clone());
+    // What the sidebar last showed (online, starting): any change is sent at once, on every page.
+    let mut shown_state = None;
+    let mut next_restart = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let mut notice = startup.take();
         let mut completed_action = false;
@@ -102,7 +105,21 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
             Err(error) => notice = Some(Err(error)),
             _ => {}
         }
-        // Queue and command approvals can change independently of this window.
+        // Restart a supervisor that went away on its own (at most every 3 seconds, never after the owner's Stop).
+        if std::time::Instant::now() >= next_restart {
+            next_restart = std::time::Instant::now() + Duration::from_secs(3);
+            match backend.keep_running() {
+                Ok(Some(text)) if notice.is_none() => notice = Some(Ok(text)),
+                Err(error) => notice = Some(Err(error)),
+                _ => {}
+            }
+        }
+        let state = (backend.supervisor_online(), backend.starting);
+        let state_changed = shown_state != Some(state);
+        shown_state = Some(state);
+        // Queue and command approvals can change independently of this window; the supervisor's state is shown at
+        // once on every page.
+        let force = force || state_changed;
         let view = if force || backend.page == 2 || is_task_page(backend.page) {
             match backend.view() {
                 Ok(view) if force || previous.as_ref() != Some(&view) => {

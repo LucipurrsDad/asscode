@@ -509,3 +509,49 @@ fn desktop_commits_real_operator_actions() {
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());
 }
+
+/// On any page (here Chat, the first page) the side panel learns at once when the supervisor comes online; it used to
+/// stay at "starting" until something else refreshed the view.
+#[test]
+#[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
+fn supervisor_state_reaches_the_window_on_every_page() {
+    let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+        .find(|path| path.is_file()).expect("cargo build first");
+    let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    unsafe { std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1") };
+    let backend = Backend::open(store.clone()).unwrap();
+    let (send, requests) = std::sync::mpsc::channel();
+    let (updates, receive) = std::sync::mpsc::channel();
+    let worker_thread = thread::spawn(move || worker(backend, requests, updates));
+    send.send(Request::Navigate(crate::backend::PAGE_CHAT)).unwrap();
+    // The page is shown (offline) first; only then does a supervisor come up.
+    let shown = Instant::now() + Duration::from_secs(5);
+    let mut offline_shown = false;
+    while Instant::now() < shown && !offline_shown {
+        if let Ok(update) = receive.recv_timeout(Duration::from_millis(200)) {
+            offline_shown = update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| !view.online);
+        }
+    }
+    assert!(offline_shown);
+    thread::sleep(Duration::from_millis(1500));
+    while receive.try_recv().is_ok() {}
+    let mut supervisor = std::process::Command::new(&exe).arg("--supervise").arg(&store)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen_online = false;
+    while Instant::now() < end && !seen_online {
+        if let Ok(update) = receive.recv_timeout(Duration::from_millis(200)) {
+            seen_online = update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| view.online);
+        }
+    }
+    asscode_core::supervisor::request_stop(&store).unwrap();
+    let _ = supervisor.wait();
+    let (done, finished) = std::sync::mpsc::channel();
+    let _ = send.send(Request::Shutdown(done));
+    let _ = finished.recv_timeout(Duration::from_secs(5));
+    let _ = worker_thread.join();
+    assert!(seen_online, "the Chat page never heard that the supervisor is online");
+}

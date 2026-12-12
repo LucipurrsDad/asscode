@@ -150,6 +150,8 @@ pub struct Backend {
     pub page: i32,
     pub selection: String,
     pub starting: bool,
+    /// The owner pressed Stop: do not start the supervisor again on our own until they press Start.
+    pub owner_stopped: bool,
     store: PathBuf,
     service: Option<Child>,
     transcript: Option<(String, String)>,
@@ -175,6 +177,7 @@ impl Backend {
             page: 0,
             selection: String::new(),
             starting: false,
+            owner_stopped: false,
             store,
             service: None,
             transcript: None,
@@ -219,6 +222,20 @@ impl Backend {
         let config = asscode_providers::Config::load()?;
         self.providers = asscode_providers::detect(&config);
         Ok(())
+    }
+
+    /// Whether a supervisor owns this store right now (a lock check, cheap enough for every tick).
+    pub fn supervisor_online(&self) -> bool {
+        supervisor::online(&self.store).unwrap_or(false)
+    }
+
+    /// The supervisor should run while the app is open: start it again when it went away without the owner pressing
+    /// Stop (for example the previous window's supervisor finishing its shutdown just after this window opened).
+    pub fn keep_running(&mut self) -> Result<Option<String>> {
+        if !self.autostart_enabled || self.owner_stopped || self.starting || supervisor::online(&self.store)? {
+            return Ok(None);
+        }
+        self.autostart()
     }
 
     /// Start the supervisor if no supervisor owns this store yet.
@@ -295,12 +312,15 @@ impl Backend {
     pub fn apply(&mut self, action: Action) -> Result<String> {
         match action {
             Action::Service(true) => {
+                self.owner_stopped = false;
                 ensure!(
                     !self.starting && !supervisor::online(&self.store)?,
                     "supervisor is already online or starting"
                 );
+                // Tests run from the test harness, so they name the desktop binary that serves as supervisor.
+                let exe = std::env::var_os("ASSCODE_SUPERVISOR_EXE").map(PathBuf::from).map_or_else(std::env::current_exe, Ok)?;
                 self.service = Some(
-                    Command::new(std::env::current_exe()?)
+                    Command::new(exe)
                         .arg("--supervise")
                         .arg(&self.store)
                         .stdin(Stdio::null())
@@ -312,6 +332,7 @@ impl Backend {
                 Ok("Starting supervisor…".into())
             }
             Action::Service(false) => {
+                self.owner_stopped = true;
                 supervisor::request_stop(&self.store)?;
                 Ok("Graceful shutdown requested.".into())
             }
@@ -949,6 +970,52 @@ fn new_policy(folder: &Path, home: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A supervisor that goes away without the owner's Stop (the previous window's, finishing its shutdown) is
+    /// replaced; after the owner's Stop it stays stopped. Uses the real desktop binary (cargo build first).
+    #[test]
+    #[ignore = "starts real supervisor processes from target/debug/asscode-desktop"]
+    fn the_supervisor_comes_back_unless_the_owner_stopped_it() {
+        use super::*;
+        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+            .find(|path| path.is_file()).expect("cargo build first");
+        unsafe { std::env::set_var("ASSCODE_SUPERVISOR_EXE", &exe) };
+        let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let store = dir.path().join("store");
+        let wait = |want: bool| {
+            for _ in 0..100 {
+                if supervisor::online(&store).unwrap_or(false) == want { return true; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            false
+        };
+        // The previous window's supervisor is still running when this window opens.
+        fs::create_dir_all(&store).unwrap();
+        fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut old = Command::new(&exe).arg("--supervise").arg(&store).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        assert!(wait(true), "old supervisor online");
+        let mut backend = Backend::open(store.clone()).unwrap();
+        // Other tests in this process switch autostart off through the environment; this one needs it on.
+        backend.autostart_enabled = true;
+        assert_eq!(backend.autostart().unwrap(), None, "an online supervisor is not started twice");
+        // ... and then finishes its shutdown.
+        supervisor::request_stop(&store).unwrap();
+        assert!(wait(false), "old supervisor gone");
+        let _ = old.wait();
+        assert!(backend.keep_running().unwrap().is_some(), "a new supervisor is started");
+        assert!(wait(true), "new supervisor online");
+        assert_eq!(backend.lifecycle_notice().unwrap().as_deref(), Some("Supervisor online."));
+        assert!(!backend.starting);
+        // The owner's Stop is respected.
+        backend.apply(Action::Service(false)).unwrap();
+        assert!(wait(false), "stopped");
+        for _ in 0..50 {
+            let _ = backend.lifecycle_notice();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(backend.keep_running().unwrap(), None, "not restarted after the owner's Stop");
+        assert!(!supervisor::online(&store).unwrap());
+    }
+
     #[test]
     fn new_policy_is_valid_and_refuses_private_folders() {
         let home = tempfile::tempdir().unwrap();
