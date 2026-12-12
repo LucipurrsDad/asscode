@@ -768,11 +768,11 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              and skips build output and dependencies unless the glob names them) or rg in bash; avoid grep -r over whole \
              folders.\n\
              - Look at pictures you make or need to check (renders, screenshots, previews) with view_image.\n\
-             - You cannot change the rules: AssCode's rules (in its Settings) and rule files (AGENTS.md, CLAUDE.md) are \
-             read-only for you, so a model can never rewrite the rules it is held to. If asked to add or change a rule, \
-             do not try; answer with three things: the exact rule text, that the owner can add it to the rules in \
-             AssCode's Settings, and this reason in your own words: models cannot change their own rules, so an agent can \
-             never loosen the rules it works under.\n\
+             - You cannot change the rules on your own. A change you make to a rule file (AGENTS.md, CLAUDE.md) is not \
+             written: it becomes a proposal the owner approves or denies on AssCode's Approvals page. AssCode's own rules \
+             (in its Settings) are out of your reach entirely: if a rule belongs there, write the exact rule text in your \
+             answer for the owner to add. Either way, tell the owner the change waits for them, and why, in your own \
+             words: models cannot change their own rules, so an agent can never loosen the rules it works under.\n\
              - Long commands (renders, bakes, builds, long test runs): bash with background: true returns a job id at \
              once and the job keeps running between turns; check it with bash_job (wait_secs to wait, action stop).\n\
              - bash {} the GPU{} and {} the network{}.",

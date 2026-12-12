@@ -10,6 +10,7 @@
 pub mod background;
 pub mod changes;
 pub mod qualify;
+pub mod rule_changes;
 pub mod scan;
 
 use anyhow::{Context, Result, ensure};
@@ -229,6 +230,22 @@ pub struct JobArgs {
     pub wait_secs: Option<u64>,
 }
 
+/// What a checked write did: written (with its undo checkpoint), or, for a rule file, proposed to the owner.
+enum Stored {
+    Written { path: String, bytes: usize, seq: u32 },
+    Proposed { path: String, id: String },
+}
+
+/// What a model is told when its change to a rule file became a proposal.
+fn proposed_note(path: &str, id: &str) -> String {
+    format!(
+        "not written yet: {path} is one of the owner's rule files, so the change was sent to the owner for approval \
+         (request {id}). It takes effect only if they allow it on AssCode's Approvals page. Models cannot change their own \
+         rules on their own, so an agent can never loosen the rules it works under. Do not try another way; say in your \
+         answer that the change is waiting for the owner's approval, and why."
+    )
+}
+
 /// One of the owner's folders in a sandbox plan: its place under the common parent, real path, overlay folders.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SandboxFolder {
@@ -395,7 +412,7 @@ impl AssCodeTools {
         &self,
         path: &str,
         make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
-    ) -> std::result::Result<(String, usize, u32), String> {
+    ) -> std::result::Result<Stored, String> {
         self.store_checked_up_to(path, make, WRITE_LIMIT)
     }
 
@@ -404,7 +421,7 @@ impl AssCodeTools {
         path: &str,
         make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
         limit: usize,
-    ) -> std::result::Result<(String, usize, u32), String> {
+    ) -> std::result::Result<Stored, String> {
         let relative = self.relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err("name a file".into());
@@ -457,6 +474,25 @@ impl AssCodeTools {
         if after.len() > limit {
             return Err(format!("content is larger than {} MiB", limit / (1024 * 1024)));
         }
+        // A model never changes the rules it works under on its own: a rule file change waits for the owner.
+        if asscode_policy::secrets::is_rules_file(&target_relative) {
+            if !created_dirs.is_empty() {
+                undo_dirs(&created_dirs);
+                return Err("the folder for that rule file does not exist yet; rule files can only be proposed in existing folders".into());
+            }
+            let shown = target_relative.display().to_string();
+            let id = rule_changes::propose(
+                &self.state.store,
+                &target,
+                &shown,
+                before.as_ref().map(|(bytes, _)| bytes.as_slice()),
+                &after,
+                &self.state.undo,
+                &target_relative,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            return Ok(Stored::Proposed { path: shown, id });
+        }
         // No write without a way back: the checkpoint must be on disk first.
         let recorded = if created_dirs.is_empty() {
             changes::record(&self.state.undo, &target_relative, before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)), &after)
@@ -486,7 +522,7 @@ impl AssCodeTools {
             let _ = fs::remove_file(&temporary);
             error.to_string()
         })?;
-        Ok((target_relative.display().to_string(), after.len(), seq))
+        Ok(Stored::Written { path: target_relative.display().to_string(), bytes: after.len(), seq })
     }
 
     /// Every regular file in the workspace as (relative path, full path): symlinks are never followed, `.git` is
@@ -741,7 +777,15 @@ impl AssCodeTools {
                     Some(source) => fs::read(source)
                         .map_err(|error| error.to_string())
                         .and_then(|bytes| self.store_checked_up_to(&change.path, |_| Ok(bytes), BASH_FILE_LIMIT))
-                        .map(|(_, bytes, seq)| format!("{} {} ({bytes} bytes, checkpoint {seq})", if change.existed { "M" } else { "A" }, change.path)),
+                        .map(|stored| match stored {
+                            Stored::Written { bytes, seq, .. } => {
+                                format!("{} {} ({bytes} bytes, checkpoint {seq})", if change.existed { "M" } else { "A" }, change.path)
+                            }
+                            Stored::Proposed { id, .. } => format!(
+                                "P {} (a rule file: not changed; proposed to the owner for approval as request {id})",
+                                change.path
+                            ),
+                        }),
                     None => self.delete_checked(&change.path).map(|seq| format!("D {} (checkpoint {seq})", change.path)),
                 }
             };
@@ -945,6 +989,9 @@ impl AssCodeTools {
     /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
     fn delete_checked(&self, path: &str) -> std::result::Result<u32, String> {
         let relative = self.relative(path)?;
+        if asscode_policy::secrets::is_rules_file(&relative) {
+            return Err("that is one of the owner's rule files: models cannot delete rules (if it should go, say so in your answer)".into());
+        }
         if let Some(refusal) = self.write_refusal(&relative) {
             return Err(refusal.into());
         }
@@ -1284,14 +1331,6 @@ impl AssCodeTools {
     /// Writes, edits and deletions are also refused anywhere inside a `.git` folder, whatever the policy says: git
     /// runs hooks and config from there on the owner's machine, outside the sandbox.
     fn write_refusal(&self, relative: &Path) -> Option<&'static str> {
-        if asscode_policy::secrets::is_rules_file(relative) {
-            return Some(
-                "that is one of the owner's rule files (AGENTS.md, CLAUDE.md): models may read the rules but never change \
-                 them, so a model cannot rewrite the rules it is held to. Do not try another way. Write the rule you would \
-                 add or change in your answer, word for word; the owner can add it to the rules in AssCode's Settings (or \
-                 to this file) if they agree",
-            );
-        }
         if relative.components().any(|part| part.as_os_str() == ".git") {
             return Some("AssCode never lets a model change a .git folder (git runs its hooks and config on your machine)");
         }
@@ -1501,7 +1540,10 @@ impl AssCodeTools {
         }
         let result = self
             .store_checked(&args.path, |_| Ok(args.content.clone().into_bytes()))
-            .map(|(path, bytes, seq)| format!("wrote {bytes} bytes to {path} (checkpoint {seq}, can be undone)"));
+            .map(|stored| match stored {
+                Stored::Written { path, bytes, seq } => format!("wrote {bytes} bytes to {path} (checkpoint {seq}, can be undone)"),
+                Stored::Proposed { path, id } => proposed_note(&path, &id),
+            });
         self.finish("write_file", json!({"path": args.path, "bytes": args.content.len()}), result)
     }
 
@@ -1530,7 +1572,12 @@ impl AssCodeTools {
                 }
                 Ok(after.into_bytes())
             })
-            .map(|(path, bytes, seq)| format!("replaced {replaced} occurrence(s) in {path}, now {bytes} bytes (checkpoint {seq}, can be undone)"));
+            .map(|stored| match stored {
+                Stored::Written { path, bytes, seq } => {
+                    format!("replaced {replaced} occurrence(s) in {path}, now {bytes} bytes (checkpoint {seq}, can be undone)")
+                }
+                Stored::Proposed { path, id } => proposed_note(&path, &id),
+            });
         self.finish("edit_file", log, result)
     }
 
@@ -1797,9 +1844,8 @@ impl AssCodeTools {
                     let started = UNIX_EPOCH + Duration::from_secs(spec.started);
                     let report = self.apply_plan(&spec.plan, started);
                     fs::write(&applied, &report).map_err(|error| error.to_string())?;
-                    for folder in &spec.plan.folders {
-                        let _ = fs::remove_dir_all(folder.upper.parent().unwrap_or(&folder.upper));
-                    }
+                    // The job's overlays (work/work has no permissions; remove_overlay opens it up first).
+                    remove_overlay(&dir);
                     report
                 }
             };

@@ -62,6 +62,8 @@ pub struct Snapshot {
     pub requests: BTreeMap<String, String>,
     /// Finished background jobs (id -> command, exit status).
     pub finished_jobs: BTreeMap<String, (String, String)>,
+    /// Rule changes a model proposed, waiting for the owner (id -> file).
+    pub rule_changes: BTreeMap<String, String>,
 }
 
 fn short(text: &str, length: usize) -> String {
@@ -106,6 +108,12 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target
             out.push((format!("A model asks to switch on {setting}"), "Click to answer in AssCode.".to_owned(), page(crate::backend::PAGE_CHAT)));
         }
     }
+    for (id, file) in &now.rule_changes {
+        if !before.rule_changes.contains_key(id) {
+            let target = Target { page: 2, key: Some(format!("rule:{id}")), chat: None };
+            out.push(("Rule change waiting for your approval".to_owned(), short(file, 120), target));
+        }
+    }
     for (id, (command, status)) in &now.finished_jobs {
         if !before.finished_jobs.contains_key(id) {
             out.push((format!("Background job finished ({status})"), short(command, 120), page(crate::backend::PAGE_CHAT)));
@@ -141,6 +149,9 @@ pub fn snapshot(store: &Path) -> Snapshot {
     }
     for request in asscode_store::settings::pending(store) {
         now.requests.insert(request.id, request.setting);
+    }
+    for proposal in asscode_mcp::rule_changes::pending(store) {
+        now.rule_changes.insert(proposal.id, proposal.shown);
     }
     for entry in fs::read_dir(asscode_mcp::background::jobs_dir(store)).into_iter().flatten().flatten() {
         let dir = entry.path();
@@ -327,12 +338,14 @@ mod tests {
         now.approvals.insert("7".into(), "deploy".into());
         now.requests.insert("r1".into(), "network".into());
         now.finished_jobs.insert("b1".into(), ("blender -b scene.blend".into(), "exit 0".into()));
+        now.rule_changes.insert("r1".into(), "AGENTS.md".into());
         let said = changes(&before, &now);
         let titles: Vec<&str> = said.iter().map(|(title, ..)| title.as_str()).collect();
         assert_eq!(titles, vec![
             "Job ready for review", "Job failed", "Answer ready", "A model asks you", "Command waiting for your approval",
-            "A model asks to switch on network", "Background job finished (exit 0)",
+            "A model asks to switch on network", "Rule change waiting for your approval", "Background job finished (exit 0)",
         ]);
+        assert_eq!(said[6].2, Target { page: 2, key: Some("rule:r1".into()), chat: None });
         assert!(said[1].1.contains("time budget") && said[3].1 == "Which colour?");
         // A click opens the thing: the job in Review, the chat, the Approvals page.
         assert_eq!(said[0].2, Target { page: crate::backend::PAGE_REVIEW, key: Some("j1".into()), chat: None });

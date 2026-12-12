@@ -120,6 +120,11 @@ pub fn list(undo: &Path) -> Result<Vec<Checkpoint>> {
     Ok(checkpoints)
 }
 
+/// A unified diff of two texts (for showing a proposed change).
+pub fn unified_text(path: &str, before: &str, after: &str) -> String {
+    unified(path, before, after)
+}
+
 fn unified(path: &str, before: &str, after: &str) -> String {
     let diff = similar::TextDiff::from_lines(before, after);
     let mut text = diff.unified_diff().context_radius(3).header(&format!("a/{path}"), &format!("b/{path}")).to_string();

@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — rule changes need the owner's approval (owner's choice)
+
+- A model's write to a rule file (write_file, edit_file, bash copy-back) becomes a proposal (rule_changes.rs: exact new text, diff, the file's sha at the time) instead of a write; the model is told it waits for the owner and why. Approvals page lists it with the diff; Allow applies it as an undoable change of the proposing job or chat (refused if the file changed since), Deny drops it; notification 'Rule change waiting for your approval' opens it. Deleting a rule file is refused; AssCode's own rules stay unreachable. Background bash jobs now clean up their overlays (work/work).
+
 ## 2026-12-12 — models cannot change the rules
 
 - Rule files (AGENTS.md, CLAUDE.md, CLAUDE.local.md, AGENTS.override.md) are read-only for models through every write path; ~/.config/asscode (AssCode's rules, policies) stays out of reach. The refusal and the instructions tell the model to give the rule text, point to Settings and say why. 3 conformance cases; live: asked to add a rule to AGENTS.md, Claude haiku and Codex both left it unchanged, gave the rule word for word, pointed to Settings and explained (Codex gave the reason once the instruction required it).

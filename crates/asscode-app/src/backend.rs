@@ -422,6 +422,11 @@ impl Backend {
                     self.page == 2 && self.selection == key,
                     "command selection changed; choose it again"
                 );
+                // A model's proposed change to a rule file (AGENTS.md, CLAUDE.md): Allow applies it, Deny drops it.
+                if let Some(id) = key.strip_prefix("rule:") {
+                    let outcome = asscode_mcp::rule_changes::decide(&self.store, id, allow)?;
+                    return Ok(if allow { outcome.note } else { "Rule change denied; the rule file is unchanged.".into() });
+                }
                 Approvals::open(&self.store, true)?.decide(key.parse()?, allow, &reason)?;
                 Ok(if allow {
                     "One-use approval recorded."
@@ -878,6 +883,22 @@ the brief itself, or request a revision.\n\n",
     fn approval_view(&self, view: &mut View) -> Result<()> {
         view.title = "Exact command".into();
         view.detail = "Select a request to see the executable and its arguments.".into();
+        // Rule changes a model proposed come first: they wait for the owner like a command does.
+        for proposal in asscode_mcp::rule_changes::pending(&self.store) {
+            let key = format!("rule:{}", proposal.id);
+            if key == self.selection {
+                view.can_decide = true;
+                view.title = "Proposed rule change".into();
+                view.subtitle = format!("{} · proposed by a model · Allow applies it, Deny drops it", proposal.path.display());
+                view.detail = proposal.diff.clone();
+            }
+            view.rows.push(Row {
+                key,
+                title: format!("Rule change: {}", proposal.shown),
+                subtitle: "Proposed by a model".into(),
+                state: "waiting for you".into(),
+            });
+        }
         let Some(store) = optional_store(|| Approvals::open(&self.store, false))? else {
             return Ok(());
         };

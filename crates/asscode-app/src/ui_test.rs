@@ -202,6 +202,23 @@ fn desktop_commits_real_operator_actions() {
         Approvals::open(&store, false).unwrap().list().unwrap()[0].state,
         "allowed"
     );
+    // A model's proposed rule change waits on the same page: its diff is shown, Allow applies it.
+    let rules = project.join("AGENTS.md");
+    fs::write(&rules, "- Use 4 spaces.\n").unwrap();
+    let proposal = asscode_mcp::rule_changes::propose(&store, &rules, "AGENTS.md", Some(b"- Use 4 spaces.\n"), b"- Use tabs.\n",
+        &sandbox.path().join("rule-undo"), std::path::Path::new("AGENTS.md")).unwrap();
+    let rule_key = format!("rule:{proposal}");
+    widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
+    widget::<gtk::ToggleButton>(&root, "nav-2").set_active(true);
+    wait_for(|| records.row_at_index(0).is_some_and(|row| row.widget_name() == rule_key.as_str()));
+    records.select_row(records.row_at_index(0).as_ref());
+    wait_for(|| edit_text(&detail).contains("+- Use tabs.") && edit_text(&detail).contains("-- Use 4 spaces."));
+    assert_eq!(fs::read_to_string(&rules).unwrap(), "- Use 4 spaces.\n", "nothing changes before Allow");
+    widget::<gtk::Button>(&root, "allow-command").emit_clicked();
+    wait_for(|| notice.text().contains("changed as proposed"));
+    assert_eq!(fs::read_to_string(&rules).unwrap(), "- Use tabs.\n");
+    assert!(asscode_mcp::rule_changes::pending(&store).is_empty());
+    fs::remove_file(&rules).unwrap();
 
     // Handoffs: the remembered folder is listed; open normal/, pick the brief, then its saved checkpoint.
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
