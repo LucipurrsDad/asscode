@@ -1270,7 +1270,7 @@ fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp:
         stream.push("Waiting for the local model guard…\n")?;
     }
     let mut round = 0;
-    let mut complete = |prompt: &str, schema: &Value| -> std::result::Result<String, Stop> {
+    let mut complete = |prompt: &str, schema: &str| -> std::result::Result<String, Stop> {
         round += 1;
         match &guard {
             Some(guard) => guard_round(guard, model, prompt, schema, dir, config.ollama_allow_cpu, round),
@@ -1283,11 +1283,11 @@ fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp:
 
 /// One round of the local tool loop through the guard: the prompt and schema go in files (replacing the last
 /// round's), the guard's schema-checked reply comes back. A reply that broke the schema or the context is retried once.
-fn guard_round(guard: &Path, model: &str, prompt: &str, schema: &Value, dir: &Path, allow_cpu: bool, round: usize) -> std::result::Result<String, Stop> {
+fn guard_round(guard: &Path, model: &str, prompt: &str, schema: &str, dir: &Path, allow_cpu: bool, round: usize) -> std::result::Result<String, Stop> {
     let (prompt_file, schema_file, out) = (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
     let _ = (fs::remove_file(&prompt_file), fs::remove_file(&schema_file));
     write_private(&prompt_file, prompt.as_bytes())?;
-    write_private(&schema_file, &serde_json::to_vec(schema)?)?;
+    write_private(&schema_file, schema.as_bytes())?;
     let mut code = 0;
     for _ in 0..2 {
         let _ = fs::remove_file(&out);
@@ -1348,7 +1348,7 @@ mod launch_tests {
             while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\n\
             echo '{\"action\":\"answer\"}' > \"$out\"\n").unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700)).unwrap();
-        let run = |round| guard_round(&guard, "m", "prompt", &json!({}), dir.path(), false, round);
+        let run = |round| guard_round(&guard, "m", "prompt", "{}", dir.path(), false, round);
         for round in 1..=3 {
             assert!(matches!(run(round), Ok(reply) if reply.contains("answer")), "round {round}");
         }

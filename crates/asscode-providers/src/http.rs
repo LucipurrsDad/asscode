@@ -20,15 +20,20 @@ fn connect(url: &str) -> Result<(TcpStream, String)> {
 }
 
 fn request(url: &str, method: &str, path: &str, body: Option<&Value>) -> Result<BufReader<TcpStream>> {
-    let (mut stream, host) = connect(url)?;
     let body = body.map(serde_json::to_vec).transpose()?.unwrap_or_default();
+    request_bytes(url, method, path, &body)
+}
+
+/// A request with a body given as JSON text (kept exactly as written, key order included).
+fn request_bytes(url: &str, method: &str, path: &str, body: &[u8]) -> Result<BufReader<TcpStream>> {
+    let (mut stream, host) = connect(url)?;
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n");
     if !body.is_empty() {
         head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     Ok(BufReader::new(stream))
 }
 
@@ -148,13 +153,18 @@ pub fn ollama_chat(url: &str, model: &str, prompt: &str, on_text: &mut dyn FnMut
     Ok(answer)
 }
 
-/// One reply that follows `schema` (no streaming), for AssCode's own tool loop when no guard is in between.
-pub fn ollama_generate(url: &str, model: &str, prompt: &str, schema: &Value) -> Result<String> {
-    let mut body = json!({"model": model, "prompt": prompt, "stream": false, "format": schema, "options": {"temperature": 0}, "keep_alive": "60s"});
-    if model.starts_with("qwen3") {
-        body["think"] = json!(false);
-    }
-    let mut reader = request(url, "POST", "/api/generate", Some(&body))?;
+/// One reply that follows `schema` (JSON text; its key order is the order the model writes the keys in), no
+/// streaming, for AssCode's own tool loop when no guard is in between.
+pub fn ollama_generate(url: &str, model: &str, prompt: &str, schema: &str) -> Result<String> {
+    let schema: &serde_json::value::RawValue = serde_json::from_str(schema).context("invalid reply schema")?;
+    let body = format!(
+        r#"{{"model":{},"prompt":{},"stream":false,"format":{},"options":{{"temperature":0}},"keep_alive":"60s"{}}}"#,
+        json!(model),
+        json!(prompt),
+        schema.get(),
+        if model.starts_with("qwen3") { r#","think":false"# } else { "" }
+    );
+    let mut reader = request_bytes(url, "POST", "/api/generate", body.as_bytes())?;
     let (chunked, length) = response_head(&mut reader)?;
     let mut text = String::new();
     body_lines(&mut reader, chunked, length, &mut |line| {

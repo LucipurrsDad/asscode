@@ -28,8 +28,10 @@ const RESULT_LIMIT: usize = 1_400;
 pub const MAX_ROUNDS: usize = 24;
 
 pub const RULES: &str = "You are a local assistant working through AssCode, one step per reply. Reply with exactly one \
-JSON object. To use a tool: {\"action\":\"tool\",\"tool\":\"<name>\",\"arguments\":{...}}. When you are done: \
-{\"action\":\"answer\",\"answer\":\"<your answer to the owner>\"}. You only see \
+JSON object. To use a tool: {\"thought\":\"<what you know and what to do next>\",\"action\":\"tool\",\"tool\":\"<name>\",\
+\"arguments\":{...}}. When you are done: {\"thought\":\"...\",\"action\":\"answer\",\"answer\":\"<your answer to the owner>\"}. \
+Do every step the task asks for before you answer. A file's text is not a result: only a command's exit status \
+shows whether tests pass, so run them with bash. You only see \
 the owner's folders through these tools; paths are relative to the workspace (\".\" is its root). Look at real files \
 instead of guessing; state as fact only what a tool result showed you. Never say a command ran unless a tool returned \
 its exit status. Prefer edit_file for small changes; every change can be undone by the owner. Rule files (AGENTS.md, \
@@ -38,39 +40,41 @@ characters: change big files with edit_file in pieces. If a tool refuses, do not
 call; say what was refused. Keep the answer short and to the point.";
 
 pub enum Action {
-    Tool { name: String, arguments: Value },
+    Tool { name: String, arguments: Value, thought: String },
     Answer(String),
 }
 
 pub struct Step {
+    pub thought: String,
     pub tool: String,
     pub arguments: Value,
     pub reply: Reply,
 }
 
-/// The JSON schema every reply must follow. Ollama turns it into a grammar the output must match, so it also bounds
-/// the reply: each tool's arguments have their own shape with no extra fields, and every string a maximum length. A
-/// free-form reply could run on until the context was full (seen live: a 7B model wrote for 15 minutes).
-pub fn schema(tools: &[Tool]) -> Value {
-    let mut variants: Vec<Value> = tools
+/// The JSON schema every reply must follow, as text. Ollama turns it into a grammar the output must match, so it
+/// also bounds the reply: each tool's arguments have their own shape with no extra fields, and every string a maximum
+/// length (a free-form reply once ran on for 15 minutes). The text keeps its key order, which is the order the model
+/// writes in: first a short thought (the guard runs without thinking mode), then the action, the tool, its arguments.
+pub fn schema(tools: &[Tool]) -> String {
+    let thought = format!(r#""thought":{{"type":"string","maxLength":{THOUGHT_LIMIT}}}"#);
+    let mut variants: Vec<String> = tools
         .iter()
         .map(|tool| {
-            json!({
-                "type": "object",
-                "properties": {"action": {"const": "tool"}, "tool": {"const": tool.name}, "arguments": bounded_arguments(&tool.input_schema)},
-                "required": ["action", "tool", "arguments"],
-                "additionalProperties": false
-            })
+            format!(
+                r#"{{"type":"object","properties":{{{thought},"action":{{"const":"tool"}},"tool":{{"const":{}}},"arguments":{}}},"required":["thought","action","tool","arguments"],"additionalProperties":false}}"#,
+                json!(tool.name),
+                bounded_arguments(&tool.input_schema)
+            )
         })
         .collect();
-    variants.push(json!({
-        "type": "object",
-        "properties": {"action": {"const": "answer"}, "answer": {"type": "string", "minLength": 1, "maxLength": ANSWER_LIMIT}},
-        "required": ["action", "answer"],
-        "additionalProperties": false
-    }));
-    json!({"type": "object", "anyOf": variants})
+    variants.push(format!(
+        r#"{{"type":"object","properties":{{{thought},"action":{{"const":"answer"}},"answer":{{"type":"string","minLength":1,"maxLength":{ANSWER_LIMIT}}}}},"required":["thought","action","answer"],"additionalProperties":false}}"#
+    ));
+    format!(r#"{{"type":"object","anyOf":[{}]}}"#, variants.join(","))
 }
+
+/// Characters in the model's thought before each action, at most.
+const THOUGHT_LIMIT: usize = 300;
 
 /// Characters in the final answer, at most.
 const ANSWER_LIMIT: usize = 2_000;
@@ -94,28 +98,36 @@ fn cut_argument(arguments: &Value) -> Option<String> {
     })
 }
 
-/// A tool's argument schema with every value bounded: file content and edits get the most room, names and paths little.
-fn bounded_arguments(schema: &Value) -> Value {
-    let mut properties = serde_json::Map::new();
+/// A tool's argument schema (as text) with every value bounded; short values (paths, names) come before long ones
+/// (content), so the model names the file before writing it.
+fn bounded_arguments(schema: &Value) -> String {
+    let mut properties: Vec<(usize, String, String)> = Vec::new();
     for (name, spec) in schema["properties"].as_object().into_iter().flatten() {
         let kinds: Vec<&str> = match &spec["type"] {
             Value::String(kind) => vec![kind.as_str()],
             Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
             _ => vec![],
         };
-        let bounded = match kinds.iter().find(|kind| **kind != "null") {
-            Some(&"string") => {
-                json!({"type": "string", "maxLength": string_limit(name)})
-            }
-            Some(&"integer") => json!({"type": "integer", "minimum": 0, "maximum": 1_000_000}),
-            Some(&"boolean") => json!({"type": "boolean"}),
+        let (order, bounded) = match kinds.iter().find(|kind| **kind != "null") {
+            Some(&"string") => (string_limit(name), format!(r#"{{"type":"string","maxLength":{}}}"#, string_limit(name))),
+            Some(&"integer") => (0, r#"{"type":"integer","minimum":0,"maximum":1000000}"#.to_owned()),
+            Some(&"boolean") => (0, r#"{"type":"boolean"}"#.to_owned()),
             // Nothing the local tools take; left out rather than offered unbounded.
             _ => continue,
         };
-        properties.insert(name.clone(), bounded);
+        properties.push((order, name.clone(), bounded));
     }
-    let required: Vec<&Value> = schema["required"].as_array().into_iter().flatten().filter(|name| name.as_str().is_some_and(|name| properties.contains_key(name))).collect();
-    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    properties.sort_by_key(|(order, _, _)| *order);
+    let required: Vec<String> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| properties.iter().any(|(_, known, _)| known == name))
+        .map(|name| json!(name).to_string())
+        .collect();
+    let listed: Vec<String> = properties.iter().map(|(_, name, bounded)| format!("{}:{bounded}", json!(name))).collect();
+    format!(r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#, listed.join(","), required.join(","))
 }
 
 /// One line per tool: its name, parameters (`?` = optional) and the first sentence of its description.
@@ -187,7 +199,8 @@ pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String 
     let mut hidden = 0;
     for (index, step) in steps.iter().enumerate().rev() {
         let status = if step.reply.is_error { "error" } else { "ok" };
-        let call = format!("{}. {} {}", index + 1, step.tool, cut(&step.arguments.to_string(), 300));
+        let why = if step.thought.is_empty() { String::new() } else { format!(" (you thought: {})", cut(&step.thought, 200)) };
+        let call = format!("{}. {} {}{why}", index + 1, step.tool, cut(&step.arguments.to_string(), 300));
         let full = format!("{call}\nResult ({status}):\n{}\n", cut(step.reply.text.trim(), RESULT_LIMIT));
         let short = format!("{call} → {status} (result no longer shown)\n");
         if hidden == 0 && full.chars().count() <= left {
@@ -237,7 +250,8 @@ pub fn parse(reply: &str) -> Result<Action, String> {
             {
                 object.remove("tool");
             }
-            Ok(Action::Tool { name: name.to_owned(), arguments })
+            let thought = value["thought"].as_str().unwrap_or_default().trim().to_owned();
+            Ok(Action::Tool { name: name.to_owned(), arguments, thought })
         }
         _ => Err("no action (\"tool\" or \"answer\")".into()),
     }
@@ -249,7 +263,7 @@ pub fn run(
     rules: &str,
     task: &str,
     tools: &[Tool],
-    complete: &mut dyn FnMut(&str, &Value) -> Result<String, Stop>,
+    complete: &mut dyn FnMut(&str, &str) -> Result<String, Stop>,
     call: &mut dyn FnMut(&str, Value) -> anyhow::Result<Reply>,
     stream: &mut Stream,
 ) -> Result<String, Stop> {
@@ -267,7 +281,7 @@ pub fn run(
                 stream.push(&format!("\n{answer}"))?;
                 return Ok(answer);
             }
-            Ok(Action::Tool { name, arguments }) => {
+            Ok(Action::Tool { name, arguments, thought }) => {
                 // The same call three times in a row is a loop, not progress.
                 let repeats = steps.iter().rev().take(2).filter(|step| step.tool == name && step.arguments == arguments).count();
                 if repeats == 2 {
@@ -285,7 +299,7 @@ pub fn run(
                 } else {
                     Reply { text: format!("{name} is not one of your tools"), is_error: true }
                 };
-                steps.push(Step { tool: name, arguments, reply });
+                steps.push(Step { thought, tool: name, arguments, reply });
             }
             Err(problem) => {
                 bad_replies += 1;
@@ -313,7 +327,7 @@ mod tests {
     }
 
     fn step(tool: &str, text: &str) -> Step {
-        Step { tool: tool.into(), arguments: json!({"path": "a.txt"}), reply: Reply { text: text.into(), is_error: false } }
+        Step { thought: String::new(), tool: tool.into(), arguments: json!({"path": "a.txt"}), reply: Reply { text: text.into(), is_error: false } }
     }
 
     #[test]
@@ -338,7 +352,14 @@ mod tests {
 
     #[test]
     fn the_schema_bounds_every_reply() {
-        let schema = schema(&[tool("read_file")]);
+        let text = schema(&[tool("read_file")]);
+        // The model writes keys in the schema's order: thought, action, tool, then the arguments.
+        let at = |key: &str| text.find(&format!("\"{key}\":")).unwrap();
+        assert!(at("thought") < at("action") && at("action") < at("tool") && at("tool") < at("arguments"), "{text}");
+        let write = schema(&[Tool { name: "write_file".into(), description: String::new(),
+            input_schema: json!({"type":"object","properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["content","path"]})}]);
+        assert!(write.find("\"path\":").unwrap() < write.find("\"content\":").unwrap(), "the file is named before its content");
+        let schema: Value = serde_json::from_str(&text).unwrap();
         let variants = schema["anyOf"].as_array().unwrap();
         assert_eq!(variants.len(), 2);
         let arguments = &variants[0]["properties"]["arguments"];
@@ -361,7 +382,7 @@ mod tests {
     fn replies_are_parsed_strictly() {
         assert!(matches!(parse(r#"{"action":"answer","answer":"done"}"#), Ok(Action::Answer(a)) if a == "done"));
         assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"command":"ls"},"answer":""}"#),
-            Ok(Action::Tool { name, arguments }) if name == "bash" && arguments["command"] == "ls"));
+            Ok(Action::Tool { name, arguments, .. }) if name == "bash" && arguments["command"] == "ls"));
         assert!(parse(r#"{"action":"tool","tool":"none","arguments":{},"answer":""}"#).is_err());
         assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"tool":"bash","command":"ls"},"answer":""}"#),
             Ok(Action::Tool { arguments, .. }) if arguments == json!({"command": "ls"})));
@@ -369,7 +390,7 @@ mod tests {
         assert!(parse("I will read the file").is_err());
     }
 
-    fn scripted(replies: Vec<&'static str>) -> impl FnMut(&str, &Value) -> Result<String, Stop> {
+    fn scripted(replies: Vec<&'static str>) -> impl FnMut(&str, &str) -> Result<String, Stop> {
         let mut replies = replies.into_iter();
         move |_, _| Ok(replies.next().unwrap_or(r#"{"action":"answer","tool":"none","arguments":{},"answer":"fallback"}"#).to_owned())
     }

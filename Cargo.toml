@@ -31,7 +31,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 rusqlite = "0.44"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
 signal-hook = "0.4"
 toml = "0.8"
