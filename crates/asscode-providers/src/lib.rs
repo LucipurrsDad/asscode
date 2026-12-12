@@ -1273,28 +1273,36 @@ fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp:
     let mut complete = |prompt: &str, schema: &Value| -> std::result::Result<String, Stop> {
         round += 1;
         match &guard {
-            Some(guard) => {
-                let (prompt_file, schema_file, out) = (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
-                write_private(&prompt_file, prompt.as_bytes())?;
-                write_private(&schema_file, &serde_json::to_vec(schema)?)?;
-                // One retry: a reply that broke the schema or the context is not the end of the run.
-                for attempt in 0..2 {
-                    let _ = fs::remove_file(&out);
-                    match process::run_guard(guard, model, &prompt_file, &schema_file, &out, config.ollama_allow_cpu)? {
-                        0 => return Ok(fs::read_to_string(&out).context("the guard wrote no answer")?),
-                        3 => return Err(Stop::Blocked(
-                            "the local model guard is busy or the GPU is in use (for example by a game or Unreal); retry later".into())),
-                        _ if attempt == 0 => continue,
-                        code => return Err(Stop::Failed(anyhow::anyhow!("the local model guard exited with status {code} in round {round}"))),
-                    }
-                }
-                unreachable!()
-            }
+            Some(guard) => guard_round(guard, model, prompt, schema, dir, config.ollama_allow_cpu, round),
             None => Ok(http::ollama_generate(&config.ollama_url, model, prompt, schema)?),
         }
     };
     let mut call = |name: &str, arguments: Value| client.call(name, arguments);
     local_tools::run(rules, task, &tools, &mut complete, &mut call, stream)
+}
+
+/// One round of the local tool loop through the guard: the prompt and schema go in files (replacing the last
+/// round's), the guard's schema-checked reply comes back. A reply that broke the schema or the context is retried once.
+fn guard_round(guard: &Path, model: &str, prompt: &str, schema: &Value, dir: &Path, allow_cpu: bool, round: usize) -> std::result::Result<String, Stop> {
+    let (prompt_file, schema_file, out) = (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
+    let _ = (fs::remove_file(&prompt_file), fs::remove_file(&schema_file));
+    write_private(&prompt_file, prompt.as_bytes())?;
+    write_private(&schema_file, &serde_json::to_vec(schema)?)?;
+    let mut code = 0;
+    for _ in 0..2 {
+        let _ = fs::remove_file(&out);
+        code = process::run_guard(guard, model, &prompt_file, &schema_file, &out, allow_cpu)?;
+        match code {
+            0 => return Ok(fs::read_to_string(&out).context("the guard wrote no answer")?),
+            3 => {
+                return Err(Stop::Blocked(
+                    "the local model guard is busy or the GPU is in use (for example by a game or Unreal); retry later".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(Stop::Failed(anyhow::anyhow!("the local model guard exited with status {code} in round {round}")))
 }
 
 /// Path of the live transcript and the task it belongs to, for the desktop.
@@ -1327,6 +1335,26 @@ impl Mcp {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    /// Every round of the tool loop goes through the guard in the same folder: the second must not trip over the
+    /// first one's files, and a failed reply is retried once.
+    #[test]
+    fn guard_rounds_follow_each_other_in_one_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = dir.path().join("guard");
+        // A fake guard: fails once when told to (flag file), else writes a reply to --out.
+        fs::write(&guard, "#!/bin/sh\nd=$(dirname \"$0\")\nif [ -e \"$d/fail-once\" ]; then rm \"$d/fail-once\"; exit 4; fi\n\
+            while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\n\
+            echo '{\"action\":\"answer\"}' > \"$out\"\n").unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |round| guard_round(&guard, "m", "prompt", &json!({}), dir.path(), false, round);
+        for round in 1..=3 {
+            assert!(matches!(run(round), Ok(reply) if reply.contains("answer")), "round {round}");
+        }
+        fs::write(dir.path().join("fail-once"), "").unwrap();
+        assert!(run(4).is_ok(), "one failed reply is retried");
+    }
 
     #[test]
     fn quoting_tool_markup_is_not_pretending() {

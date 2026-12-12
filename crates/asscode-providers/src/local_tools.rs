@@ -175,7 +175,13 @@ pub fn parse(reply: &str) -> Result<Action, String> {
             if name.is_empty() || name == "none" {
                 return Err("a tool call without a tool name".into());
             }
-            let arguments = if value["arguments"].is_object() { value["arguments"].clone() } else { json!({}) };
+            let mut arguments = if value["arguments"].is_object() { value["arguments"].clone() } else { json!({}) };
+            // Small models often repeat the tool's name inside its arguments.
+            if let Some(object) = arguments.as_object_mut()
+                && object.get("tool").and_then(Value::as_str) == Some(name)
+            {
+                object.remove("tool");
+            }
             Ok(Action::Tool { name: name.to_owned(), arguments })
         }
         _ => Err("no action (\"tool\" or \"answer\")".into()),
@@ -272,6 +278,8 @@ mod tests {
         assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"command":"ls"},"answer":""}"#),
             Ok(Action::Tool { name, arguments }) if name == "bash" && arguments["command"] == "ls"));
         assert!(parse(r#"{"action":"tool","tool":"none","arguments":{},"answer":""}"#).is_err());
+        assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"tool":"bash","command":"ls"},"answer":""}"#),
+            Ok(Action::Tool { arguments, .. }) if arguments == json!({"command": "ls"})));
         assert!(parse(r#"{"action":"answer","tool":"none","arguments":{},"answer":"  "}"#).is_err());
         assert!(parse("I will read the file").is_err());
     }
