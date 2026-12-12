@@ -27,6 +27,12 @@ pub struct Places {
 impl Places {
     /// `$XDG_CONFIG_HOME/asscode/policies/folders.toml` (default `~/.config/...`).
     pub fn from_env() -> Result<Self> {
+        // Tests run in parallel in one process and share its environment: a test that has not set a private config
+        // folder must get none, never the owner's real one.
+        #[cfg(test)]
+        if std::env::var_os("XDG_CONFIG_HOME").is_none_or(|config| !PathBuf::from(config).starts_with("/tmp")) {
+            anyhow::bail!("tests never use the owner's real config (no private XDG_CONFIG_HOME under /tmp)");
+        }
         let home = PathBuf::from(std::env::var_os("HOME").context("no home folder")?);
         let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config"));
         Ok(Self { policy: config.join("asscode/policies/folders.toml"), home })

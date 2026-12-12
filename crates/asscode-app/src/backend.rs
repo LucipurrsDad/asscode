@@ -691,7 +691,7 @@ impl Backend {
         {
             let entry = serde_json::to_value(entry)?;
             view.detail.push_str(&format!("Brief: {} ({})\n\n", string(&entry, "title"), string(&entry, "file")));
-            if let Some(page) = review_page(Path::new(&string(&entry, "source_root")), &entry["entry"]["file"].as_str().unwrap_or_default().to_owned()) {
+            if let Some(page) = review_page(Path::new(&string(&entry, "source_root")), entry["entry"]["file"].as_str().unwrap_or_default()) {
                 view.review_page = page.to_string_lossy().into_owned();
             }
         }
