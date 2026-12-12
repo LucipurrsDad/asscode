@@ -389,6 +389,12 @@ fn desktop_commits_real_operator_actions() {
     assert!(!logs.is_active());
     logs.set_active(true);
     assert!(asscode_store::settings::load(&store).session_logs);
+    // The box shows what is on disk when Settings opens (written elsewhere meanwhile).
+    fs::create_dir_all(config_home.join("asscode")).unwrap();
+    fs::write(config_home.join("asscode/AGENTS.md"), "Written outside the app.").unwrap();
+    widget::<gtk::ToggleButton>(&root, "nav-0").set_active(true);
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    wait_for(|| { let buffer = widget::<gtk::TextView>(&root, "global-instructions").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == "Written outside the app." });
     widget::<gtk::TextView>(&root, "global-instructions").buffer().set_text("Answer briefly.");
     widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
     assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");

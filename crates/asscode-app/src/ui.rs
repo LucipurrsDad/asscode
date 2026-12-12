@@ -707,8 +707,17 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     instructions_scroll.set_min_content_height(120);
     instructions_scroll.set_vexpand(true);
     instructions_scroll.add_css_class("material-card");
-    if let Some(path) = &instructions_path {
-        instructions_view.buffer().set_text(&std::fs::read_to_string(path).unwrap_or_default());
+    // Read the file whenever Settings is shown, so the box never holds an older copy that Save would write back.
+    {
+        let view = instructions_view.clone();
+        let path = instructions_path.clone();
+        let reload = move || {
+            if let Some(path) = &path {
+                view.buffer().set_text(&std::fs::read_to_string(path).unwrap_or_default());
+            }
+        };
+        reload();
+        settings_view.connect_map(move |_| reload());
     }
     settings_view.append(&instructions_scroll);
     let save_instructions = gtk::Button::with_label("Save instructions");

@@ -200,3 +200,15 @@ fn a_chosen_model_is_used() {
         println!("{model}: ok ({} chars streamed), CLI used {}", stream.len(), result["model_used"]);
     }
 }
+
+#[test]
+#[ignore = "uses the Claude plan; reads the owner's real ~/.config/asscode/AGENTS.md"]
+fn the_owners_rules_reach_the_model() {
+    let dir = store();
+    let store = dir.path();
+    let made = chat::create(store, Provider::Claude, Some("haiku".into()), None).unwrap();
+    let turn = chat::send(store, &made.id, "Quote verbatim the first heading line of the owner's instructions you were given, nothing else.").unwrap();
+    assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
+    let reply = last(store, &made.id).text;
+    assert!(reply.contains("Owner rules for AssCode sessions"), "{reply}");
+}
