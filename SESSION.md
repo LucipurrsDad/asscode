@@ -33,3 +33,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night, review):** fixed new-folder writes, workspace path in instructions, remembered tools checkbox; Codex signed in and qualified (11/11).
 
 **2026-12-12 (night, models):** named model lists (Fable/Opus/... and Codex's account list), Claude sign-in in Settings, model_used shown.
+
+**2026-12-12 (night, secrets):** hidden paths + secret guard across all tools; Documents policy hides the recovery codes.

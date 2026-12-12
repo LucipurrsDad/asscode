@@ -27,6 +27,13 @@ pub struct Profile {
     /// "my own MCP servers" setting is on, and only with the tools listed.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, ExternalServer>,
+    /// Workspace paths models may never see: not read, listed, searched or visible in bash (protected paths may be
+    /// read but never changed).
+    #[serde(default)]
+    pub hidden: Vec<PathBuf>,
+    /// Files the built-in secret guard would hide that this workspace's models may use anyway (exact paths).
+    #[serde(default)]
+    pub secrets_allowed: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

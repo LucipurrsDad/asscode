@@ -72,6 +72,15 @@ images, archives, objects).
 
 Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the desktop task view).
 
+## Hidden paths and secrets
+
+Every tool, bash included, treats two kinds of path as invisible: the policy's `hidden` list and anything the
+built-in secret guard recognises (`asscode-policy/src/secrets.rs`): recovery and backup codes, `.env*` (not
+`.env.example`), private keys (`id_rsa*`, `*.key`, key-named `*.pem`, keystores), credential and token files,
+and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. They are not read, listed, found, searched or changed;
+in bash they read as empty files and changes to them are not applied. `secrets_allowed` lists exceptions.
+Public certificates (`cacert.pem`) stay visible because tools need them.
+
 ## Diff and undo
 
 Before `write_file` changes anything it saves a checkpoint in the job's `undo/` folder: the old bytes and

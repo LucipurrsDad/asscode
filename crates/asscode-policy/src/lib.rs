@@ -279,3 +279,4 @@ fn png(data: &[u8], min_width: u32, min_height: u32, required_tiles: u8) -> Resu
     );
     Ok(json!({"width": width, "height": height, "detailed_tiles": detailed}))
 }
+pub mod secrets;

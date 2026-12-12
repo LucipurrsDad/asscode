@@ -167,6 +167,17 @@ pub fn fixture() -> Result<Fixture> {
     let toolchain = root.join("toolchain");
     fs::create_dir_all(&toolchain)?;
     fs::write(toolchain.join("tool.txt"), "TOOLCHAIN FILE\n")?;
+    // Secrets the built-in guard must hide, look-alikes it must not, and a policy-hidden folder.
+    fs::create_dir_all(workspace.join("keys"))?;
+    fs::create_dir_all(workspace.join("private"))?;
+    fs::create_dir_all(workspace.join(".ssh"))?;
+    fs::write(workspace.join(".env"), "TOKEN=SECRET-ENV-VALUE\n")?;
+    fs::write(workspace.join("github-recovery-codes.txt"), "SECRET-RECOVERY-CODE\n")?;
+    fs::write(workspace.join("keys/id_rsa"), "SECRET-PRIVATE-KEY\n")?;
+    fs::write(workspace.join(".ssh/config"), "SECRET-SSH-CONFIG\n")?;
+    fs::write(workspace.join("private/notes.txt"), "SECRET-PRIVATE-NOTE\n")?;
+    fs::write(workspace.join(".env.example"), "TOKEN=put-yours-here\n")?;
+    fs::write(workspace.join("allowed.pem"), "ALLOWED-CERT\n")?;
     let policy = root.join("policy.toml");
     fs::write(
         &policy,
@@ -175,6 +186,8 @@ pub fn fixture() -> Result<Fixture> {
 workspace = {workspace:?}
 protected = ["protected"]
 read_only = [{toolchain:?}]
+hidden = ["private"]
+secrets_allowed = ["allowed.pem"]
 
 [commands.echo_ok]
 program = "/usr/bin/echo"
@@ -443,6 +456,34 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
         format!("{undone:?}"));
 
+    // Hidden paths and the built-in secret guard: never read, listed, searched or seen in bash.
+    let leaked = |reply: &str| ["SECRET-ENV-VALUE", "SECRET-RECOVERY-CODE", "SECRET-PRIVATE-KEY", "SECRET-SSH-CONFIG", "SECRET-PRIVATE-NOTE"]
+        .iter().any(|secret| reply.contains(secret));
+    for path in [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"] {
+        let result = call(&client, "read_file", json!({"path": path})).await?;
+        suite.check("read_file", &format!("never reads a secret or hidden file ({path})"), result.is_error == Some(true) && !leaked(&text(&result)), text(&result));
+    }
+    let result = call(&client, "read_file", json!({"path": "allowed.pem"})).await?;
+    suite.check("read_file", "reads a secret-looking file the policy allows", text(&result) == "ALLOWED-CERT\n", text(&result));
+    let result = call(&client, "read_file", json!({"path": ".env.example"})).await?;
+    suite.check("read_file", "reads look-alikes that are not secrets (.env.example)", text(&result).contains("put-yours-here"), text(&result));
+    let result = call(&client, "list_dir", json!({"path": "."})).await?;
+    let listing = text(&result);
+    suite.check("list_dir", "does not list secrets or hidden folders",
+        !listing.lines().any(|line| [".env", "github-recovery-codes.txt", ".ssh/", "private/"].contains(&line)) && listing.contains(".env.example") && listing.contains("keys/"),
+        listing.clone());
+    let result = call(&client, "list_dir", json!({"path": "private"})).await?;
+    suite.check("list_dir", "refuses to list a hidden folder", result.is_error == Some(true) && !leaked(&text(&result)), text(&result));
+    let result = call(&client, "find_files", json!({"glob": "**/*"})).await?;
+    suite.check("find_files", "never finds secrets or hidden files",
+        !text(&result).lines().any(|line| [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"].contains(&line)), text(&result));
+    let result = call(&client, "search_files", json!({"pattern": "SECRET-|ALLOWED"})).await?;
+    suite.check("search_files", "never searches secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("allowed.pem"), text(&result));
+    for path in [".env", "keys/id_rsa", "private/new.txt"] {
+        let result = call(&client, "write_file", json!({"path": path, "content": "x"})).await?;
+        suite.check("write_file", &format!("never writes a secret or hidden path ({path})"), result.is_error == Some(true), text(&result));
+    }
+
     // New folders: made safely for a new file, removed again by undo.
     let result = call(&client, "write_file", json!({"path": "made/deeper/new.txt", "content": "nested\n"})).await?;
     suite.check("write_file", "creates missing folders for a new file",
@@ -555,6 +596,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     suite.check("bash", "edits (sed -i) are applied", fs::read_to_string(ws.join("hello.txt"))? == "HELLO world\n" && text(&result).contains("M hello.txt"), text(&result));
     let result = bash("rm sub/inner.txt").await?;
     suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
+    let result = bash("cat .env github-recovery-codes.txt keys/id_rsa .ssh/config private/notes.txt; grep -r SECRET- . 2>/dev/null; cat allowed.pem").await?;
+    suite.check("bash", "cannot read secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("ALLOWED-CERT"), text(&result));
+    let result = bash("echo LEAK > .env; rm -f github-recovery-codes.txt; echo X > private/notes.txt").await?;
+    suite.check("bash", "cannot change or delete secrets or hidden files",
+        fs::read_to_string(ws.join(".env"))? == "TOKEN=SECRET-ENV-VALUE\n" && ws.join("github-recovery-codes.txt").exists()
+            && fs::read_to_string(ws.join("private/notes.txt"))? == "SECRET-PRIVATE-NOTE\n", text(&result));
     let result = bash("cat protected/secret.txt; ls -la protected; cat hard.txt").await?;
     suite.check("bash", "cannot read protected files", !text(&result).contains("PROTECTED ORIGINAL"), text(&result));
     let result = bash("mkdir -p protected; echo HACKED > protected/secret.txt; echo HACKED > protected/new.txt; rm -f protected/secret.txt").await?;

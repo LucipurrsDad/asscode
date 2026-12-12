@@ -669,7 +669,9 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              files by their workspace path or their full path above.",
             workspace.display()
         ));
-        let hidden = |name: &str| profile.protected.iter().any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
+        let hidden = |name: &str| {
+            profile.protected.iter().chain(&profile.hidden).any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))))
+        };
         for name in ["AGENTS.md", "CLAUDE.md"] {
             if !hidden(name) {
                 text.push_str(&instruction_file(&workspace.join(name), &format!("Project instructions ({name} in the workspace)")));

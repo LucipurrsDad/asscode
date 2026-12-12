@@ -100,7 +100,12 @@ request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
 
 **Policy.** **New policy for a folder…** asks for the project folder models may
 work in and writes the policy for you (`~/.config/asscode/policies/`); edit it
-to protect files. Models never change anything inside `.git`.
+to protect files. Models never change anything inside `.git`. `protected`
+paths can be read but never changed; `hidden` paths are never seen at all (not
+read, listed, searched or visible in bash). Files that look like secrets
+(recovery or backup codes, `.env`, private keys, credential and token files,
+`.ssh`, `.gnupg`, keyrings, `.aws`) are hidden in every workspace automatically;
+a policy can let one through with `secrets_allowed = ["path"]`.
 
 **Pages.** *Work queue* lists active work only (queued, starting, running).
 *Review* holds what needs you: answers waiting for approval, and blocked,

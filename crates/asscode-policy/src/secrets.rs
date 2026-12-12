@@ -1,0 +1,97 @@
+//! The built-in secret guard: file and folder names that usually hold secrets (keys, recovery codes, tokens,
+//! credentials). Every workspace hides them from models unless its policy lists the path in `secrets_allowed`.
+use std::path::{Component, Path};
+
+/// Folders whose whole contents are secret.
+const SECRET_DIRS: [&str; 7] = [".ssh", ".gnupg", ".password-store", "keyrings", ".aws", ".kube", ".docker"];
+
+/// Whether a workspace-relative path looks like a secret (by its name or a folder it is in).
+pub fn looks_secret(relative: &Path) -> bool {
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some(name) = parts.last() else { return false };
+    parts.iter().any(|part| SECRET_DIRS.contains(&part.as_str())) || secret_name(name)
+}
+
+fn secret_name(name: &str) -> bool {
+    // Examples and public halves are not secret.
+    let harmless = [".example", ".sample", ".template", ".dist", ".pub"];
+    if harmless.iter().any(|suffix| name.ends_with(suffix)) {
+        return false;
+    }
+    let exact = [
+        ".env", ".netrc", ".pypirc", ".npmrc", ".git-credentials", ".pgpass", "credentials", "credentials.json",
+        "credentials.toml", "credentials.yaml", "credentials.yml", "secrets.json", "secrets.toml", "secrets.yaml",
+        "secrets.yml", "auth.json", "token", "token.json", "tokens.json", "client_secret.json", "service-account.json",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts", "authorized_keys",
+    ];
+    if exact.contains(&name) {
+        return true;
+    }
+    let extensions = [".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx", ".gpg", ".asc", ".ovpn", ".token"];
+    if extensions.iter().any(|extension| name.ends_with(extension)) {
+        return true;
+    }
+    // .pem is mostly public certificates (CA bundles that tools need); hidden only when it names a private key.
+    if name.ends_with(".pem") && ["key", "priv", "secret", "id_"].iter().any(|word| name.contains(word)) {
+        return true;
+    }
+    if name.starts_with(".env.") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") {
+        return true;
+    }
+    let words = ["recovery-codes", "recovery_codes", "recoverycodes", "backup-codes", "backup_codes", "recovery-key", "recovery_key", "seed-phrase", "seed_phrase", "private-key", "private_key", "api-key", "api_key", "apikey"];
+    words.iter().any(|word| name.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_secret;
+    use std::path::Path;
+
+    #[test]
+    fn secrets_are_recognised() {
+        for secret in [
+            "github-recovery-codes.txt", ".env", ".env.local", "config/.env.production", "certs/server-key.pem", "private.pem", "tls.key",
+            "id_rsa", "id_ed25519", ".ssh/config", "home/.gnupg/pubring.kbx", "auth.json", ".git-credentials",
+            "Backup_Codes.txt", "steam-api-key.txt", "vault.kdbx", ".aws/credentials",
+        ] {
+            assert!(looks_secret(Path::new(secret)), "{secret} should be hidden");
+        }
+        for plain in [
+            ".env.example", "id_rsa.pub", "README.md", "src/keyboard.rs", "keys/README.md", "Cargo.toml", "monkey.png",
+            "token_bucket.rs", "docs/environment.md", "SESSION.md", "certifi/cacert.pem", "ssl_cert.pem", "trustedroots/codesignctl.pem",
+        ] {
+            assert!(!looks_secret(Path::new(plain)), "{plain} should be visible");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan {
+    /// Lists what the guard hides under $ASSCODE_SCAN (manual check of a real folder).
+    #[test]
+    #[ignore = "manual: scans the folder named in ASSCODE_SCAN"]
+    fn scan_folder() {
+        let Some(root) = std::env::var_os("ASSCODE_SCAN").map(std::path::PathBuf::from) else { return };
+        let started = std::time::Instant::now();
+        let (mut seen, mut hidden) = (0usize, Vec::new());
+        let mut pending = vec![std::path::PathBuf::new()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(root.join(&dir)) else { continue };
+            for entry in entries.flatten() {
+                seen += 1;
+                let relative = dir.join(entry.file_name());
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_symlink() || relative.starts_with(".git") { continue }
+                if super::looks_secret(&relative) { hidden.push(relative) } else if kind.is_dir() { pending.push(relative) }
+            }
+        }
+        println!("SCAN {} entries in {:?}; hidden {}:", seen, started.elapsed(), hidden.len());
+        for path in hidden.iter().take(40) { println!("  {}", path.display()); }
+    }
+}

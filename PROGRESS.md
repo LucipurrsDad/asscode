@@ -1,5 +1,10 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Secret guard
+
+- The owner's first real tool run (Opus, 8 tool calls, honest plan) pointed out that ~/Documents holds github-recovery-codes.txt, readable by models. Also found: read_file never checked policy paths at all.
+- New `hidden` policy list and a built-in secret guard (recovery codes, .env, private keys, credentials, .ssh and similar) applied to every tool and bash; `secrets_allowed` for exceptions. Documents policy hides the codes file. 112 conformance cases. Scan of the real ~/Documents: 744k entries in 2.3 s, 12 hidden (codes file, Python test keys).
+
 ## 2026-12-12 (night) — Models and sign-in
 
 - Claude models offered by name: Default, Fable, Opus, Sonnet, Haiku (Claude Code aliases for the newest of each). Codex models from the account's own list in Codex's home (models_cache.json; default named). The exact model Claude reports is recorded (model_used) and shown in chats and the task view, with whether tools were on.

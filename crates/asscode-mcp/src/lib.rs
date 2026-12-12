@@ -332,8 +332,9 @@ impl AssCodeTools {
 
     /// Every regular file in the workspace as (relative path, full path): symlinks are never followed, `.git` is
     /// skipped, and the walk stops after a bounded number of entries.
+    /// Every visible regular file in the workspace (hidden paths and secrets left out).
     fn walk(&self) -> std::result::Result<Vec<(String, PathBuf)>, String> {
-        walk_root(self.workspace())
+        Ok(walk_root(self.workspace())?.into_iter().filter(|(relative, _)| !self.hidden(Path::new(relative))).collect())
     }
 
     /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders when
@@ -378,6 +379,11 @@ impl AssCodeTools {
         let linked = linked_files(&ws)?;
         let hidden_links = linked.len();
         hidden_files.extend(linked);
+        // Hidden paths and secrets are not visible in the sandbox at all.
+        let (secret_dirs, secret_files) = self.hidden_paths(&ws)?;
+        let hidden_secrets = secret_dirs.len() + secret_files.len();
+        hidden_dirs.extend(secret_dirs);
+        hidden_files.extend(secret_files);
         let started = SystemTime::now();
         let output = asscode_sandbox::run_shell(
             &asscode_sandbox::Overlay {
@@ -449,6 +455,9 @@ impl AssCodeTools {
                  them as deleted, which is not a real change: {})\n",
                 hidden_protected.join(", ")
             ));
+        }
+        if hidden_secrets > 0 {
+            text.push_str(&format!("({hidden_secrets} hidden path(s), such as secrets, are not visible in the sandbox)\n"));
         }
         if hidden_links > 0 {
             text.push_str(&format!("({hidden_links} hard-linked file(s) were not visible in the sandbox)\n"));
@@ -858,7 +867,53 @@ impl AssCodeTools {
         if relative.components().any(|part| part.as_os_str() == ".git") {
             return Some("AssCode never lets a model change a .git folder (git runs its hooks and config on your machine)");
         }
+        if self.hidden(relative) {
+            return Some("that path is hidden from models (the policy hides it, or it looks like a secret such as a key or recovery codes)");
+        }
         self.protected(relative).then_some("that path is protected by the operator policy")
+    }
+
+    /// The hidden folders and files that exist in the workspace (folders are not walked into), for the bash sandbox.
+    fn hidden_paths(&self, root: &Path) -> std::result::Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        let mut pending = vec![PathBuf::new()];
+        let mut visited = 0usize;
+        while let Some(relative_dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(root.join(&relative_dir)) else { continue };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > BIG_WALK_LIMIT {
+                    return Err(format!("the workspace has more than {BIG_WALK_LIMIT} entries"));
+                }
+                let relative = relative_dir.join(entry.file_name());
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_symlink() || relative.starts_with(".git") {
+                    continue;
+                }
+                let hidden = self.hidden(&relative);
+                if kind.is_dir() {
+                    if hidden { dirs.push(relative) } else { pending.push(relative) }
+                } else if hidden {
+                    files.push(relative);
+                }
+                if dirs.len() + files.len() > 4000 {
+                    return Err("the workspace has more than 4000 hidden files; narrow the policy's workspace".into());
+                }
+            }
+        }
+        Ok((dirs, files))
+    }
+
+    /// Paths models never see: the policy's hidden list, and anything that looks like a secret (keys, recovery codes,
+    /// tokens, credentials) unless the policy allows that exact path.
+    fn hidden(&self, relative: &Path) -> bool {
+        let profile = &self.state.profile;
+        let under = |listed: &PathBuf| relative.starts_with(listed.strip_prefix(self.workspace()).unwrap_or(listed));
+        if profile.hidden.iter().any(under) {
+            return true;
+        }
+        asscode_policy::secrets::looks_secret(relative)
+            && !profile.secrets_allowed.iter().any(|allowed| relative == allowed.strip_prefix(self.workspace()).unwrap_or(allowed))
     }
 
     fn protected(&self, relative: &Path) -> bool {
@@ -885,6 +940,9 @@ impl AssCodeTools {
     fn read_file(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
+            if self.hidden(&relative) {
+                return Err("no such file or folder in the workspace".into());
+            }
             let real = self.existing(&relative)?;
             let meta = fs::metadata(&real).map_err(|error| error.to_string())?;
             if !meta.is_file() {
@@ -920,10 +978,14 @@ impl AssCodeTools {
     fn list_dir(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = if args.path == "." { PathBuf::new() } else { self.relative(&args.path)? };
+            if self.hidden(&relative) {
+                return Err("no such file or folder in the workspace".into());
+            }
             let real = self.existing(&relative)?;
             let mut names: Vec<String> = fs::read_dir(&real)
                 .map_err(|error| error.to_string())?
                 .flatten()
+                .filter(|entry| !self.hidden(&relative.join(entry.file_name())))
                 .map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if entry.file_type().is_ok_and(|kind| kind.is_dir()) { format!("{name}/") } else { name }

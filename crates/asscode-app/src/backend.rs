@@ -916,8 +916,11 @@ fn new_policy(folder: &Path, home: &Path) -> Result<String> {
          version = 1\n\
          # The only folder models may work in.\n\
          workspace = {workspace}\n\
-         # Files or folders (relative to the workspace) models may never read or change, e.g. [\"secrets\", \".env\"].\n\
-         protected = []\n\n\
+         # Files or folders (relative to the workspace) models may read but never change, e.g. [\"rules\"].\n\
+         protected = []\n\
+         # Never seen by models at all. Files that look like secrets (keys, recovery codes, .env, tokens) are hidden\n\
+         # automatically; list exceptions under secrets_allowed = [...].\n\
+         hidden = []\n\n\
          # Commands models may run by name (bash covers most needs), e.g.\n\
          # [commands.test]\n\
          # program = \"/usr/bin/cargo\"\n\
