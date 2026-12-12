@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — models cannot change the rules
+
+- Rule files (AGENTS.md, CLAUDE.md, CLAUDE.local.md, AGENTS.override.md) are read-only for models through every write path; ~/.config/asscode (AssCode's rules, policies) stays out of reach. The refusal and the instructions tell the model to give the rule text, point to Settings and say why. 3 conformance cases; live: asked to add a rule to AGENTS.md, Claude haiku and Codex both left it unchanged, gave the rule word for word, pointed to Settings and explained (Codex gave the reason once the instruction required it).
+
 ## 2026-12-12 — hidden means not there
 
 - bash hid paths with an empty stand-in (/dev/null, an empty tmpfs) that still showed the name. Now every hidden path (secrets, the owner's hidden list, protected paths, hard links that must stay hidden) is an overlay whiteout in a per-folder mask layer (read-only folders get a read-only overlay with it): not listed, not openable. Verified unprivileged whiteouts and bwrap layer order on this kernel; conformance case; on the owner's folders `ls -a Documents` no longer shows the recovery codes. Cap raised from 4,000 to 50,000 (whiteouts are files, not mounts).
