@@ -240,10 +240,10 @@ pub fn build(
             use_tools.set_active(folder.is_some() && !ollama);
             use_tools.set_label(Some(&match (&folder, ollama) {
                 (_, true) => "AssCode tools are not available for Ollama yet".to_owned(),
-                (None, _) => "Let it use AssCode tools (first make or open a policy on the Policy page)".to_owned(),
+                (None, _) => "Let it use AssCode tools (first add a folder on the Folders page)".to_owned(),
                 (Some(path), _) => {
                     let workspace = asscode_policy::profile::Profile::load(path)
-                        .map(|(profile, _)| profile.workspace.display().to_string())
+                        .map(|(profile, _)| profile.describe())
                         .unwrap_or_else(|_| path.display().to_string());
                     format!("Let it use AssCode tools in {workspace}")
                 }
@@ -356,7 +356,7 @@ pub fn build(
                     let model = chat.model.as_deref().unwrap_or("default model");
                     let tools = match &chat.policy {
                         Some(path) => asscode_policy::profile::Profile::load(path)
-                            .map(|(profile, _)| format!("AssCode tools in {}", profile.workspace.display()))
+                            .map(|(profile, _)| format!("AssCode tools in {}", profile.describe()))
                             .unwrap_or_else(|_| "AssCode tools (its policy can no longer be read)".into()),
                         None => "no tools".into(),
                     };

@@ -316,8 +316,9 @@ impl AssCodeTools {
                 return Err("the folder does not exist in the workspace".to_string());
             }
         };
-        if !real_parent.starts_with(self.workspace()) {
-            return Err("that path leads outside the workspace".into());
+        if !self.state.profile.contains(&real_parent) {
+            undo_dirs(&created_dirs);
+            return Err("that path leads outside your folders".into());
         }
         let target = real_parent.join(full.file_name().ok_or("invalid path")?);
         let target_relative = target.strip_prefix(self.workspace()).map_err(|_| "invalid path")?.to_path_buf();
@@ -383,7 +384,7 @@ impl AssCodeTools {
     /// by path. Fresh parallel walk; the filter runs on every core before anything is sorted.
     fn walk_matching(&self, keep: impl Fn(&str) -> bool + Sync) -> std::result::Result<Vec<(String, PathBuf)>, String> {
         let ws = self.workspace();
-        let scanned = scan::scan_with_files(ws)?;
+        let scanned = self.scan_folders(true)?;
         // The scan already found the secret-looking files (and never entered secret folders): only those, and the
         // policy's own hidden list, need the full check.
         let secret: std::collections::HashSet<&PathBuf> = scanned.secret_files.iter().collect();
@@ -403,13 +404,53 @@ impl AssCodeTools {
         Ok(files)
     }
 
-    /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders when
-    /// the workspace is an Unreal project without git.
+    /// Every folder scanned on its own (never the rest of their common parent), as one workspace-relative scan.
+    fn scan_folders(&self, with_files: bool) -> std::result::Result<scan::Scan, String> {
+        let ws = self.workspace();
+        let mut all = scan::Scan::default();
+        for root in self.state.profile.folder_roots() {
+            let found = if with_files { scan::scan_with_files(&ws.join(&root))? } else { scan::scan(&ws.join(&root))? };
+            let prefix = |paths: Vec<PathBuf>| paths.into_iter().map(|path| root.join(path)).collect::<Vec<_>>();
+            all.secret_dirs.extend(prefix(found.secret_dirs));
+            all.secret_files.extend(prefix(found.secret_files));
+            all.files.extend(prefix(found.files));
+            all.linked.extend(found.linked.into_iter().map(|group| scan::LinkGroup { paths: prefix(group.paths), nlink: group.nlink }));
+            all.folders += found.folders;
+        }
+        // Links between two of the folders are found once per folder: merge them by their paths' file.
+        if self.state.profile.folders.len() > 1 {
+            let mut merged: Vec<scan::LinkGroup> = Vec::new();
+            let mut by_inode: std::collections::HashMap<(u64, u64), usize> = std::collections::HashMap::new();
+            for group in all.linked.drain(..) {
+                let key = group.paths.first().and_then(|path| fs::symlink_metadata(ws.join(path)).ok()).map(|meta| (meta.dev(), meta.ino()));
+                match key.and_then(|key| by_inode.get(&key).copied()) {
+                    Some(index) => merged[index].paths.extend(group.paths),
+                    None => {
+                        if let Some(key) = key {
+                            by_inode.insert(key, merged.len());
+                        }
+                        merged.push(group);
+                    }
+                }
+            }
+            all.linked = merged;
+        }
+        Ok(all)
+    }
+
+    /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders for a
+    /// folder that is an Unreal project without git.
     fn sandbox_only(&self) -> Vec<globset::GlobMatcher> {
         let ws = self.workspace();
         let mut globs = self.state.profile.sandbox_only.clone();
-        if globs.is_empty() && !ws.join(".git").exists() && is_unreal_project(ws) {
-            globs = UNREAL_BUILD_GLOBS.iter().map(|glob| glob.to_string()).collect();
+        if globs.is_empty() {
+            for root in self.state.profile.folder_roots() {
+                let folder = ws.join(&root);
+                if !folder.join(".git").exists() && is_unreal_project(&folder) {
+                    let prefix = if root.as_os_str().is_empty() { String::new() } else { format!("{}/", root.display()) };
+                    globs.extend(UNREAL_BUILD_GLOBS.iter().map(|glob| format!("{prefix}{glob}")));
+                }
+            }
         }
         globs.iter().filter_map(|glob| compile_glob(glob).ok()).collect()
     }
@@ -423,34 +464,59 @@ impl AssCodeTools {
         let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
         let ws = self.workspace().to_path_buf();
         let settings = asscode_store::settings::load(&self.state.store);
-        // One overlay per job: build output written by one call is still there for the next.
+        let profile = &self.state.profile;
+        // One overlay per folder and job: build output written by one call is still there for the next. A folder the
+        // owner made read-only is mounted read-only instead.
         let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
-        let upper = job.join("bash-overlay/upper");
-        let work = job.join("bash-overlay/work");
-        for dir in [&upper, &work] {
-            fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        struct Folder {
+            root: PathBuf,
+            real: PathBuf,
+            upper: PathBuf,
+            work: PathBuf,
+            read_only: bool,
         }
-        // Hidden in the sandbox: protected paths, and hard-linked files that may share their contents with a protected or
-        // hidden file or a file outside the workspace (see link_hidden).
+        let several = profile.folders.len() > 1;
+        let mut folders = Vec::new();
+        for (root, real) in profile.folder_roots().into_iter().zip(profile.folders.iter().cloned()) {
+            let base = if several {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&real, &mut hasher);
+                job.join(format!("bash-overlay/{:016x}", std::hash::Hasher::finish(&hasher)))
+            } else {
+                job.join("bash-overlay")
+            };
+            let (upper, work) = (base.join("upper"), base.join("work"));
+            for dir in [&upper, &work] {
+                fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+            }
+            let read_only = self.protected(&root);
+            folders.push(Folder { root, real, upper, work, read_only });
+        }
+        let writable = |relative: &Path| folders.iter().any(|folder| !folder.read_only && relative.starts_with(&folder.root));
+        // Hidden in the sandbox: protected paths inside writable folders, and hard-linked files that may share their
+        // contents with a protected or hidden file or a file outside the folders (see link_hidden).
         let mut hidden_dirs = Vec::new();
         let mut hidden_files = Vec::new();
         let mut hidden_protected = Vec::new();
-        for protected in &self.state.profile.protected {
+        for protected in &profile.protected {
             let relative = protected.strip_prefix(&ws).unwrap_or(protected).to_path_buf();
+            if !writable(&relative) || folders.iter().any(|folder| folder.root == relative) {
+                continue; // a read-only folder is mounted read-only, whole
+            }
             if let Ok(meta) = fs::symlink_metadata(ws.join(&relative)) {
                 hidden_protected.push(relative.display().to_string());
                 if meta.is_dir() { hidden_dirs.push(relative) } else { hidden_files.push(relative) }
             }
         }
-        // One incremental scan (only folders changed since the last one are read) finds hard-linked files and
-        // secrets; the policy's own hidden list and exceptions are applied on top of it every time.
-        let scanned = scan::scan(&ws)?;
+        // A fresh scan of each folder finds hard-linked files and secrets; the policy's own hidden list and exceptions
+        // are applied on top of it every time.
+        let scanned = self.scan_folders(false)?;
         let linked: Vec<PathBuf> =
             scanned.linked.iter().filter(|group| self.link_hidden(group)).flat_map(|group| group.paths.iter().cloned()).collect();
         if linked.len() > 4000 {
             return Err(format!(
-                "the workspace has {} hard-linked files that share contents with files outside it, too many to hide in the \
-                 sandbox (limit 4000). Most are in: {}. Choose a narrower workspace folder in the policy.",
+                "your folders have {} hard-linked files that share contents with files outside them, too many to hide in \
+                 the sandbox (limit 4000). Most are in: {}. Choose a narrower folder in AssCode's Folders page.",
                 linked.len(),
                 busiest_folders(&linked)
             ));
@@ -460,8 +526,11 @@ impl AssCodeTools {
         let visible = |path: &PathBuf| !self.hidden(path);
         let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
         let mut secret_files: Vec<PathBuf> = scanned.secret_files.into_iter().filter(|path| !visible(path)).collect();
-        for listed in &self.state.profile.hidden {
+        for listed in &profile.hidden {
             let relative = listed.strip_prefix(&ws).unwrap_or(listed).to_path_buf();
+            if !profile.in_folders(&relative) {
+                continue; // outside the folders nothing is mounted anyway
+            }
             match fs::symlink_metadata(ws.join(&relative)) {
                 Ok(meta) if meta.is_dir() => secret_dirs.push(relative),
                 Ok(_) => secret_files.push(relative),
@@ -469,33 +538,48 @@ impl AssCodeTools {
             }
         }
         if secret_dirs.len() + secret_files.len() > 4000 {
-            return Err("the workspace has more than 4000 hidden files; narrow the policy's workspace".into());
+            return Err("your folders have more than 4000 hidden files; choose narrower folders in AssCode's Folders page".into());
         }
         let hidden_secrets = secret_dirs.len() + secret_files.len();
         hidden_dirs.extend(secret_dirs);
         hidden_files.extend(secret_files);
+        let layers: Vec<asscode_sandbox::Layer<'_>> = folders
+            .iter()
+            .map(|folder| asscode_sandbox::Layer {
+                lower: &folder.real,
+                upper: &folder.upper,
+                work: &folder.work,
+                at: &folder.root,
+                read_only: folder.read_only,
+            })
+            .collect();
         let started = SystemTime::now();
         let output = asscode_sandbox::run_shell(
             &asscode_sandbox::Overlay {
-                lower: &ws,
-                upper: &upper,
-                work: &work,
+                layers: &layers,
                 hidden_dirs: &hidden_dirs,
                 hidden_files: &hidden_files,
-                read_only: &self.state.profile.read_only,
+                read_only: &profile.read_only,
                 network: settings.network,
             },
             &args.command,
             timeout,
         )
         .map_err(|error| format!("the sandbox refused to run it: {error}"))?;
-        let changes = overlay_changes(&upper, &ws);
+        // Changes per writable folder, as workspace-relative paths (the folder's place in front).
+        let mut changes: Vec<(usize, OverlayChange)> = Vec::new();
+        for (index, folder) in folders.iter().enumerate().filter(|(_, folder)| !folder.read_only) {
+            for mut change in overlay_changes(&folder.upper, &folder.real) {
+                change.path = folder.root.join(&change.path).display().to_string();
+                changes.push((index, change));
+            }
+        }
         let sandbox_only = self.sandbox_only();
-        let ignored = self.git_ignored(changes.iter().map(|change| change.path.as_str()));
+        let ignored = self.git_ignored(changes.iter().map(|(_, change)| change.path.as_str()));
         let mut applied = Vec::new();
         let mut skipped = Vec::new();
         let mut held_back = 0usize;
-        for change in &changes {
+        for (index, change) in &changes {
             if ignored.contains(&change.path) || sandbox_only.iter().any(|glob| glob.is_match(&change.path)) {
                 held_back += 1; // stays in the overlay for the rest of the job
                 continue;
@@ -517,11 +601,17 @@ impl AssCodeTools {
                 Ok(line) => applied.push(line),
                 Err(reason) => skipped.push(format!("{}: not applied, {reason}", change.path)),
             }
-            // Applied or not, the sandbox goes back to showing the real workspace for this path.
-            forget(&upper, &change.path);
+            // Applied or not, the sandbox goes back to showing the real folder for this path.
+            let folder = &folders[*index];
+            if let Ok(inner) = Path::new(&change.path).strip_prefix(&folder.root) {
+                forget(&folder.upper, &inner.display().to_string());
+            }
         }
-        clean_overlay(&upper, &changes, &ignored, &sandbox_only);
-        let odd = walk_odd(&upper);
+        let mut odd = Vec::new();
+        for folder in folders.iter().filter(|folder| !folder.read_only) {
+            clean_overlay(&folder.upper, &folder.root, &ignored, &sandbox_only);
+            odd.extend(walk_odd(&folder.upper).into_iter().map(|path| folder.root.join(path).display().to_string()));
+        }
         let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
         let success = !output.timed_out && output.code == Some(0);
         let mut text = format!(
@@ -587,30 +677,43 @@ impl AssCodeTools {
     /// (a model-controlled .git/config could otherwise run commands on the host).
     fn git_ignored<'a>(&self, paths: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
         let ws = self.workspace();
-        if !ws.join(".git").exists() {
-            return Default::default();
+        let paths: Vec<&str> = paths.collect();
+        let mut ignored = std::collections::HashSet::new();
+        // Each folder that is a git repository answers for its own paths.
+        for root in self.state.profile.folder_roots() {
+            let folder = ws.join(&root);
+            if !folder.join(".git").exists() {
+                continue;
+            }
+            let inner: Vec<String> = paths
+                .iter()
+                .filter_map(|path| Path::new(path).strip_prefix(&root).ok().map(|inner| inner.display().to_string()))
+                .collect();
+            if inner.is_empty() {
+                continue;
+            }
+            let input: String = inner.iter().map(|path| format!("{path}\0")).collect();
+            let child = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&folder)
+                .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "check-ignore", "--stdin", "-z"])
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", "/nonexistent")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else { continue };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes());
+            }
+            let Ok(output) = child.wait_with_output() else { continue };
+            for path in String::from_utf8_lossy(&output.stdout).split('\0').filter(|path| !path.is_empty()) {
+                ignored.insert(root.join(path).display().to_string());
+            }
         }
-        let input: String = paths.map(|path| format!("{path}\0")).collect();
-        if input.is_empty() {
-            return Default::default();
-        }
-        let child = std::process::Command::new("/usr/bin/git")
-            .arg("-C")
-            .arg(ws)
-            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "check-ignore", "--stdin", "-z"])
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", "/nonexistent")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else { return Default::default() };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        let Ok(output) = child.wait_with_output() else { return Default::default() };
-        String::from_utf8_lossy(&output.stdout).split('\0').filter(|path| !path.is_empty()).map(String::from).collect()
+        ignored
     }
 
     /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
@@ -621,8 +724,8 @@ impl AssCodeTools {
         }
         let full = self.workspace().join(&relative);
         let real_parent = full.parent().ok_or("invalid path")?.canonicalize().map_err(|_| "no such folder".to_string())?;
-        if !real_parent.starts_with(self.workspace()) {
-            return Err("that path leads outside the workspace".into());
+        if !self.state.profile.contains(&real_parent) {
+            return Err("that path leads outside your folders".into());
         }
         let target = real_parent.join(full.file_name().ok_or("invalid path")?);
         let meta = fs::symlink_metadata(&target).map_err(|_| "no such file".to_string())?;
@@ -771,7 +874,7 @@ fn forget(upper: &Path, relative: &str) {
 
 /// After applying: remove whiteouts and now-empty folders that would hide the real workspace, and clear the
 /// opaque mark of folders whose remaining contents are only kept build output.
-fn clean_overlay(upper: &Path, changes: &[OverlayChange], ignored: &std::collections::HashSet<String>, keep: &[globset::GlobMatcher]) {
+fn clean_overlay(upper: &Path, root: &Path, ignored: &std::collections::HashSet<String>, keep: &[globset::GlobMatcher]) {
     let kept = |path: &str| ignored.contains(path) || keep.iter().any(|glob| glob.is_match(path));
     let mut dirs = Vec::new();
     let mut pending = vec![upper.to_path_buf()];
@@ -780,7 +883,7 @@ fn clean_overlay(upper: &Path, changes: &[OverlayChange], ignored: &std::collect
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            let relative = path.strip_prefix(upper).map(|p| p.display().to_string()).unwrap_or_default();
+            let relative = path.strip_prefix(upper).map(|p| root.join(p).display().to_string()).unwrap_or_default();
             if meta.is_dir() {
                 dirs.push(path.clone());
                 pending.push(path);
@@ -791,7 +894,6 @@ fn clean_overlay(upper: &Path, changes: &[OverlayChange], ignored: &std::collect
             }
         }
     }
-    let _ = changes;
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in dirs {
         if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
@@ -1018,6 +1120,10 @@ impl AssCodeTools {
     /// tokens, credentials) unless the policy allows that exact path.
     fn hidden(&self, relative: &Path) -> bool {
         let profile = &self.state.profile;
+        // Outside the owner's folders (siblings of them under their common parent): never seen.
+        if !profile.in_folders(relative) && !profile.leads_to_folder(relative) {
+            return true;
+        }
         let under = |listed: &PathBuf| relative.starts_with(listed.strip_prefix(self.workspace()).unwrap_or(listed));
         if profile.hidden.iter().any(under) {
             return true;
@@ -1050,8 +1156,10 @@ impl AssCodeTools {
     fn existing(&self, relative: &Path) -> std::result::Result<PathBuf, String> {
         let full = self.workspace().join(relative);
         let real = full.canonicalize().map_err(|_| "no such file or folder in the workspace".to_string())?;
-        if !real.starts_with(self.workspace()) {
-            return Err("that path leads outside the workspace".into());
+        let profile = &self.state.profile;
+        let on_the_way = real.strip_prefix(self.workspace()).is_ok_and(|inner| profile.leads_to_folder(inner));
+        if !profile.contains(&real) && !on_the_way {
+            return Err("that path leads outside your folders".into());
         }
         Ok(real)
     }

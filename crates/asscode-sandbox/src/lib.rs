@@ -181,12 +181,21 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
     })
 }
 
-/// The workspace as an overlay for a shell command: `lower` (the real workspace) read-only underneath, writes in
-/// `upper` (a folder the caller inspects afterwards), `work` the overlay's scratch folder on the same filesystem.
-pub struct Overlay<'a> {
+/// One of the owner's folders in the sandbox, at `/workspace/<at>`: an overlay with `lower` (the real folder)
+/// read-only underneath and writes in `upper` (which the caller inspects afterwards; `work` is the overlay's scratch
+/// folder on the same filesystem), or, for a read-only folder, the real folder mounted read-only.
+pub struct Layer<'a> {
     pub lower: &'a Path,
     pub upper: &'a Path,
     pub work: &'a Path,
+    /// Where it appears, relative to /workspace (empty: /workspace itself, when there is one folder).
+    pub at: &'a Path,
+    pub read_only: bool,
+}
+
+/// The owner's folders for a shell command, each a `Layer`.
+pub struct Overlay<'a> {
+    pub layers: &'a [Layer<'a>],
     /// Workspace-relative folders and files hidden in the sandbox (protected paths, hard-linked files).
     pub hidden_dirs: &'a [PathBuf],
     pub hidden_files: &'a [PathBuf],
@@ -200,8 +209,13 @@ pub struct Overlay<'a> {
 /// seccomp filter on sockets), read-only /usr, private /tmp, no home, all capabilities dropped, its own PID namespace
 /// torn down with it. The real workspace is never written: every change lands in `upper`.
 pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Result<Output> {
-    for path in [overlay.lower, overlay.upper, overlay.work] {
-        ensure!(path.is_absolute() && path.is_dir(), "overlay folders must exist and be absolute");
+    ensure!(!overlay.layers.is_empty() && overlay.layers.len() <= 64, "between 1 and 64 folders");
+    for layer in overlay.layers {
+        for path in [layer.lower, layer.upper, layer.work] {
+            ensure!(path.is_absolute() && path.is_dir(), "overlay folders must exist and be absolute");
+        }
+        ensure!(layer.at.components().all(|part| matches!(part, Component::Normal(_))), "bad folder location");
+        ensure!(!layer.at.as_os_str().is_empty() || overlay.layers.len() == 1, "only a single folder can be /workspace itself");
     }
     ensure!(script.len() <= 64 * 1024 && !script.contains('\0'), "command is too long or contains a NUL byte");
     ensure!((Duration::from_millis(50)..=Duration::from_secs(1800)).contains(&timeout), "sandbox timeout out of range");
@@ -235,7 +249,18 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
         ensure!(path.is_absolute(), "read-only paths must be absolute");
         command.arg("--ro-bind-try").arg(path).arg(path);
     }
-    command.arg("--overlay-src").arg(overlay.lower).arg("--overlay").arg(overlay.upper).arg(overlay.work).arg("/workspace");
+    if overlay.layers.len() > 1 {
+        // The folders' common parent: an empty, read-only place (only the folders are mounted in it).
+        command.args(["--dir", "/workspace"]);
+    }
+    for layer in overlay.layers {
+        let at = Path::new("/workspace").join(layer.at);
+        if layer.read_only {
+            command.arg("--ro-bind").arg(layer.lower).arg(&at);
+        } else {
+            command.arg("--overlay-src").arg(layer.lower).arg("--overlay").arg(layer.upper).arg(layer.work).arg(&at);
+        }
+    }
     for dir in overlay.hidden_dirs {
         ensure!(dir.is_relative() && dir.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
         command.arg("--tmpfs").arg(Path::new("/workspace").join(dir));

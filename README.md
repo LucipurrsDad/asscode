@@ -116,14 +116,18 @@ page: **Open videos** hands them to your system's default video player. Also
 request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
 `~/.codex/AGENTS.md`) are not used.
 
-**Policy.** **New policy for a folder…** asks for the project folder models may
-work in and writes the policy for you (`~/.config/asscode/policies/`); edit it
-to protect files. Models never change anything inside `.git`. `protected`
-paths can be read but never changed; `hidden` paths are never seen at all (not
-read, listed, searched or visible in bash). Files that look like secrets
-(recovery or backup codes, `.env`, private keys, credential and token files,
-`.ssh`, `.gnupg`, keyrings, `.aws`) are hidden in every workspace automatically;
-a policy can let one through with `secrets_allowed = ["path"]`.
+**Folders.** The *Folders* page lists the folders models may work in: **Add
+folder…** opens the normal folder picker, each folder can be made **Read only**
+or removed, and that is all. Models see every folder under the folders' common
+parent (for `~/Documents` and `~/projects`: `Documents/…` and `projects/…`) and
+nothing else on the computer. Models never change anything inside `.git`. Files
+that look like secrets (recovery or backup codes, `.env`, private keys,
+credential and token files, `.ssh`, `.gnupg`, keyrings, `.aws`) are hidden in
+every folder automatically. Behind the page is one policy file
+(`~/.config/asscode/policies/folders.toml`) that AssCode keeps; advanced
+settings in it (`hidden`, `secrets_allowed`, `commands`, `mcp_servers`) are kept
+when the page changes folders. The policy that was open before moves over on
+the first start.
 
 **More room.** The AssCode logo button at the top left (or F9) folds the side
 panel away and brings it back; the window remembers it.

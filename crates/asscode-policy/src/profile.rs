@@ -11,9 +11,15 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     version: u32,
+    /// The folders models may work in (absolute). Older policies name one `workspace` instead.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+    /// The common parent of `folders` (computed on load; tool paths are relative to it). With one folder, that folder.
+    #[serde(default)]
     pub workspace: PathBuf,
     #[serde(default)]
     pub protected: Vec<PathBuf>,
+    #[serde(default)]
     pub commands: BTreeMap<String, ApprovedCommand>,
     /// Host paths the bash sandbox may read (toolchains, an engine install), mounted read-only at the same place.
     #[serde(default)]
@@ -115,18 +121,37 @@ impl Profile {
         let mut policy: Self =
             toml::from_str(std::str::from_utf8(&bytes)?).context("invalid TOML policy")?;
         ensure!(policy.version == 1, "unsupported policy format version");
-        ensure!(
-            policy.workspace.is_absolute(),
-            "workspace path must be absolute"
-        );
-        policy.workspace = policy
-            .workspace
-            .canonicalize()
-            .context("could not resolve workspace")?;
-        ensure!(
-            !path.starts_with(&policy.workspace),
-            "operator policy must be outside the governed workspace"
-        );
+        if policy.folders.is_empty() {
+            ensure!(!policy.workspace.as_os_str().is_empty(), "the policy names no folders");
+            policy.folders = vec![policy.workspace.clone()];
+        }
+        ensure!(policy.folders.len() <= 64, "at most 64 folders");
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut folders = Vec::new();
+        for folder in &policy.folders {
+            ensure!(folder.is_absolute(), "folder paths must be absolute: {}", folder.display());
+            let real = folder.canonicalize().with_context(|| format!("the folder {} does not exist", folder.display()))?;
+            ensure!(real.is_dir(), "{} is not a folder", real.display());
+            ensure!(real != Path::new("/") && Some(&real) != home.as_ref(), "choose specific folders, not / or your whole home folder");
+            if let Some(home) = &home {
+                for secret in [".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".config/asscode", ".claude", ".codex", ".local/share/asscode"] {
+                    ensure!(!home.join(secret).starts_with(&real), "{} contains {secret}, which models may never see", real.display());
+                }
+            }
+            ensure!(!path.starts_with(&real), "operator policy must be outside the folders it governs");
+            folders.push(real);
+        }
+        // A folder inside another one adds nothing.
+        folders.sort();
+        folders.dedup();
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for folder in folders {
+            if !kept.iter().any(|outer| folder.starts_with(outer)) {
+                kept.push(folder);
+            }
+        }
+        policy.workspace = common_parent(&kept);
+        policy.folders = kept;
         for (name, server) in &policy.mcp_servers {
             ensure!(
                 !name.is_empty() && name.len() <= 40 && name != "asscode"
@@ -155,11 +180,10 @@ impl Profile {
                 ensure!(file.is_absolute(), "MCP server {name}: header files must be absolute paths");
             }
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         for path in &policy.read_only {
             ensure!(path.is_absolute(), "read_only paths must be absolute");
             ensure!(
-                path != Path::new("/") && Some(path) != home.as_ref() && !path.starts_with(&policy.workspace),
+                path != Path::new("/") && Some(path) != home.as_ref() && !policy.folders.iter().any(|folder| path.starts_with(folder)),
                 "read_only must name specific folders (not /, your home folder or the workspace)"
             );
             for secret in [".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".config/asscode", ".claude", ".codex"] {
@@ -171,8 +195,44 @@ impl Profile {
         let mut digest = Sha256::new();
         digest.update(&bytes);
         digest.update([0]);
-        digest.update(policy.workspace.as_os_str().as_encoded_bytes());
+        for folder in &policy.folders {
+            digest.update(folder.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+        }
         Ok((policy, format!("{:x}", digest.finalize())))
+    }
+
+    /// Each folder relative to `workspace` (an empty path when there is only one folder).
+    pub fn folder_roots(&self) -> Vec<PathBuf> {
+        self.folders.iter().map(|folder| folder.strip_prefix(&self.workspace).unwrap_or(folder).to_path_buf()).collect()
+    }
+
+    /// A workspace-relative path inside one of the folders.
+    pub fn in_folders(&self, relative: &Path) -> bool {
+        self.folder_roots().iter().any(|root| relative.starts_with(root))
+    }
+
+    /// A workspace-relative path that is a folder leading to one of the folders (the root included): listable, so
+    /// models can find their way, but nothing in it except the way down is visible.
+    pub fn leads_to_folder(&self, relative: &Path) -> bool {
+        self.folder_roots().iter().any(|root| root.starts_with(relative) && root != relative)
+    }
+
+    /// The folders for people: the full path of a single folder, else the folders' names ("Documents, projects").
+    pub fn describe(&self) -> String {
+        match self.folders.as_slice() {
+            [one] => one.display().to_string(),
+            many => many
+                .iter()
+                .map(|folder| folder.file_name().map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    /// An absolute (real) path inside one of the folders.
+    pub fn contains(&self, real: &Path) -> bool {
+        self.folders.iter().any(|folder| real.starts_with(folder))
     }
 
     pub fn command(&self, name: &str) -> Result<&ApprovedCommand> {
@@ -196,4 +256,19 @@ impl Profile {
         }
         Ok(command)
     }
+}
+
+/// The deepest folder containing all of `folders` (the folder itself when there is one).
+fn common_parent(folders: &[PathBuf]) -> PathBuf {
+    let Some(first) = folders.first() else { return PathBuf::new() };
+    if folders.len() == 1 {
+        return first.clone();
+    }
+    let mut parent = first.clone();
+    while !folders.iter().all(|folder| folder.starts_with(&parent)) {
+        if !parent.pop() {
+            break;
+        }
+    }
+    parent
 }

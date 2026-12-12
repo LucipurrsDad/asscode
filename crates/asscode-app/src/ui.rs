@@ -89,6 +89,13 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 }
                 true
             }
+            // The Folders page already said what it did; only a failure to open its policy is news.
+            Ok(Request::Act(Action::Folders(policy))) => {
+                if let Err(error) = backend.apply(Action::Folders(policy)) {
+                    notice = Some(Err(error));
+                }
+                true
+            }
             Ok(Request::Act(action)) => {
                 let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
                 let result = backend.apply(action);
@@ -303,7 +310,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (PAGE_HISTORY, "History"),
         (1, "Handoffs"),
         (2, "Approvals"),
-        (3, "Policy"),
+        (3, "Folders"),
         (PAGE_MEMORY, "Memory"),
         (4, "Appearance"),
         (PAGE_SETTINGS, "Settings"),
@@ -382,6 +389,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     content.append(&heading_line);
     let summary = label("", "muted");
     summary.set_widget_name("page-summary");
+    summary.set_widget_name("page-summary");
     content.append(&summary);
     let notice = label("Ready.", "muted");
     notice.set_widget_name("notice");
@@ -427,13 +435,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let files_top = horizontal(5);
     let import = gtk::Button::with_label("Choose folder…");
     import.set_widget_name("import-handoffs");
-    let policy = gtk::Button::with_label("Open policy…");
-    let new_policy = gtk::Button::with_label("New policy for a folder…");
-    new_policy.set_widget_name("new-policy");
-    new_policy.add_css_class("suggested-action");
-    new_policy.set_tooltip_text(Some("Pick the project folder models may work in; AssCode writes the policy for you."));
     let attach = gtk::Button::with_label("Attach gameplay evidence…");
-    for button in [&import, &new_policy, &policy, &attach] {
+    for button in [&import, &attach] {
         files_top.append(button);
     }
     files.append(&files_top);
@@ -532,7 +535,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let provider_note = label("", "muted");
     provider_note.set_widget_name("provider-note");
     composer.append(&provider_note);
-    let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (first make or open a policy on the Policy page)");
+    let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (first add a folder on the Folders page)");
     use_tools.set_widget_name("use-tools");
     use_tools.set_tooltip_text(Some(
         "The model may read and write files in the policy's workspace (never its protected paths) and run the \
@@ -1327,6 +1330,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     PAGE_SETTINGS => "settings",
                     PAGE_CHAT => "chat",
                     PAGE_MEMORY => "memory",
+                    3 => "folders",
                     _ => "browser",
                 });
                 if page as i32 == PAGE_SETTINGS {
@@ -1370,6 +1374,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let _ = refresh_request.send(Request::Refresh);
     });
     let remember_send = send.clone();
+    // The Folders page: it tells the worker to open the policy it manages after every change.
+    // Straight to the worker (like the tools checkbox): it is not an operator action that holds up the others.
+    let folders_page = crate::folders_ui::build(win.clone().upcast(), notice.clone(), {
+        let send = send.clone();
+        Rc::new(move |policy: Option<PathBuf>| {
+            let _ = send.send(Request::Act(Action::Folders(policy.map(|path| path.to_string_lossy().into_owned()))));
+        })
+    });
+    stack.add_named(&folders_page, Some("folders"));
     let dispatch = {
         let controls = Rc::clone(&controls);
         let notice = notice.clone();
@@ -1472,25 +1485,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 send_action(Action::Import(path.to_string_lossy().into_owned()));
             }
         });
-    });
-    let send_action = dispatch.clone();
-    let parent = win.clone();
-    new_policy.connect_clicked(move |_| {
-        let send_action = send_action.clone();
-        let dialog = gtk::FileDialog::builder().title("Choose the project folder models may work in").modal(true).build();
-        dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
-            if let Ok(folder) = result
-                && let Some(path) = folder.path()
-            {
-                send_action(Action::NewPolicy(path.to_string_lossy().into_owned()));
-            }
-        });
-    });
-    let send_action = dispatch.clone();
-    let parent = win.clone();
-    policy.connect_clicked(move |_| {
-        let send_action = send_action.clone();
-        choose_file(&parent, "Policy profile", &["*.toml"], move |path| send_action(Action::Policy(path)));
     });
     let send_action = dispatch.clone();
     let chosen = Rc::clone(&checkpoint_keys);
@@ -1664,8 +1658,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         reason,
         attach,
         import,
-        policy,
-        new_policy: new_policy.clone(),
         approve,
         revise,
         archive,
@@ -1756,7 +1748,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 widgets.open_checkpoint.set_sensitive(!view.checkpoints.is_empty());
                 use_tools.set_sensitive(!view.policy_path.is_empty());
                 use_tools.set_label(Some(&if view.policy_path.is_empty() {
-                    "Let it use AssCode tools (first make or open a policy on the Policy page)".to_owned()
+                    "Let it use AssCode tools (first add a folder on the Folders page)".to_owned()
                 } else {
                     format!("Let it use AssCode tools in {}", if view.workspace.is_empty() { &view.policy_path } else { &view.workspace })
                 }));
@@ -1886,8 +1878,6 @@ struct Widgets {
     reason: gtk::Entry,
     attach: gtk::Button,
     import: gtk::Button,
-    policy: gtk::Button,
-    new_policy: gtk::Button,
     approve: gtk::Button,
     revise: gtk::Button,
     archive: gtk::Button,
@@ -1926,8 +1916,6 @@ impl Widgets {
             .set_visible(page == 1 || page == 3 || queue && view.can_attach);
         self.import.set_visible(page == 1);
         self.sessions.set_visible(page == 1);
-        self.policy.set_visible(page == 3);
-        self.new_policy.set_visible(page == 3);
         self.attach.set_visible(queue && view.can_attach);
         self.approve.set_visible(queue && view.can_review);
         self.revise.set_visible(queue && view.can_review);
@@ -2004,7 +1992,7 @@ impl Widgets {
             ),
             1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
             2 => "Allow or deny the exact sandbox command.".into(),
-            3 => "Read-only operator policy.".into(),
+            3 => "The folders models may work in. Nothing else on your computer is visible to them.".into(),
             PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
             PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),

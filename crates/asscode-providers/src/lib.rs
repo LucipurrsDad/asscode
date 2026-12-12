@@ -697,12 +697,33 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
         && let Ok((profile, _)) = asscode_policy::profile::Profile::load(&access.policy)
     {
         let workspace = &profile.workspace;
-        text.push_str(&format!(
-            "\n\n# Your workspace\nThe workspace is {}. Every tool path is relative to it (\".\" is its root). The folder \
-             your CLI runs in is a private, empty AssCode folder and not the workspace: never point the owner there; name \
-             files by their workspace path or their full path above.",
-            workspace.display()
-        ));
+        let roots = profile.folder_roots();
+        if profile.folders.len() == 1 {
+            text.push_str(&format!(
+                "\n\n# Your workspace\nThe workspace is {}{}. Every tool path is relative to it (\".\" is its root). The \
+                 folder your CLI runs in is a private, empty AssCode folder and not the workspace: never point the owner \
+                 there; name files by their workspace path or their full path above.",
+                workspace.display(),
+                if profile.protected.iter().any(|path| path == workspace || path.as_os_str().is_empty()) { " (read-only)" } else { "" }
+            ));
+        } else {
+            let listed: Vec<String> = roots
+                .iter()
+                .zip(&profile.folders)
+                .map(|(root, real)| {
+                    let read_only = profile.protected.iter().any(|path| real.starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
+                    format!("- {}/ ({}{})", root.display(), real.display(), if read_only { ", read-only" } else { "" })
+                })
+                .collect();
+            text.push_str(&format!(
+                "\n\n# Your folders\nYou work in these folders of the owner's:\n{}\nEvery tool path starts with the folder's \
+                 name (for example {}/...); \".\" lists the folders, and bash starts there too. Nothing else on the machine is \
+                 visible. The folder your CLI runs in is a private, empty AssCode folder and not one of these: never point the \
+                 owner there; name files by their path above.",
+                listed.join("\n"),
+                roots[0].display()
+            ));
+        }
         if !profile.read_only.is_empty() {
             let folders: Vec<String> = profile.read_only.iter().map(|path| path.display().to_string()).collect();
             text.push_str(&format!(
@@ -714,14 +735,25 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
         let hidden = |name: &str| {
             profile.protected.iter().chain(&profile.hidden).any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))))
         };
-        for name in ["AGENTS.md", "CLAUDE.md"] {
-            if !hidden(name) {
-                text.push_str(&instruction_file(&workspace.join(name), &format!("Project instructions ({name} in the workspace)")));
+        for root in &roots {
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                let relative = root.join(name);
+                let Some(relative) = relative.to_str() else { continue };
+                if !hidden(relative) {
+                    let place = if root.as_os_str().is_empty() { "the workspace".to_owned() } else { format!("{}/", root.display()) };
+                    text.push_str(&instruction_file(&workspace.join(relative), &format!("Project instructions ({name} in {place})")));
+                }
             }
         }
-        let memory = asscode_store::memory::as_instructions(&access.store, workspace);
-        if !memory.is_empty() {
-            text.push_str(&format!("\n\n{memory}"));
+        // Notes are kept per place: the folders' common parent (where the remember tool saves them) and each folder
+        // (notes saved while it was the only folder).
+        let mut places = vec![workspace.clone()];
+        places.extend(profile.folders.iter().filter(|folder| *folder != workspace).cloned());
+        for place in &places {
+            let memory = asscode_store::memory::as_instructions(&access.store, place);
+            if !memory.is_empty() {
+                text.push_str(&format!("\n\n{memory}"));
+            }
         }
         text.push_str(
             "\n\nUse the remember tool to save facts or decisions later sessions in this workspace should know. When a \
@@ -732,7 +764,7 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
         );
         if asscode_store::settings::load(&access.store).session_logs {
             text.push_str(
-                "\n\n# Session log files\nWhen your work changes files in the workspace, keep two files in its root up to \
+                "\n\n# Session log files\nWhen your work changes files in a project, keep two files in the project's root up to \
                  date (create them if missing): SESSION.md, with a dated entry of the current stage, what was done and \
                  the next steps; and FILETREE.md, a tree of the project with a one-line purpose per file, updated when \
                  files are created, renamed or deleted.",

@@ -5,6 +5,18 @@ Models act only through AssCode's own MCP server. It runs over **stdio only**: t
 network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07-28, compatible with the
 2025-11-25 handshake).
 
+## Folders
+
+A policy names one or more `folders` (older policies one `workspace`). Tool paths are relative to the folders'
+common parent, so with `~/Documents` and `~/projects` a model reads `projects/asscode/README.md`; `list_dir "."`
+shows only the folders. Everything else under the parent is treated as hidden: not read, listed, searched, written
+or visible in bash. The real path of every read and write must land inside a folder (a symlink in one folder that
+points elsewhere is refused). A folder listed under `protected` is read-only: file tools refuse writes, and bash
+mounts it read-only instead of an overlay. bash mounts each writable folder as its own overlay at
+`/workspace/<folder>`; changes come back folder by folder, git-ignored output is judged by that folder's
+repository. Instructions list the folders, read each folder's own AGENTS.md/CLAUDE.md, and include memory notes
+saved for the parent and for each folder.
+
 ## Tools
 
 | Tool | Does | Never |

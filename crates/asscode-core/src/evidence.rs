@@ -356,7 +356,7 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
     let workspace = policy
         .as_ref()
         .and_then(|path| asscode_policy::profile::Profile::load(path).ok())
-        .map(|(profile, _)| profile.workspace.display().to_string());
+        .map(|(profile, _)| profile.describe());
     let mut body = facts(&[
         ("State", task.state.clone()),
         ("Provider", provider),
@@ -415,7 +415,7 @@ pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
         .policy
         .as_ref()
         .and_then(|path| asscode_policy::profile::Profile::load(path).ok())
-        .map(|(profile, _)| profile.workspace.display().to_string());
+        .map(|(profile, _)| profile.describe());
     let model = chat.model.clone().unwrap_or_else(|| "default".into());
     let mut body = facts(&[
         ("Provider", format!("{:?}", chat.provider)),

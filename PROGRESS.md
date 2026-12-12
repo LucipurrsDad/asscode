@@ -1,5 +1,9 @@
 # Milestone progress
 
+## 2026-12-12 — Folders instead of policy files
+
+- Owner: the TOML policy was "convoluted", and one folder per policy blocked working in Documents and projects together. Policies now take `folders = [...]` (workspace = their common parent, computed); every tool treats paths outside the folders as hidden, real paths must land inside a folder (symlink escape tested to fail with the old check), scans walk each folder only, bash gets one overlay per folder (read-only folders mounted read-only), git-ignore per folder. Desktop: a *Folders* page (Add folder…, Read only, Remove) edits one managed policy (`folders.toml`, validated by the real loader, rolled back if refused); the open policy migrates once. Instructions list the folders, read each folder's AGENTS.md/CLAUDE.md and memory notes. 8 new conformance cases (multi-folder), folders unit tests, desktop test with screenshot.
+
 ## 2026-12-12 — bash on workspaces with package managers
 
 - First finding from the owner's own AssCode use: with `~/projects` as the workspace, bash refused ("more than 4000 hard-linked files"): 125,045 hard links, almost all bun's `node_modules/.bun` linked from `~/.bun/install/cache`. Hard links are now grouped by inode: hidden only when a link is protected/hidden or lives outside the workspace and the file is not in `node_modules`; Cargo-style links within the workspace stay visible. On `~/projects`: 0 package/build links hidden (20 secret-named ones still are), scan 0.22-0.40 s, a real bash call through `_mcp-candidate` on the projects policy took 1.05 s. New conformance case; the over-limit error now names the folders.

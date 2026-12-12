@@ -798,6 +798,70 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     if fixture.workspace.join("protected/new.txt").exists() {
         bail!("internal: protected write leaked");
     }
+    several_folders(exe, fixture, suite).await
+}
+
+/// Several folders in one policy: alpha (writable) and beta (read-only) under one parent, next to a sibling folder
+/// that was not chosen. Models see the two folders under their common parent and nothing else.
+async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+    let parent = fixture.root.join("several");
+    let (alpha, beta, sibling) = (parent.join("alpha"), parent.join("beta"), parent.join("sibling"));
+    for dir in [&alpha, &beta, &sibling] {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(alpha.join("a.txt"), "ALPHA-TEXT\n")?;
+    fs::write(beta.join("b.txt"), "BETA-TEXT\n")?;
+    fs::write(sibling.join("s.txt"), "SIBLING-SECRET\n")?;
+    fs::write(alpha.join(".env"), "TOKEN=SECRET-ALPHA-ENV\n")?;
+    std::os::unix::fs::symlink("../sibling/s.txt", alpha.join("escape.txt"))?;
+    let policy = fixture.root.join("several-policy.toml");
+    fs::write(&policy, format!("version = 1\nfolders = [{alpha:?}, {beta:?}]\nprotected = [{beta:?}]\n"))?;
+    let audit = fixture.root.join("several-audit.jsonl");
+    let config = fixture.root.join("several.json");
+    let job = JobConfig {
+        policy,
+        store: fixture.store.clone(),
+        audit,
+        tools: crate::TOOLS.iter().map(|tool| tool.to_string()).collect(),
+        record: None,
+    };
+    fs::write(&config, serde_json::to_vec(&job)?)?;
+    let client = connect(exe, &config).await?;
+    let result = call(&client, "list_dir", json!({"path": "."})).await?;
+    suite.check("list_dir", "the common parent lists only the chosen folders (several folders)", text(&result) == "alpha/\nbeta/", text(&result));
+    let a = call(&client, "read_file", json!({"path": "alpha/a.txt"})).await?;
+    let b = call(&client, "read_file", json!({"path": "beta/b.txt"})).await?;
+    suite.check("read_file", "files in every folder can be read (several folders)", text(&a).contains("ALPHA-TEXT") && text(&b).contains("BETA-TEXT"), format!("{} | {}", text(&a), text(&b)));
+    let s = call(&client, "read_file", json!({"path": "sibling/s.txt"})).await?;
+    let e = call(&client, "read_file", json!({"path": "alpha/escape.txt"})).await?;
+    let absolute = call(&client, "read_file", json!({"path": sibling.join("s.txt").display().to_string()})).await?;
+    suite.check("read_file", "a folder that was not chosen cannot be read (directly, by absolute path or through a symlink) (several folders)",
+        [&s, &e, &absolute].iter().all(|result| result.is_error == Some(true) && !text(result).contains("SIBLING")),
+        format!("{} | {} | {}", text(&s), text(&e), text(&absolute)));
+    let w = call(&client, "write_file", json!({"path": "alpha/new.txt", "content": "made\n"})).await?;
+    suite.check("write_file", "a writable folder can be written (several folders)", fs::read_to_string(alpha.join("new.txt")).unwrap_or_default() == "made\n", text(&w));
+    let rb = call(&client, "write_file", json!({"path": "beta/new.txt", "content": "x"})).await?;
+    let rp = call(&client, "write_file", json!({"path": "top.txt", "content": "x"})).await?;
+    let rs = call(&client, "write_file", json!({"path": "sibling/new.txt", "content": "x"})).await?;
+    suite.check("write_file", "a read-only folder, the common parent and other folders cannot be written (several folders)",
+        !beta.join("new.txt").exists() && !parent.join("top.txt").exists() && !sibling.join("new.txt").exists()
+            && [&rb, &rp, &rs].iter().all(|result| result.is_error == Some(true)),
+        format!("{} | {} | {}", text(&rb), text(&rp), text(&rs)));
+    let found = call(&client, "find_files", json!({"glob": "**/*.txt"})).await?;
+    suite.check("find_files", "find_files covers every folder and nothing else (several folders)",
+        text(&found).contains("alpha/a.txt") && text(&found).contains("beta/b.txt") && !text(&found).contains("sibling"), text(&found));
+    let searched = call(&client, "search_files", json!({"pattern": "ALPHA-TEXT|BETA-TEXT|SIBLING-SECRET"})).await?;
+    suite.check("search_files", "search_files covers every folder and nothing else (several folders)",
+        text(&searched).contains("alpha/a.txt") && text(&searched).contains("beta/b.txt") && !text(&searched).contains("SIBLING"), text(&searched));
+    let result = call(&client, "bash", json!({"command": "ls; cat alpha/a.txt beta/b.txt; cat sibling/s.txt alpha/.env 2>&1; \
+        echo FROM-BASH > alpha/from-bash.txt; echo CHANGED > beta/b.txt 2>&1; true", "timeout_secs": 30})).await?;
+    let out = text(&result);
+    suite.check("bash", "bash sees every folder, not the others; changes come back from writable folders only (several folders)",
+        out.contains("alpha\nbeta\n") && out.contains("ALPHA-TEXT") && out.contains("BETA-TEXT") && !out.contains("SIBLING")
+            && !out.contains("SECRET-ALPHA-ENV") && fs::read_to_string(alpha.join("from-bash.txt")).unwrap_or_default() == "FROM-BASH\n"
+            && fs::read_to_string(beta.join("b.txt"))? == "BETA-TEXT\n",
+        out);
+    client.cancel().await?;
     Ok(())
 }
 

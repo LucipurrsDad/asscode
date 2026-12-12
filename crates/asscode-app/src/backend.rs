@@ -49,9 +49,8 @@ pub enum Action {
         path: String,
     },
     Session(String),
-    Policy(String),
-    /// Make a policy for a project folder (chosen in a folder dialog) and open it.
-    NewPolicy(String),
+    /// The Folders page changed the managed policy: open it (Some) or, with no folders left, close it (None).
+    Folders(Option<String>),
     /// Remember the "Let it use AssCode tools" choice for the next job.
     RememberTools(bool),
     /// Stop the supervisor this window started, unless it still has work.
@@ -191,6 +190,17 @@ impl Backend {
         {
             backend.settings.handoff_roots.push(root);
             let _ = backend.save_settings();
+        }
+        // The Folders page manages one policy: the one that was open moves over once, and from then on it is the one.
+        if let Ok(places) = crate::folders::Places::from_env() {
+            let open = backend.settings.policy.clone().map(PathBuf::from);
+            if let Ok(Some(managed)) = crate::folders::migrate(&places, open.as_deref()) {
+                backend.settings.policy = Some(managed.to_string_lossy().into_owned());
+                let _ = backend.save_settings();
+            } else if places.policy.is_file() && backend.settings.policy.as_deref() != places.policy.to_str() {
+                backend.settings.policy = Some(places.policy.to_string_lossy().into_owned());
+                let _ = backend.save_settings();
+            }
         }
         if let Some(path) = backend.settings.policy.clone() {
             let _ = backend.open_policy(path);
@@ -347,7 +357,7 @@ impl Backend {
             } => {
                 let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
                 let policy = if use_tools {
-                    let path = self.settings.policy.clone().context("open a policy on the Policy page first: it decides the workspace, protected paths and commands")?;
+                    let path = self.settings.policy.clone().context("add a folder on the Folders page first: models work only in your folders")?;
                     Some(PathBuf::from(path))
                 } else {
                     None
@@ -458,27 +468,22 @@ impl Backend {
                 self.open_session(id)?;
                 Ok(format!("Opened checkpoint {id}."))
             }
-            Action::NewPolicy(folder) => {
-                let home = std::env::var_os("HOME").map(PathBuf::from).context("no home folder")?;
-                let path = new_policy(Path::new(&folder), &home)?;
+            Action::Folders(Some(path)) => {
                 self.open_policy(path.clone())?;
-                self.settings.policy = Some(path.clone());
+                self.settings.policy = Some(path);
                 self.save_settings()?;
-                Ok(format!(
-                    "Policy made for {folder} and opened. Models may now use AssCode tools there (tick it in New job). \
-                     To protect files, list them under protected in {path}."
-                ))
+                Ok("Folders saved. New chats and jobs work in them.".into())
+            }
+            Action::Folders(None) => {
+                self.policy = None;
+                self.settings.policy = None;
+                self.save_settings()?;
+                Ok("No folders left: models get no AssCode tools until you add one.".into())
             }
             Action::RememberTools(on) => {
                 self.settings.tools_off = !on;
                 self.save_settings()?;
                 Ok(String::new())
-            }
-            Action::Policy(path) => {
-                self.open_policy(path.clone())?;
-                self.settings.policy = Some(path);
-                self.save_settings()?;
-                Ok("Validated policy opened read-only; it opens again next time.".into())
             }
         }
     }
@@ -588,7 +593,7 @@ impl Backend {
                 .policy
                 .as_deref()
                 .and_then(|path| asscode_policy::profile::Profile::load(Path::new(path)).ok())
-                .map(|(profile, _)| profile.workspace.display().to_string())
+                .map(|(profile, _)| profile.describe())
                 .unwrap_or_default(),
             use_tools: !self.settings.tools_off,
             ..View::default()
@@ -597,15 +602,7 @@ impl Backend {
             PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => self.queue_view(&mut view)?,
             1 => self.handoff_view(&mut view)?,
             2 => self.approval_view(&mut view)?,
-            3 => {
-                view.title = "Operator policy".into();
-                if let Some((path, detail)) = &self.policy {
-                    view.subtitle = path.clone();
-                    view.detail = detail.clone();
-                } else {
-                    view.detail = "No policy is open, so models cannot use AssCode tools yet. Press New policy for a folder… and pick the project folder models may work in (AssCode writes the policy), or Open policy… for one you have. It opens again automatically next time.".into();
-                }
-            }
+            3 => view.title = "Folders".into(),
             4 => view.title = "Appearance".into(),
             PAGE_SETTINGS => view.title = "Settings".into(),
             PAGE_CHAT => view.title = "Chat".into(),
@@ -916,58 +913,6 @@ fn glib_documents() -> Option<PathBuf> {
     gtk::glib::user_special_dir(gtk::glib::UserDirectory::Documents)
 }
 
-/// Write a starter policy for `folder` in `~/.config/asscode/policies/` (outside the workspace) and return its path.
-fn new_policy(folder: &Path, home: &Path) -> Result<String> {
-    let folder = folder.canonicalize().context("could not open that folder")?;
-    let home = home.to_path_buf();
-    ensure!(folder.is_dir(), "choose a folder");
-    ensure!(
-        !home.starts_with(&folder),
-        "choose a project folder, not your home folder or one that contains it (a model would see your keys and settings)"
-    );
-    for private in [".ssh", ".gnupg", ".config", ".local/share", ".claude", ".codex", ".mozilla"] {
-        ensure!(!folder.starts_with(home.join(private)), "that folder holds private settings or keys; choose a project folder");
-    }
-    let dir = home.join(".config/asscode/policies");
-    fs::create_dir_all(&dir)?;
-    let base: String = folder
-        .file_name()
-        .map(|name| name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect())
-        .unwrap_or_else(|| "project".into());
-    let workspace = toml::Value::String(folder.to_string_lossy().into_owned());
-    let text = format!(
-        "# AssCode policy for {name}. Made by the desktop; edit freely.\n\
-         version = 1\n\
-         # The only folder models may work in.\n\
-         workspace = {workspace}\n\
-         # Files or folders (relative to the workspace) models may read but never change, e.g. [\"rules\"].\n\
-         protected = []\n\
-         # Never seen by models at all. Files that look like secrets (keys, recovery codes, .env, tokens) are hidden\n\
-         # automatically; list exceptions under secrets_allowed = [...].\n\
-         hidden = []\n\n\
-         # Commands models may run by name (bash covers most needs), e.g.\n\
-         # [commands.test]\n\
-         # program = \"/usr/bin/cargo\"\n\
-         # args = [\"test\"]\n\
-         [commands]\n",
-        name = folder.display()
-    );
-    for number in 1..1000 {
-        let name = if number == 1 { format!("{base}.toml") } else { format!("{base}-{number}.toml") };
-        let path = dir.join(name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                file.write_all(text.as_bytes())?;
-                return Ok(path.to_string_lossy().into_owned());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    bail!("too many policies named {base}")
-}
-
 #[cfg(test)]
 mod tests {
     /// A supervisor that goes away without the owner's Stop (the previous window's, finishing its shutdown) is
@@ -1028,24 +973,6 @@ mod tests {
         }
         assert_eq!(backend.keep_running().unwrap(), None, "not restarted after the owner's Stop");
         assert!(!supervisor::online(&store).unwrap());
-    }
-
-    #[test]
-    fn new_policy_is_valid_and_refuses_private_folders() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let project = home.join("My Game");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        let first = super::new_policy(&project, &home).unwrap();
-        let second = super::new_policy(&project, &home).unwrap();
-        assert!(first.ends_with(".config/asscode/policies/My-Game.toml") && second.ends_with("My-Game-2.toml"));
-        let (profile, _) = asscode_policy::profile::Profile::load(std::path::Path::new(&first)).unwrap();
-        assert_eq!(profile.workspace, project);
-        assert!(profile.protected.is_empty() && profile.commands.is_empty());
-        assert!(super::new_policy(&home, &home).is_err(), "home folder refused");
-        assert!(super::new_policy(std::path::Path::new("/"), &home).is_err(), "root refused");
-        assert!(super::new_policy(&home.join(".ssh"), &home).is_err(), "keys refused");
     }
 
     use super::*;
