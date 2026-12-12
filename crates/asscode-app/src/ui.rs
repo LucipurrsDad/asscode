@@ -1005,6 +1005,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let content = edit_text(&submit_input);
         if !composing_json.get() && submit_provider.selected() == 0 {
             show_notice(&submit_notice, Err(anyhow::anyhow!("Choose a provider (Claude, OpenAI or Ollama) before queueing.")));
+            // The button says "Choose a provider first": clicking it opens the provider list right away.
+            if submit_provider.model().is_some_and(|model| model.n_items() > 1) {
+                submit_provider.emit_by_name::<()>("activate", &[]);
+            }
             return;
         }
         let (provider, model_name) = chosen

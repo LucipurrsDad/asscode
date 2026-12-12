@@ -120,6 +120,30 @@ fn desktop_commits_real_operator_actions() {
     assert_eq!(submit.label().unwrap(), "Choose a provider first");
     submit.emit_clicked();
     wait_for(|| notice.text().contains("Choose a provider"));
+    // ...and that click opened the provider list.
+    let open_list = || {
+        let mut child = provider.first_child();
+        while let Some(widget) = child {
+            if widget.is::<gtk::Popover>() && widget.is_visible() {
+                return true;
+            }
+            child = widget.next_sibling();
+        }
+        false
+    };
+    wait_for(open_list);
+    let list = {
+        let mut child = provider.first_child();
+        let mut found = None;
+        while let Some(widget) = child {
+            if let Ok(popover) = widget.clone().downcast::<gtk::Popover>() {
+                found = Some(popover);
+            }
+            child = widget.next_sibling();
+        }
+        found.unwrap()
+    };
+    list.popdown();
     // Pick the first usable provider; the button then names it.
     let usable = (1..4).find(|&index| {
         provider.set_selected(index);
