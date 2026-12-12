@@ -106,6 +106,8 @@ pub struct Backend {
     policy: Option<(String, String)>,
     settings: Settings,
     pub providers: Vec<asscode_providers::Status>,
+    /// Off only for tests that queue real jobs (ASSCODE_DESKTOP_NO_AUTOSTART), read once when the window opens.
+    autostart_enabled: bool,
 }
 
 impl Backend {
@@ -129,6 +131,7 @@ impl Backend {
             policy: None,
             settings,
             providers: Vec::new(),
+            autostart_enabled: std::env::var_os("ASSCODE_DESKTOP_NO_AUTOSTART").is_none(),
         };
         if backend.settings.handoff_roots.is_empty()
             && let Some(root) = default_handoff_root()
@@ -171,7 +174,7 @@ impl Backend {
     /// Start the supervisor if no supervisor owns this store yet.
     pub fn autostart(&mut self) -> Result<Option<String>> {
         // Tests that queue real jobs switch this off so nothing is sent to a provider.
-        if std::env::var_os("ASSCODE_DESKTOP_NO_AUTOSTART").is_some() {
+        if !self.autostart_enabled {
             return Ok(Some("Supervisor autostart is off (ASSCODE_DESKTOP_NO_AUTOSTART).".into()));
         }
         if self.starting || supervisor::online(&self.store)? {
@@ -724,11 +727,20 @@ mod tests {
         let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
         let store = sandbox.path().join("store");
         let mut backend = Backend::open(store.clone()).unwrap();
+        backend.autostart_enabled = true;
         // The test binary has no --supervise mode; use the CLI's supervisor through the same lock protocol.
         let cli = env!("CARGO_MANIFEST_DIR").replace("asscode-app", "../target/debug/asscode");
         let cli = Path::new(&cli).canonicalize().expect("build the CLI first: cargo build");
         backend.service = Some(Command::new(cli).arg("serve").arg(&backend.store).spawn().unwrap());
         backend.starting = true;
+        // Whatever happens below, never leave this supervisor behind.
+        struct Reap(PathBuf);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = supervisor::request_stop(&self.0);
+            }
+        }
+        let _reap = Reap(backend.store.clone());
         let start = std::time::Instant::now();
         while !supervisor::online(&store).unwrap() {
             assert!(start.elapsed().as_secs() < 10, "supervisor did not come online");

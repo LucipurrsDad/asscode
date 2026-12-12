@@ -129,8 +129,22 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
     let row_named = |name: &str| (0..20).filter_map(|i| records.row_at_index(i)).find(|row| row.widget_name().ends_with(name));
     wait_for(|| row_named("/normal").is_some());
-    records.select_row(row_named("/normal").as_ref());
+    // Selecting or focusing a folder row (as GTK does by itself after a refill) must not navigate.
+    records.select_row(records.row_at_index(0).as_ref());
+    records.row_at_index(0).unwrap().grab_focus();
+    let settle = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < settle {
+        glib::MainContext::default().iteration(false);
+    }
+    assert!(row_named("/normal").is_some(), "a selected folder row navigated by itself");
+    // A click activates the row and opens the folder; the new list must then stay put.
+    row_named("/normal").unwrap().emit_activate();
     wait_for(|| row_named("/Brief.md").is_some());
+    let settle = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < settle {
+        glib::MainContext::default().iteration(false);
+    }
+    assert!(row_named("/Brief.md").is_some(), "the list walked away from the opened folder");
     records.select_row(row_named("/Brief.md").as_ref());
     wait_for(|| edit_text(&detail).contains("brief body"));
     let key = asscode_store::handoffs::Handoffs::open(&store, false).unwrap().list().unwrap();

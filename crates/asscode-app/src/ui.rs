@@ -561,8 +561,21 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         }
         if let Some(row) = row {
             let key = row.widget_name().to_string();
+            // Folders open only on a real click (activation below). GTK selects the first row of a freshly
+            // filled list by itself; treating that as a choice walked "Up" from folder to folder forever.
+            if key.starts_with("dir:") {
+                return;
+            }
             selected_reason.set_text("");
             let _ = choose.send(Request::Select(key));
+        }
+    });
+    let open_folder = send.clone();
+    let activating = Rc::clone(&controls);
+    list.connect_row_activated(move |_, row| {
+        let key = row.widget_name().to_string();
+        if key.starts_with("dir:") && !activating.borrow().render_selection {
+            let _ = open_folder.send(Request::Select(key));
         }
     });
 
