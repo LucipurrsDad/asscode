@@ -988,6 +988,20 @@ mod tests {
             }
             false
         };
+        // Whatever happens below (a failed assertion included), no supervisor outlives the test.
+        struct StopOnDrop(PathBuf);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                for _ in 0..50 {
+                    if !supervisor::online(&self.0).unwrap_or(false) {
+                        return;
+                    }
+                    let _ = supervisor::request_stop(&self.0);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        let _cleanup = StopOnDrop(store.clone());
         // The previous window's supervisor is still running when this window opens.
         fs::create_dir_all(&store).unwrap();
         fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
