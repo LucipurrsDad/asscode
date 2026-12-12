@@ -41,6 +41,7 @@ fn run() -> Result<()> {
   asscode queue <cancel|resume|approve|revise|archive> STORE TASK REASON
   asscode serve STORE [SLOTS] [--fixtures]
   asscode stop STORE
+  asscode providers                                # Claude, OpenAI and Ollama: login, models, admission
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
   asscode approvals list STORE
@@ -62,6 +63,24 @@ fn run() -> Result<()> {
         [action, directory] if action == "stop" => {
             supervisor::request_stop(Path::new(directory))?;
             json!({"shutdown_requested": true})
+        }
+        [action] if action == "providers" => {
+            let config = asscode_providers::Config::load()?;
+            let statuses = asscode_providers::detect(&config);
+            let admission: Vec<_> = statuses
+                .iter()
+                .filter(|status| status.available && status.provider != "ollama")
+                .map(|status| {
+                    let provider = asscode_providers::Provider::parse(&status.provider).expect("known provider");
+                    let verdict = asscode_providers::admission::admit(&config, provider, None);
+                    json!({"provider": status.provider, "admitted": verdict.is_ok(),
+                           "reason": verdict.err().map(|error| format!("{error:#}"))})
+                })
+                .collect();
+            json!({"providers": statuses, "admission_mode": config.admission, "admission": admission})
+        }
+        [action, attempt, step] if action == "_provider" => {
+            std::process::exit(supervisor::provider_worker(Path::new(attempt), text(step)?));
         }
         [action, millis, status] if action == "_fixture" => {
             thread::sleep(Duration::from_millis(text(millis)?.parse()?));

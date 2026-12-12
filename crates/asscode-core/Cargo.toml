@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 asscode-policy.workspace = true
+asscode-providers.workspace = true
 asscode-sandbox.workspace = true
 asscode-store.workspace = true
 libc.workspace = true

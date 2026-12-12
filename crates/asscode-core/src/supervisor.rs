@@ -170,7 +170,7 @@ impl Worker {
         let mut artifact = None;
         let timeout;
         let mut command;
-        match claim.step {
+        match claim.step.clone() {
             Step::Fixture { millis, outcome } => {
                 command = Command::new(env::current_exe()?);
                 command.args([
@@ -221,6 +221,19 @@ impl Worker {
                     command.arg("--input").arg(input);
                 }
                 artifact = Some(output);
+                timeout = Duration::from_secs(timeout_secs);
+            }
+            Step::Provider { timeout_secs, .. } => {
+                let attempt = attempts.join(claim.attempt.to_string());
+                fs::create_dir(&attempt)
+                    .context("cannot create unique worker attempt directory")?;
+                write_new(&attempt.join("task"), claim.key.as_bytes())?;
+                command = Command::new(env::current_exe()?);
+                command
+                    .arg("_provider")
+                    .arg(&attempt)
+                    .arg(serde_json::to_string(&claim.step)?);
+                artifact = Some(attempt.join("result.json"));
                 timeout = Duration::from_secs(timeout_secs);
             }
         }
@@ -327,6 +340,35 @@ impl Drop for Worker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// Entry point of a provider worker process: `<exe> _provider ATTEMPT_DIR STEP_JSON`. Exit 0 with
+/// `result.json` written, 3 when blocked (admission refused, provider unusable; reason in `reason.txt`),
+/// 4 when the call failed (reason in `reason.txt`).
+pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
+    let outcome = (|| -> std::result::Result<(), asscode_providers::Stop> {
+        let step: Step = serde_json::from_str(step)?;
+        let Step::Provider { provider, model, prompt, .. } = step else {
+            return Err(asscode_providers::Stop::Failed(anyhow::anyhow!("not a provider step")));
+        };
+        let mut text = String::new();
+        File::open(&prompt)?.take(256 * 1024).read_to_string(&mut text)?;
+        let job = asscode_providers::Job { provider, model, prompt: text };
+        asscode_providers::run(&job, attempt).map(|_| ())
+    })();
+    let (code, reason) = match outcome {
+        Ok(()) => return 0,
+        Err(asscode_providers::Stop::Blocked(reason)) => (3, reason),
+        Err(asscode_providers::Stop::Failed(error)) => (4, format!("{error:#}")),
+    };
+    let _ = write_new(&attempt.join("reason.txt"), reason.as_bytes());
+    code
 }
 
 fn valid_result(path: &Path) -> bool {

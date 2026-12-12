@@ -1,5 +1,13 @@
 # Milestone progress
 
+## 2026-12-11 (night) — Providers, supervisor autostart, no typed paths
+
+- New crate `asscode-providers`: Claude (claude CLI, plan login), OpenAI (codex CLI, ChatGPT login), Ollama (guard here, loopback HTTP elsewhere). Queue step `provider`; supervisor worker `_provider`; live transcript in the task view. Fail-closed admission from the Usage Meter (fresh reading, extra usage off, ≥5% left, per-model limits) plus Claude's live overage events.
+- Real supervisor run: Claude haiku and Codex each answered; a Fable request was refused before sending (0% weekly); Ollama blocked by the guard while Unreal ran. Direct Ollama streaming tested against a loopback fixture.
+- Desktop: supervisor autostarts and stops on close when idle (unit-tested against the real lock protocol); provider and model pickers from detection; handoff folder remembered and imported automatically; folder/file dialogs; checkpoint list. Real GTK test passes.
+- Workspace tests, five Python integration suites and clippy clean. CLI and desktop reinstalled.
+- **Open:** AUR `optdepends` and release; Diff/Usage views; real gameplay receipts; the Usage Meter handoff run.
+
 ## 2026-12-11 — Clean-room workspace, native kernel sandbox, evidence trust
 
 - Moved the team's own Rust primitives and regression suite from AgentForge `2750f76` into a new GPL-3.0-or-later workspace. The original project remains the known-good compatibility baseline.

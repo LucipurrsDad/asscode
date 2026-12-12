@@ -19,6 +19,7 @@ pub enum Action {
     Local {
         title: String,
         prompt: String,
+        provider: String,
         model: String,
         priority: i32,
     },
@@ -37,6 +38,7 @@ pub enum Action {
         allow: bool,
         reason: String,
     },
+    /// Add a handoff root chosen in a folder dialog (remembered) and import it.
     Import(String),
     Capture {
         key: String,
@@ -44,6 +46,16 @@ pub enum Action {
     },
     Session(String),
     Policy(String),
+    /// Stop the supervisor this window started, unless it still has work.
+    Shutdown,
+}
+
+/// Desktop settings kept in the store: handoff roots and the last policy, so nothing has to be entered twice.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct Settings {
+    handoff_roots: Vec<String>,
+    policy: Option<String>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -71,6 +83,8 @@ pub struct View {
     pub can_cancel: bool,
     pub can_attach: bool,
     pub can_decide: bool,
+    /// Saved conversation checkpoints of the selected handoff: (id, label).
+    pub checkpoints: Vec<(String, String)>,
 }
 
 pub struct Backend {
@@ -81,6 +95,8 @@ pub struct Backend {
     service: Option<Child>,
     transcript: Option<(String, String)>,
     policy: Option<(String, String)>,
+    settings: Settings,
+    pub providers: Vec<asscode_providers::Status>,
 }
 
 impl Backend {
@@ -89,15 +105,80 @@ impl Backend {
             fs::create_dir_all(parent)?;
         }
         Queue::open(&store, true)?;
-        Ok(Self {
+        let store = store.canonicalize()?;
+        let settings = fs::read(store.join("desktop-settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut backend = Self {
             page: 0,
             selection: String::new(),
             starting: false,
-            store: store.canonicalize()?,
+            store,
             service: None,
             transcript: None,
             policy: None,
-        })
+            settings,
+            providers: Vec::new(),
+        };
+        if backend.settings.handoff_roots.is_empty()
+            && let Some(root) = default_handoff_root()
+        {
+            backend.settings.handoff_roots.push(root);
+            let _ = backend.save_settings();
+        }
+        if let Some(path) = backend.settings.policy.clone() {
+            let _ = backend.open_policy(path);
+        }
+        Ok(backend)
+    }
+
+    fn save_settings(&self) -> Result<()> {
+        let path = self.store.join("desktop-settings.json");
+        let temporary = self.store.join("desktop-settings.json.new");
+        let _ = fs::remove_file(&temporary);
+        private_file(&temporary, &serde_json::to_vec_pretty(&self.settings)?)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+    /// Re-import every remembered handoff root (read-only). Missing roots are skipped.
+    pub fn import_roots(&self) -> Result<usize> {
+        let mut total = 0;
+        for root in &self.settings.handoff_roots {
+            if Path::new(root).join(".handoffs/ledger.json").is_file() {
+                total += Handoffs::open(&self.store, true)?.import(Path::new(root))?;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn detect_providers(&mut self) -> Result<()> {
+        let config = asscode_providers::Config::load()?;
+        self.providers = asscode_providers::detect(&config);
+        Ok(())
+    }
+
+    /// Start the supervisor if no supervisor owns this store yet.
+    pub fn autostart(&mut self) -> Result<Option<String>> {
+        // Tests that queue real jobs switch this off so nothing is sent to a provider.
+        if std::env::var_os("ASSCODE_DESKTOP_NO_AUTOSTART").is_some() {
+            return Ok(Some("Supervisor autostart is off (ASSCODE_DESKTOP_NO_AUTOSTART).".into()));
+        }
+        if self.starting || supervisor::online(&self.store)? {
+            return Ok(None);
+        }
+        self.apply(Action::Service(true)).map(Some)
+    }
+
+    fn open_policy(&mut self, path: String) -> Result<()> {
+        let (profile, digest) = asscode_policy::profile::Profile::load(Path::new(&path))?;
+        let content = pretty(
+            &json!({"workspace": profile.workspace, "protected": profile.protected,
+                                     "exact_commands": profile.commands, "revision": digest}),
+        )?;
+        self.policy = Some((path, content));
+        Ok(())
     }
 
     pub fn navigate(&mut self, page: i32) {
@@ -154,9 +235,25 @@ impl Backend {
             Action::Local {
                 title,
                 prompt,
+                provider,
                 model,
                 priority,
-            } => self.local(title, prompt, model, priority),
+            } => self.local(title, prompt, provider, model, priority),
+            Action::Shutdown => {
+                let owned = self.service.is_some();
+                if !owned || !supervisor::online(&self.store)? {
+                    return Ok("Nothing to stop.".into());
+                }
+                let busy = Queue::open(&self.store, false)?
+                    .list(true)?
+                    .iter()
+                    .any(|task| matches!(task.state.as_str(), "queued" | "starting" | "running"));
+                if busy {
+                    return Ok("Supervisor keeps running for queued work.".into());
+                }
+                supervisor::request_stop(&self.store)?;
+                Ok("Supervisor stopping.".into())
+            }
             Action::TaskJson(text) => {
                 ensure!(text.len() <= 128 * 1024, "task JSON exceeds 128 KiB");
                 let spec: TaskSpec =
@@ -164,8 +261,8 @@ impl Backend {
                 ensure!(
                     spec.steps
                         .iter()
-                        .all(|step| matches!(step, Step::Intern { .. })),
-                    "the desktop queues guarded local jobs only"
+                        .all(|step| matches!(step, Step::Intern { .. } | Step::Provider { .. })),
+                    "the desktop queues model jobs only"
                 );
                 self.enqueue(spec)
             }
@@ -203,15 +300,19 @@ impl Backend {
                 .into())
             }
             Action::Import(root) => {
-                ensure!(!root.trim().is_empty(), "enter the handoff root directory");
+                ensure!(
+                    Path::new(&root).join(".handoffs/ledger.json").is_file(),
+                    "that folder has no handoff ledger (.handoffs/ledger.json)"
+                );
                 let count = Handoffs::open(&self.store, true)?.import(Path::new(&root))?;
-                Ok(format!("Imported {count} handoff records read-only."))
+                if !self.settings.handoff_roots.contains(&root) {
+                    self.settings.handoff_roots.push(root);
+                    self.save_settings()?;
+                }
+                Ok(format!("Imported {count} handoff records read-only; this folder is now imported automatically."))
             }
             Action::Capture { key, path } => {
-                ensure!(
-                    !path.trim().is_empty(),
-                    "enter an OpenCode export JSON path"
-                );
+                ensure!(!key.trim().is_empty(), "select the handoff this conversation belongs to");
                 let export = sessions::read_export(
                     File::open(&path).context("cannot open session export")?,
                 )?;
@@ -225,18 +326,15 @@ impl Backend {
                 Ok(format!("Saved checkpoint {id}."))
             }
             Action::Session(id) => {
-                let id = id.trim().parse().context("enter a checkpoint ID")?;
+                let id = id.trim().parse().context("choose a saved checkpoint")?;
                 self.open_session(id)?;
                 Ok(format!("Opened checkpoint {id}."))
             }
             Action::Policy(path) => {
-                let (profile, digest) = asscode_policy::profile::Profile::load(Path::new(&path))?;
-                let content = pretty(
-                    &json!({"workspace": profile.workspace, "protected": profile.protected,
-                                             "exact_commands": profile.commands, "revision": digest}),
-                )?;
-                self.policy = Some((path, content));
-                Ok("Validated policy opened read-only.".into())
+                self.open_policy(path.clone())?;
+                self.settings.policy = Some(path);
+                self.save_settings()?;
+                Ok("Validated policy opened read-only; it opens again next time.".into())
             }
         }
     }
@@ -245,6 +343,7 @@ impl Backend {
         &mut self,
         title: String,
         prompt: String,
+        provider: String,
         model: String,
         priority: i32,
     ) -> Result<String> {
@@ -256,10 +355,14 @@ impl Backend {
             !prompt.trim().is_empty() && prompt.len() <= 64 * 1024,
             "enter a job prompt (up to 64 KiB)"
         );
-        ensure!(
-            matches!(model.as_str(), "qwen3.5:4b" | "qwen2.5-coder:7b"),
-            "choose an installed intern model"
-        );
+        let provider = asscode_providers::Provider::parse(&provider)?;
+        let status = self
+            .providers
+            .iter()
+            .find(|status| status.provider == provider.id())
+            .context("providers are still being detected; try again in a moment")?;
+        ensure!(status.available, "{} is unavailable: {}", status.label, status.note);
+        ensure!(status.models.contains(&model), "choose one of {}'s models", status.label);
         let priority = match priority {
             0 => Priority::High,
             1 => Priority::Normal,
@@ -274,12 +377,8 @@ impl Backend {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
         let prompt_file = folder.join(format!("{key}.txt"));
-        let schema_file = folder.join(format!("{key}.json"));
-        let schema = json!({"type":"object", "properties":{"answer":{"type":"string"}},
-                            "required":["answer"], "additionalProperties":false});
         let result = (|| {
             private_file(&prompt_file, prompt.as_bytes())?;
-            private_file(&schema_file, &serde_json::to_vec(&schema)?)?;
             self.enqueue(TaskSpec {
                 key,
                 title: title.trim().to_owned(),
@@ -287,13 +386,11 @@ impl Backend {
                 handoff_key: None,
                 resources: vec![],
                 after: vec![],
-                steps: vec![Step::Intern {
-                    model,
-                    category: "desktop".into(),
+                steps: vec![Step::Provider {
+                    provider,
+                    model: (model != "default").then_some(model),
                     prompt: prompt_file.clone(),
-                    schema: schema_file.clone(),
-                    input: None,
-                    timeout_secs: 300,
+                    timeout_secs: 900,
                 }],
                 kind: TaskKind::General,
                 gameplay: None,
@@ -301,12 +398,10 @@ impl Backend {
         })();
         if result.is_err() {
             // These names were generated for this submission, outside model workspaces.
-            for file in [prompt_file, schema_file] {
-                if let Err(error) = fs::remove_file(file)
-                    && error.kind() != ErrorKind::NotFound
-                {
-                    return Err(error).context("could not clean up failed local job submission");
-                }
+            if let Err(error) = fs::remove_file(prompt_file)
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(error).context("could not clean up failed job submission");
             }
         }
         result
@@ -351,7 +446,7 @@ impl Backend {
                     view.subtitle = path.clone();
                     view.detail = detail.clone();
                 } else {
-                    view.detail = "Open a versioned TOML profile to view protected paths and registered commands.".into();
+                    view.detail = "Choose a versioned TOML policy profile to view its protected paths and registered commands. It opens again automatically next time.".into();
                 }
             }
             4 => view.title = "Appearance".into(),
@@ -407,6 +502,23 @@ impl Backend {
             && matches!(state, "blocked" | "waiting_review")
             && task.next_step == task.step_count;
         view.detail = format!("{}\n\n", task.reason);
+        // Provider jobs: the live transcript of the newest attempt, or why it stopped.
+        if let Some(attempt) = asscode_providers::attempt_dirs(&self.store.join("attempts"))
+            .into_iter()
+            .rev()
+            .find(|dir| fs::read_to_string(dir.join("task")).is_ok_and(|key| key == task.key))
+        {
+            if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
+                view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
+            }
+            if let Some(text) = asscode_providers::live_text(&attempt)
+                && !text.is_empty()
+            {
+                view.detail.push_str(&text);
+                view.detail.push_str("\n\n");
+                return self.task_activity(&queue, task, view);
+            }
+        }
         for receipt in queue.receipts(&task.key)? {
             view.detail.push_str(&format!(
                 "Step {}: {}\n",
@@ -419,6 +531,10 @@ impl Backend {
                 view.detail.push_str(&format!("{text}\n"));
             }
         }
+        self.task_activity(&queue, task, view)
+    }
+
+    fn task_activity(&self, queue: &Queue, task: &Task, view: &mut View) -> Result<()> {
         let events = queue.recent_task_events(&task.key)?;
         if !events.is_empty() {
             view.detail.push_str("\nRecent activity\n");
@@ -471,12 +587,27 @@ impl Backend {
                 Some(sessions) => serde_json::to_value(sessions.list(&self.selection)?)?,
                 None => json!([]),
             };
+            for checkpoint in checkpoints.as_array().into_iter().flatten() {
+                let id = checkpoint["checkpoint_id"].as_i64().unwrap_or_default().to_string();
+                let label = format!(
+                    "Checkpoint {id} · {} messages",
+                    checkpoint["message_count"].as_i64().unwrap_or_default()
+                );
+                view.checkpoints.push((id, label));
+            }
             view.detail = pretty(
                 &json!({"handoff":store.show(&self.selection)?, "checkpoints":checkpoints}),
             )?;
         } else {
             view.title = "Handoff and conversation history".into();
-            view.detail = "Import a handoff root, save an OpenCode export under a handoff key, or open an existing checkpoint by its ID.".into();
+            view.detail = if self.settings.handoff_roots.is_empty() {
+                "Choose your handoff folder once (the folder that contains .handoffs/ledger.json); it is imported automatically from then on.".into()
+            } else {
+                format!(
+                    "Imported automatically from:\n{}\n\nSelect a handoff to see it, save a conversation export for it, or open one of its saved checkpoints.",
+                    self.settings.handoff_roots.join("\n")
+                )
+            };
         }
         Ok(())
     }
@@ -502,6 +633,77 @@ impl Backend {
             });
         }
         Ok(())
+    }
+}
+
+/// The owner's handoff folder when it exists: `~/Documents/to-do tasks` with a ledger.
+fn default_handoff_root() -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let documents = glib_documents().unwrap_or_else(|| home.join("Documents"));
+    let root = documents.join("to-do tasks");
+    root.join(".handoffs/ledger.json")
+        .is_file()
+        .then(|| root.to_string_lossy().into_owned())
+}
+
+fn glib_documents() -> Option<PathBuf> {
+    gtk::glib::user_special_dir(gtk::glib::UserDirectory::Documents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_starts_with_the_app_and_stops_when_idle() {
+        let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let store = sandbox.path().join("store");
+        let mut backend = Backend::open(store.clone()).unwrap();
+        // The test binary has no --supervise mode; use the CLI's supervisor through the same lock protocol.
+        let cli = env!("CARGO_MANIFEST_DIR").replace("asscode-app", "../target/debug/asscode");
+        let cli = Path::new(&cli).canonicalize().expect("build the CLI first: cargo build");
+        backend.service = Some(Command::new(cli).arg("serve").arg(&backend.store).spawn().unwrap());
+        backend.starting = true;
+        let start = std::time::Instant::now();
+        while !supervisor::online(&store).unwrap() {
+            assert!(start.elapsed().as_secs() < 10, "supervisor did not come online");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // Already online: autostart does nothing.
+        assert!(backend.autostart().unwrap().is_none());
+        assert_eq!(backend.apply(Action::Shutdown).unwrap(), "Supervisor stopping.");
+        let status = backend.service.take().unwrap().wait().unwrap();
+        assert!(status.success());
+        assert!(!supervisor::online(&store).unwrap());
+    }
+
+    #[test]
+    fn handoff_folder_is_remembered_and_checkpoints_listed() {
+        let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let root = sandbox.path().join("briefs");
+        fs::create_dir_all(root.join(".handoffs")).unwrap();
+        fs::write(root.join(".handoffs/ledger.json"),
+            r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"Brief","status":"open","archived":null}]}"#).unwrap();
+        let store = sandbox.path().join("store");
+        let mut backend = Backend::open(store.clone()).unwrap();
+        backend.settings.handoff_roots.clear();
+        assert!(backend.apply(Action::Import(sandbox.path().display().to_string())).is_err());
+        backend.apply(Action::Import(root.display().to_string())).unwrap();
+        // A new window remembers the folder and imports it without asking.
+        let again = Backend::open(store.clone()).unwrap();
+        assert_eq!(again.settings.handoff_roots, [root.display().to_string()]);
+        assert_eq!(again.import_roots().unwrap(), 1);
+        let export = sandbox.path().join("export.json");
+        fs::write(&export, r#"{"info":{"id":"ses_x","title":"T"},"messages":[{"id":"m1","type":"user","text":"hi"}]}"#).unwrap();
+        backend.page = 1;
+        let key = Handoffs::open(&store, false).unwrap().list().unwrap();
+        let key = serde_json::to_value(&key).unwrap()[0]["key"].as_str().unwrap().to_owned();
+        assert!(backend.apply(Action::Capture { key: String::new(), path: export.display().to_string() }).is_err());
+        backend.apply(Action::Capture { key: key.clone(), path: export.display().to_string() }).unwrap();
+        backend.select(key);
+        let view = backend.view().unwrap();
+        assert_eq!(view.checkpoints.len(), 1);
+        assert!(view.checkpoints[0].1.contains("1 messages"));
     }
 }
 

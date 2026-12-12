@@ -31,15 +31,39 @@ Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launche
 or run `asscode-desktop`. The desktop builds against GTK 4 and GDK Wayland.
 An optional install root stages both the binary and the desktop entry.
 
-The desktop can queue bounded local jobs, start and stop the supervisor, review
-task results and gameplay bundles, approve exact sandbox commands, and browse
-imported handoffs and saved sessions. Its Appearance page applies material
+The supervisor starts with the desktop. When you close the window it stops,
+unless queued or running work is left; then it keeps working and the next
+window reconnects to it. **New job** sends a prompt to Claude, OpenAI or Ollama
+and streams the answer into the task view. Review task results and gameplay
+bundles, approve exact sandbox commands, and browse handoffs and saved
+sessions. Nothing asks for a typed path: your handoff folder is found (or
+chosen once in a folder dialog) and imported automatically, checkpoints are
+picked from a list, and policy, evidence and conversation exports come from the
+standard file chooser. Its Appearance page applies material
 palettes to the whole GTK interface and can request the real compositor
 background effect. On KDE, the optical material follows the active **Mineral
 Glass** setting. The native backdrop uses GTK 4.24 or newer and a compositor
 that advertises the Wayland background-effect blur capability. The selected
-solid palette works without it. Hosted provider execution and live chat are
-not yet enabled.
+solid palette works without it.
+
+## Model providers
+
+AssCode does not use API keys. It drives the official CLIs with the plan login
+you already have, so jobs count against your subscription's included usage:
+
+| Provider | Needs | Signed in with |
+| --- | --- | --- |
+| Claude | `claude` (Claude Code) | `claude` → your Claude plan (claude.ai) |
+| OpenAI | `codex` (OpenAI Codex CLI; Arch: `openai-codex`) | `codex login` → ChatGPT |
+| Ollama | a running Ollama with a pulled model | (local) |
+
+They are optional dependencies, not bundled: install the ones you want and
+press **Refresh**. A CLI signed in with an API key is refused, because that
+bills per token. The CLIs run with their own tools off, in an empty private
+directory and a cleared environment; AssCode's policy stays in charge.
+`asscode providers` shows what was found and whether a job would be admitted.
+See [provider setup](docs/providers.md) for admission (quota checks) and
+`~/.config/asscode/providers.toml`.
 
 Run the GTK operator-action test on a display with
 `cargo test --locked -p asscode-app -- --ignored`. On headless Linux use

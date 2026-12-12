@@ -24,6 +24,7 @@ fn widget<T: IsA<gtk::Widget> + glib::object::Cast>(root: &gtk::Widget, name: &s
         .unwrap_or_else(|_| panic!("wrong type for GTK widget {name}"))
 }
 
+#[track_caller]
 fn wait_for(condition: impl Fn() -> bool) {
     let context = glib::MainContext::default();
     let end = Instant::now() + Duration::from_secs(8);
@@ -55,6 +56,16 @@ fn desktop_commits_real_operator_actions() {
         .unwrap(),
     )
     .unwrap();
+    // Nothing in this test may reach a real provider: queued jobs stay queued.
+    unsafe { std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1") };
+    let root = sandbox.path().join("briefs");
+    fs::create_dir_all(root.join(".handoffs")).unwrap();
+    fs::write(root.join(".handoffs/ledger.json"),
+        r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"GTK brief","status":"open","archived":null}]}"#).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut fs::metadata(&store).unwrap().permissions(), 0o700);
+    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fs::write(store.join("desktop-settings.json"), serde_json::to_vec(&json!({"handoff_roots":[root]})).unwrap()).unwrap();
     let approval = Approvals::open(&store, true)
         .unwrap()
         .add(
@@ -75,7 +86,10 @@ fn desktop_commits_real_operator_actions() {
     let detail = widget::<gtk::TextView>(&root, "record-detail");
     let records = widget::<gtk::ListBox>(&root, "records");
 
+    wait_for(|| widget::<gtk::Label>(&root, "provider-summary").text().starts_with("Providers:")
+        || widget::<gtk::Label>(&root, "provider-summary").text().starts_with("No model provider"));
     widget::<gtk::Button>(&root, "new-job").emit_clicked();
+    assert!(widget::<gtk::DropDown>(&root, "provider").model().unwrap().n_items() == 3);
     widget::<gtk::Entry>(&root, "job-title").set_text("GTK queue fixture");
     widget::<gtk::TextView>(&root, "job-input")
         .buffer()
@@ -109,11 +123,16 @@ fn desktop_commits_real_operator_actions() {
         "allowed"
     );
 
+    // Handoffs: the remembered folder was imported at startup; pick the brief, then its saved checkpoint.
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
-    wait_for(|| edit_text(&detail).contains("Import a handoff"));
-    widget::<gtk::Entry>(&root, "file-path").set_text(export.to_str().unwrap());
-    widget::<gtk::Entry>(&root, "handoff-key").set_text("gtk/test");
-    widget::<gtk::Button>(&root, "capture-session").emit_clicked();
+    wait_for(|| records.row_at_index(0).is_some_and(|row| row.widget_name().starts_with("handoff_")));
+    let key = records.row_at_index(0).unwrap().widget_name().to_string();
+    asscode_store::sessions::Store::open(&store, true).unwrap()
+        .capture(&key, asscode_store::sessions::read_export(fs::File::open(&export).unwrap()).unwrap()).unwrap();
+    records.select_row(records.row_at_index(0).as_ref());
+    let checkpoint = widget::<gtk::DropDown>(&root, "checkpoint");
+    wait_for(|| checkpoint.model().unwrap().n_items() == 1);
+    widget::<gtk::Button>(&root, "open-checkpoint").emit_clicked();
     wait_for(|| edit_text(&detail).contains("Restored test message."));
 
     widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);

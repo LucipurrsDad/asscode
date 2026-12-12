@@ -80,6 +80,30 @@ pub enum Step {
         millis: u64,
         outcome: FixtureOutcome,
     },
+    /// A model call through Claude (claude CLI, plan login), OpenAI (codex CLI, ChatGPT login) or Ollama.
+    Provider {
+        provider: asscode_providers::Provider,
+        model: Option<String>,
+        prompt: PathBuf,
+        #[serde(default = "provider_timeout")]
+        timeout_secs: u64,
+    },
+}
+
+fn provider_timeout() -> u64 {
+    900
+}
+
+impl Step {
+    /// Stored step kind. Local model work ("intern", "local") runs one at a time.
+    fn kind(&self) -> &'static str {
+        match self {
+            Step::Intern { .. } => "intern",
+            Step::Fixture { .. } => "fixture",
+            Step::Provider { provider: asscode_providers::Provider::Ollama, .. } => "local",
+            Step::Provider { .. } => "provider",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -210,6 +234,13 @@ impl Queue {
                 Step::Fixture { millis, .. } => {
                     ensure!(*millis <= 120_000, "invalid fixture runtime");
                 }
+                Step::Provider { model, prompt, timeout_secs, .. } => {
+                    if let Some(model) = model {
+                        validate_label(model, 160)?;
+                    }
+                    ensure!((1..=3600).contains(timeout_secs), "invalid provider timeout");
+                    ensure!(prompt.is_absolute(), "provider prompts require absolute paths");
+                }
             }
         }
         ensure!(
@@ -269,10 +300,7 @@ impl Queue {
             )?;
         }
         for (index, step) in spec.steps.iter().enumerate() {
-            let kind = match step {
-                Step::Intern { .. } => "intern",
-                Step::Fixture { .. } => "fixture",
-            };
+            let kind = step.kind();
             tx.execute(
                 "INSERT INTO step VALUES (?1, ?2, ?3, ?4)",
                 params![spec.key, index as i64, kind, serde_json::to_string(step)?],
@@ -365,11 +393,11 @@ impl Queue {
                 "SELECT t.key, t.next_step, s.definition
              FROM task t JOIN step s ON s.task_key = t.key AND s.step_index = t.next_step
              WHERE t.state = 'queued'
-               AND (s.kind = 'intern' OR ?1)
-               AND (s.kind != 'intern' OR NOT EXISTS (
+               AND (s.kind != 'fixture' OR ?1)
+               AND (s.kind NOT IN ('intern', 'local') OR NOT EXISTS (
                    SELECT 1 FROM task live JOIN step work
                      ON work.task_key = live.key AND work.step_index = live.next_step
-                   WHERE live.state IN ('starting', 'running') AND work.kind = 'intern'))
+                   WHERE live.state IN ('starting', 'running') AND work.kind IN ('intern', 'local')))
                AND NOT EXISTS (
                    SELECT 1 FROM dependency d JOIN task p ON p.key = d.prerequisite
                    WHERE d.task_key = t.key AND p.state NOT IN ('approved', 'archived'))

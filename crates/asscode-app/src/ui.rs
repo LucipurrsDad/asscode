@@ -5,7 +5,7 @@ use crate::{
     theme::{self, Appearance, MATERIALS},
 };
 use anyhow::{Context, Result};
-use gtk::{glib, graphene, prelude::*};
+use gtk::{gio, glib, graphene, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -20,6 +20,8 @@ enum Request {
     Select(String),
     Refresh,
     Act(Action),
+    /// Window closing: stop an idle supervisor this window started, then acknowledge.
+    Shutdown(Sender<()>),
 }
 
 struct Update {
@@ -29,6 +31,7 @@ struct Update {
     completed_action: bool,
     starting: bool,
     close_composer: bool,
+    providers: Option<Vec<asscode_providers::Status>>,
 }
 
 struct Controls {
@@ -40,11 +43,24 @@ struct Controls {
 
 fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Update>) {
     let mut previous = None;
+    // Startup: the supervisor runs whenever the app is open; providers and handoffs are found automatically.
+    let mut startup = Some(match backend.autostart() {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => Ok("Supervisor online.".into()),
+        Err(error) => Err(error),
+    });
+    let _ = backend.import_roots();
+    let mut providers = backend.detect_providers().ok().map(|()| backend.providers.clone());
     loop {
-        let mut notice = None;
+        let mut notice = startup.take();
         let mut completed_action = false;
         let mut close_composer = false;
         let force = match requests.recv_timeout(Duration::from_millis(650)) {
+            Ok(Request::Shutdown(done)) => {
+                let _ = backend.apply(Action::Shutdown);
+                let _ = done.send(());
+                break;
+            }
             Ok(Request::Navigate(page)) => {
                 backend.navigate(page);
                 true
@@ -53,7 +69,16 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 backend.select(key);
                 true
             }
-            Ok(Request::Refresh) => true,
+            Ok(Request::Refresh) => {
+                if let Err(error) = backend.import_roots() {
+                    notice = Some(Err(error));
+                }
+                match backend.detect_providers() {
+                    Ok(()) => providers = Some(backend.providers.clone()),
+                    Err(error) => notice = Some(Err(error)),
+                }
+                true
+            }
             Ok(Request::Act(action)) => {
                 let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
                 let result = backend.apply(action);
@@ -86,7 +111,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
         } else {
             None
         };
-        if (notice.is_some() || view.is_some() || completed_action)
+        if (notice.is_some() || view.is_some() || completed_action || providers.is_some())
             && updates
                 .send(Update {
                     page: backend.page,
@@ -95,6 +120,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                     completed_action,
                     starting: backend.starting,
                     close_composer,
+                    providers: providers.take(),
                 })
                 .is_err()
         {
@@ -194,6 +220,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let backend = Backend::open(store.clone())?;
     let appearance = Rc::new(RefCell::new(Appearance::load(&store)?));
     let (send, requests) = mpsc::channel();
+    let closer = send.clone();
     let (updates, receive) = mpsc::channel();
     thread::spawn(move || worker(backend, requests, updates));
     let controls = Rc::new(RefCell::new(Controls {
@@ -261,7 +288,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let service = gtk::Button::with_label("Start supervisor");
     side.append(&service_state);
     side.append(&service);
-    side.append(&label("Local jobs use the shared Ollama guard.", "muted"));
+    let provider_summary = label("Finding providers…", "muted");
+    provider_summary.set_widget_name("provider-summary");
+    side.append(&provider_summary);
     shell.append(&sidebar);
 
     let content = vertical(10);
@@ -272,7 +301,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let heading = label("Work queue", "heading");
     heading.set_hexpand(true);
     heading_line.append(&heading);
-    let local = gtk::Button::with_label("New local job");
+    let local = gtk::Button::with_label("New job");
     local.set_widget_name("new-job");
     local.add_css_class("suggested-action");
     let task_json = gtk::Button::with_label("Task JSON");
@@ -320,34 +349,34 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     details.append(&detail_status);
     details.append(&progress);
 
+    // No typed paths: folders and files come from the standard GTK dialogs, everything else from the selection.
     let files = vertical(6);
-    let path = entry("File or directory path");
-    path.set_widget_name("file-path");
     let files_top = horizontal(5);
-    files_top.append(&path);
-    let import = gtk::Button::with_label("Import handoffs");
-    let policy = gtk::Button::with_label("Open policy");
-    let attach = gtk::Button::with_label("Attach gameplay evidence");
+    let import = gtk::Button::with_label("Choose handoff folder…");
+    import.set_widget_name("import-handoffs");
+    let policy = gtk::Button::with_label("Open policy…");
+    let attach = gtk::Button::with_label("Attach gameplay evidence…");
     for button in [&import, &policy, &attach] {
         files_top.append(button);
     }
     files.append(&files_top);
     let sessions = vertical(5);
     let capture_row = horizontal(5);
-    let handoff_key = entry("Handoff key for the export");
-    let capture = gtk::Button::with_label("Save export");
+    let capture = gtk::Button::with_label("Save conversation export…");
     capture.set_widget_name("capture-session");
-    handoff_key.set_widget_name("handoff-key");
-    capture_row.append(&handoff_key);
     capture_row.append(&capture);
     sessions.append(&capture_row);
     let session_row = horizontal(5);
-    let checkpoint = entry("Checkpoint ID");
+    let checkpoint_ids = gtk::StringList::new(&[]);
+    let checkpoint = gtk::DropDown::builder().model(&checkpoint_ids).hexpand(true).build();
+    checkpoint.set_widget_name("checkpoint");
     let open_checkpoint = gtk::Button::with_label("Open checkpoint");
+    open_checkpoint.set_widget_name("open-checkpoint");
     session_row.append(&checkpoint);
     session_row.append(&open_checkpoint);
     sessions.append(&session_row);
     files.append(&sessions);
+    let checkpoint_keys: Rc<RefCell<Vec<String>>> = Rc::default();
     details.append(&files);
     let (output, output_view) = editor(true);
     output_view.set_widget_name("record-detail");
@@ -376,17 +405,47 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     stack.add_named(&composer, Some("compose"));
     let title = entry("Job title");
     title.set_widget_name("job-title");
-    let make_title = label("New local job", "detail-title");
+    let make_title = label("New job", "detail-title");
     composer.append(&make_title);
     composer.append(&title);
     let choices = horizontal(7);
-    let model = gtk::DropDown::from_strings(&["qwen3.5:4b", "qwen2.5-coder:7b"]);
+    let provider_names = gtk::StringList::new(&[]);
+    let provider_pick = gtk::DropDown::builder().model(&provider_names).build();
+    provider_pick.set_widget_name("provider");
+    let model_names = gtk::StringList::new(&[]);
+    let model = gtk::DropDown::builder().model(&model_names).build();
+    model.set_widget_name("model");
     let priority =
         gtk::DropDown::from_strings(&["High priority", "Normal priority", "Low priority"]);
     priority.set_selected(1);
+    choices.append(&provider_pick);
     choices.append(&model);
     choices.append(&priority);
     composer.append(&choices);
+    let provider_note = label("", "muted");
+    provider_note.set_widget_name("provider-note");
+    composer.append(&provider_note);
+    let providers: Rc<RefCell<Vec<asscode_providers::Status>>> = Rc::default();
+    let show_models = {
+        let providers = Rc::clone(&providers);
+        let model_names = model_names.clone();
+        let provider_note = provider_note.clone();
+        move |index: u32| {
+            let providers = providers.borrow();
+            let Some(status) = providers.get(index as usize) else { return };
+            model_names.splice(0, model_names.n_items(), &[]);
+            for name in &status.models {
+                model_names.append(if name == "default" { "Default model" } else { name });
+            }
+            provider_note.set_text(&if status.available {
+                status.account.clone()
+            } else {
+                format!("Unavailable: {}", status.note)
+            });
+        }
+    };
+    let picked = show_models.clone();
+    provider_pick.connect_selected_notify(move |widget| picked(widget.selected()));
     let (edit, input) = editor(false);
     input.set_widget_name("job-input");
     edit.add_css_class("material-card");
@@ -477,7 +536,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let send = send.clone();
         let stack = stack.clone();
         let heading = heading.clone();
-        let path = path.clone();
         let reason = reason.clone();
         item.connect_toggled(move |item| {
             if item.is_active()
@@ -485,7 +543,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             {
                 controls.borrow_mut().page = page as i32;
                 heading.set_text(&name);
-                path.set_text("");
                 reason.set_text("");
                 stack.set_visible_child_name(if page == 4 { "appearance" } else { "browser" });
                 let _ = send.send(Request::Navigate(page as i32));
@@ -496,7 +553,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
 
     let choose = send.clone();
     let selecting = Rc::clone(&controls);
-    let key_box = handoff_key.clone();
     let selected_reason = reason.clone();
     list.connect_row_selected(move |_, row| {
         if selecting.borrow().render_selection {
@@ -505,9 +561,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         if let Some(row) = row {
             let key = row.widget_name().to_string();
             selected_reason.set_text("");
-            if selecting.borrow().page == 1 {
-                key_box.set_text(&key);
-            }
             let _ = choose.send(Request::Select(key));
         }
     });
@@ -561,34 +614,53 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     let send_action = dispatch.clone();
     let state = Rc::clone(&controls);
-    let report = path.clone();
+    let parent = win.clone();
     attach.connect_clicked(move |_| {
         let key = state.borrow().view.selection.clone();
-        send_action(Action::Attach {
-            key,
-            path: report.text().to_string(),
+        let send_action = send_action.clone();
+        choose_file(&parent, "Trusted gameplay evidence report", &["*.json"], move |path| {
+            send_action(Action::Attach { key: key.clone(), path })
         });
     });
-    for (button, action) in [
-        (&import, Action::Import as fn(String) -> Action),
-        (&policy, Action::Policy),
-        (&open_checkpoint, Action::Session),
-    ] {
-        let send_action = dispatch.clone();
-        let field = if button == &open_checkpoint {
-            checkpoint.clone()
-        } else {
-            path.clone()
-        };
-        button.connect_clicked(move |_| send_action(action(field.text().to_string())));
-    }
     let send_action = dispatch.clone();
-    let export_path = path.clone();
+    let parent = win.clone();
+    import.connect_clicked(move |_| {
+        let send_action = send_action.clone();
+        let dialog = gtk::FileDialog::builder()
+            .title("Choose the folder that holds your handoffs (.handoffs/ledger.json)")
+            .modal(true)
+            .build();
+        dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
+            if let Ok(folder) = result
+                && let Some(path) = folder.path()
+            {
+                send_action(Action::Import(path.to_string_lossy().into_owned()));
+            }
+        });
+    });
+    let send_action = dispatch.clone();
+    let parent = win.clone();
+    policy.connect_clicked(move |_| {
+        let send_action = send_action.clone();
+        choose_file(&parent, "Policy profile", &["*.toml"], move |path| send_action(Action::Policy(path)));
+    });
+    let send_action = dispatch.clone();
+    let chosen = Rc::clone(&checkpoint_keys);
+    let picker = checkpoint.clone();
+    open_checkpoint.connect_clicked(move |_| {
+        if let Some(id) = chosen.borrow().get(picker.selected() as usize) {
+            send_action(Action::Session(id.clone()));
+        }
+    });
+    let send_action = dispatch.clone();
+    let state = Rc::clone(&controls);
+    let parent = win.clone();
     capture.connect_clicked(move |_| {
-        send_action(Action::Capture {
-            key: handoff_key.text().to_string(),
-            path: export_path.text().to_string(),
-        })
+        let key = state.borrow().view.selection.clone();
+        let send_action = send_action.clone();
+        choose_file(&parent, "OpenCode conversation export", &["*.json"], move |path| {
+            send_action(Action::Capture { key: key.clone(), path })
+        });
     });
 
     for (button, json) in [(&local, false), (&task_json, true)] {
@@ -605,7 +677,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             make_title.set_text(if json {
                 "Paste a task JSON definition"
             } else {
-                "New local job"
+                "New job"
             });
             title.set_visible(!json);
             choices.set_visible(!json);
@@ -621,15 +693,25 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     back.connect_clicked(move |_| back_stack.set_visible_child_name("browser"));
     let submit_input = input.clone();
     let submit_title = title.clone();
+    let chosen = Rc::clone(&providers);
+    let submit_provider = provider_pick.clone();
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
+        let (provider, model_name) = chosen
+            .borrow()
+            .get(submit_provider.selected() as usize)
+            .map(|status| {
+                (status.provider.clone(), status.models.get(model.selected() as usize).cloned().unwrap_or_default())
+            })
+            .unwrap_or_default();
         dispatch(if composing_json.get() {
             Action::TaskJson(content)
         } else {
             Action::Local {
                 title: submit_title.text().to_string(),
                 prompt: content,
-                model: ["qwen3.5:4b", "qwen2.5-coder:7b"][model.selected().min(1) as usize].into(),
+                provider,
+                model: model_name,
                 priority: priority.selected().min(2) as i32,
             }
         });
@@ -666,6 +748,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         stack,
         title,
         input,
+        capture,
+        open_checkpoint,
     };
     widgets.clear();
     let weak = win.downgrade();
@@ -677,6 +761,33 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         };
         for update in receive.try_iter() {
             starting = update.starting;
+            if let Some(list) = update.providers {
+                let previous = provider_pick.selected();
+                *providers.borrow_mut() = list;
+                let names: Vec<String> = providers
+                    .borrow()
+                    .iter()
+                    .map(|status| {
+                        if status.available { status.label.clone() } else { format!("{} (unavailable)", status.label) }
+                    })
+                    .collect();
+                provider_names.splice(0, provider_names.n_items(), &names.iter().map(String::as_str).collect::<Vec<_>>());
+                let first = providers.borrow().iter().position(|status| status.available).unwrap_or(0) as u32;
+                let keep = previous < provider_names.n_items() && providers.borrow()[previous as usize].available;
+                provider_pick.set_selected(if keep { previous } else { first });
+                show_models(provider_pick.selected());
+                let ready: Vec<String> = providers
+                    .borrow()
+                    .iter()
+                    .filter(|status| status.available)
+                    .map(|status| status.label.clone())
+                    .collect();
+                provider_summary.set_text(&if ready.is_empty() {
+                    "No model provider is available. Install and sign in to claude, codex or Ollama, then Refresh.".into()
+                } else {
+                    format!("Providers: {}", ready.join(", "))
+                });
+            }
             if update.completed_action {
                 controls.borrow_mut().loading = false;
             }
@@ -691,6 +802,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             if let Some(view) = update.view
                 && controls.borrow().page == update.page
             {
+                if *checkpoint_keys.borrow() != view.checkpoints.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+                    *checkpoint_keys.borrow_mut() = view.checkpoints.iter().map(|(id, _)| id.clone()).collect();
+                    let labels: Vec<&str> = view.checkpoints.iter().map(|(_, label)| label.as_str()).collect();
+                    checkpoint_ids.splice(0, checkpoint_ids.n_items(), &labels);
+                }
+                widgets.open_checkpoint.set_sensitive(!view.checkpoints.is_empty());
+                widgets.capture.set_sensitive(!view.selection.is_empty());
                 widgets.update(&controls, view, starting);
             }
         }
@@ -731,8 +849,35 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             app.quit();
         });
     }
+    let closing = closer;
+    win.connect_close_request(move |_| {
+        let (done, wait) = mpsc::channel();
+        if closing.send(Request::Shutdown(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+        }
+        glib::Propagation::Proceed
+    });
     win.present();
     Ok(())
+}
+
+/// Standard GTK file chooser; calls `chosen` with the absolute path.
+fn choose_file(parent: &gtk::ApplicationWindow, title: &str, patterns: &[&str], chosen: impl Fn(String) + 'static) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(title));
+    for pattern in patterns {
+        filter.add_pattern(pattern);
+    }
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk::FileDialog::builder().title(title).modal(true).filters(&filters).build();
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |result| {
+        if let Ok(file) = result
+            && let Some(path) = file.path()
+        {
+            chosen(path.to_string_lossy().into_owned());
+        }
+    });
 }
 
 fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
@@ -794,6 +939,8 @@ struct Widgets {
     stack: gtk::Stack,
     title: gtk::Entry,
     input: gtk::TextView,
+    capture: gtk::Button,
+    open_checkpoint: gtk::Button,
 }
 
 impl Widgets {

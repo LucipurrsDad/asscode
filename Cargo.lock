@@ -21,6 +21,7 @@ dependencies = [
  "anyhow",
  "asscode-core",
  "asscode-policy",
+ "asscode-providers",
  "asscode-store",
  "gdk4-wayland",
  "gtk4",
@@ -38,6 +39,7 @@ dependencies = [
  "anyhow",
  "asscode-core",
  "asscode-policy",
+ "asscode-providers",
  "asscode-sandbox",
  "asscode-store",
  "serde_json",
@@ -49,6 +51,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "asscode-policy",
+ "asscode-providers",
  "asscode-sandbox",
  "asscode-store",
  "libc",
@@ -69,6 +72,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "asscode-providers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
  "toml 0.8.23",
 ]
 

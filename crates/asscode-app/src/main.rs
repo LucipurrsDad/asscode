@@ -21,6 +21,12 @@ fn run() -> Result<()> {
     let mut store = None;
     let mut preview = None;
     while let Some(argument) = args.next() {
+        if argument == "_provider" {
+            let attempt = PathBuf::from(args.next().context("expected an attempt directory")?);
+            let step = args.next().context("expected a provider step")?;
+            let step = step.to_str().context("provider step is not UTF-8")?.to_owned();
+            std::process::exit(asscode_core::supervisor::provider_worker(&attempt, &step));
+        }
         if argument == "--supervise" {
             let path = PathBuf::from(args.next().context("expected a store after --supervise")?);
             ensure!(
