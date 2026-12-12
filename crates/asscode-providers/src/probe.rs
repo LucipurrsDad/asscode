@@ -51,10 +51,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     };
     let mut stream = Stream::create(&run_dir.join("stream.txt"))?;
     let outcome = match provider {
-        Provider::Claude => crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), &mut stream),
+        Provider::Claude => crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream),
         Provider::OpenAi => {
             let framed = format!("{}\n\n---\n\n{PROMPT}", crate::TOOL_RULES);
-            crate::codex(&framed, None, &workdir, &run_dir, Some(&mcp), &mut stream)
+            crate::codex(&framed, None, &workdir, &run_dir, Some(&mcp), None, &mut stream)
         }
         Provider::Ollama => unreachable!(),
     };

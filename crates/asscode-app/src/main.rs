@@ -1,4 +1,5 @@
 mod backend;
+mod chat_ui;
 mod glass;
 mod theme;
 mod ui;
@@ -26,6 +27,12 @@ fn run() -> Result<()> {
             let step = args.next().context("expected a provider step")?;
             let step = step.to_str().context("provider step is not UTF-8")?.to_owned();
             std::process::exit(asscode_core::supervisor::provider_worker(&attempt, &step));
+        }
+        if argument == "--chat-turn" {
+            let store = PathBuf::from(args.next().context("expected a store after --chat-turn")?);
+            let id = args.next().and_then(|id| id.into_string().ok()).context("expected a chat id")?;
+            let turn: u32 = args.next().and_then(|turn| turn.into_string().ok()).and_then(|turn| turn.parse().ok()).context("expected a turn number")?;
+            std::process::exit(asscode_core::chat::turn_worker(&store, &id, turn));
         }
         if argument == "--supervise" {
             let path = PathBuf::from(args.next().context("expected a store after --supervise")?);

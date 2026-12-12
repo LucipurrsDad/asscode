@@ -163,8 +163,17 @@ pub fn task_attempts(store: &Path, key: &str) -> Vec<PathBuf> {
 /// Undo every remaining file change of a task, newest attempt first. The workspace comes from the policy the
 /// task's tools used (its mcp-job.json), never from the caller.
 pub fn undo_task(store: &Path, key: &str) -> Result<UndoReport> {
+    undo_attempts(&task_attempts(store, key)).map_err(|error| {
+        if error.to_string() == NOTHING_LEFT { anyhow::anyhow!("this task has no file changes left to undo") } else { error }
+    })
+}
+
+const NOTHING_LEFT: &str = "no file changes left to undo";
+
+/// Undo the remaining file changes of these run folders (oldest first in the list), newest first.
+pub fn undo_attempts(attempts: &[PathBuf]) -> Result<UndoReport> {
     let mut total = UndoReport::default();
-    for attempt in task_attempts(store, key).into_iter().rev() {
+    for attempt in attempts.iter().rev() {
         let undo = crate::undo_dir(&attempt.join("tools.jsonl"));
         if changes(&undo)?.iter().all(|change| change.undone) {
             continue;
@@ -176,7 +185,7 @@ pub fn undo_task(store: &Path, key: &str) -> Result<UndoReport> {
         total.restored.extend(report.restored);
         total.removed.extend(report.removed);
     }
-    ensure!(!total.restored.is_empty() || !total.removed.is_empty(), "this task has no file changes left to undo");
+    ensure!(!total.restored.is_empty() || !total.removed.is_empty(), NOTHING_LEFT);
     Ok(total)
 }
 

@@ -35,6 +35,7 @@ dependencies = [
  "asscode-store",
  "gdk4-wayland",
  "gtk4",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -62,6 +63,7 @@ name = "asscode-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "asscode-mcp",
  "asscode-policy",
  "asscode-providers",
  "asscode-sandbox",
@@ -72,6 +74,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

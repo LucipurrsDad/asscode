@@ -280,6 +280,77 @@ fn desktop_commits_real_operator_actions() {
     dialog.close();
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
     assert!(!asscode_store::settings::load(&store).network);
+    // Chat: an earlier chat opens from the list into a tab and shows its conversation; a new chat needs a provider.
+    let earlier = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    asscode_core::chat::send(&store, &earlier.id, "Earlier question about wombats").unwrap();
+    asscode_core::chat::note(&store, &earlier.id, "Stopped by you.").unwrap();
+    widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
+    let open_chat = widget::<gtk::DropDown>(&root, "open-chat");
+    wait_for(|| open_chat.model().is_some_and(|model| model.n_items() == 2));
+    open_chat.set_selected(1);
+    let chat_view = widget::<gtk::TextView>(&root, "chat-view");
+    let shown = || { let buffer = chat_view.buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    wait_for(|| shown().contains("Earlier question about wombats") && shown().contains("Stopped by you."));
+    assert!(widget::<gtk::Label>(&root, "chat-about").text().contains("Claude · haiku · no tools"));
+    assert_eq!(asscode_core::chat::open_tabs(&store), vec![earlier.id.clone()]);
+    widget::<gtk::Button>(&root, "new-chat").emit_clicked();
+    let input = widget::<gtk::TextView>(&root, "chat-input");
+    input.buffer().set_text("hello");
+    widget::<gtk::Button>(&root, "chat-send").emit_clicked();
+    wait_for(|| notice.text().contains("Choose who to talk to"));
+    wait_for(|| shown().is_empty() && widget::<gtk::Label>(&root, "page-summary").text().contains("Each tab is one conversation"));
+    let chat_provider = widget::<gtk::DropDown>(&root, "chat-provider");
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CHAT") {
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let path = PathBuf::from(path);
+        wait_for(|| capture_view(&app_window, &child, &path).is_ok());
+    }
+    // A real message through the window, only when asked (it uses the Claude plan).
+    if std::env::var_os("ASSCODE_DESKTOP_LIVE_CHAT").is_some() {
+        // The desktop binary `cargo build` made, found from this test binary's location.
+        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+            .chain(std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("asscode-desktop")))
+            .find(|path| path.is_file() && path != &std::env::current_exe().unwrap())
+            .expect("run `cargo build` first so the desktop binary exists");
+        unsafe { std::env::set_var("ASSCODE_CHAT_WORKER", &exe) };
+        let claude = (1..chat_provider.model().unwrap().n_items())
+            .find(|index| chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "Claude")
+            .expect("Claude available");
+        chat_provider.set_selected(claude);
+        let chat_model = widget::<gtk::DropDown>(&root, "chat-model");
+        let haiku = (0..chat_model.model().unwrap().n_items())
+            .find(|index| chat_model.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "haiku")
+            .expect("haiku model");
+        chat_model.set_selected(haiku);
+        input.buffer().set_text("Remember the code word KESTREL-93. Reply only OK.");
+        widget::<gtk::Button>(&root, "chat-send").emit_clicked();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let answered = |count: usize| {
+            let chats = asscode_core::chat::list(&store);
+            chats.iter().find(|chat| chat.id != earlier.id).is_some_and(|chat| asscode_core::chat::messages(&store, &chat.id).len() >= count)
+                && widget::<gtk::Button>(&root, "chat-send").is_sensitive()
+        };
+        while !answered(2) && std::time::Instant::now() < deadline {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        input.buffer().set_text("What was the code word? Reply with it only.");
+        widget::<gtk::Button>(&root, "chat-send").emit_clicked();
+        while !answered(4) && std::time::Instant::now() < deadline {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        wait_for(|| shown().contains("KESTREL-93\n"));
+        let tabs = asscode_core::chat::open_tabs(&store);
+        assert_eq!(tabs.len(), 2, "the new chat became a tab next to the earlier one");
+        if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CHAT_LIVE") {
+            let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+            let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+            let path = PathBuf::from(path);
+            wait_for(|| capture_view(&app_window, &child, &path).is_ok());
+        }
+    }
     window.close();
     assert!(!asscode_core::supervisor::online(&store).unwrap());
 }

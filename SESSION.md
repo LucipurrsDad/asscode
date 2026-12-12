@@ -23,3 +23,5 @@ The locked release CLI `0.1.0` is installed at `~/.local/bin/asscode`. The full 
 **2026-12-12 (night):** Settings page (network, own MCP servers; all off), network question dialog, overlay bash, read_only/sandbox_only, [mcp_servers] passthrough verified with a stand-in server via both CLIs. Resume: try EngineWire live when an editor is up; Ollama tool loop.
 
 **2026-12-12 (late):** provider dropdown offers only providers found working (others named with the reason); fallback icons so dropdown arrows and the app logo show under icon themes that lack them; README "What you need".
+
+**2026-12-12 (late night):** Chat page with tabs and real CLI sessions; New policy for a folder; .git write guard. Resume: Ollama tool loop; live EngineWire test.

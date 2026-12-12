@@ -16,3 +16,5 @@
 - **Full bash (owner requirement, 2026-12-12):** the model may run any command line, inside the sandbox on a copy of the workspace; only file changes come back, through the same checks and checkpoints as write_file. No network inside. Files with more than one hard link are never read or copied.
 - **Settings, all off by default (owner, 2026-12-12):** network for bash and the owner's own MCP servers are toggles; a command that needs network while it is off asks the owner. Network on still blocks listen(): connect out, never serve.
 - **bash over an overlay, not a copy:** large projects (Unreal) cost nothing up front; build output stays in the job's overlay.
+- **Chat (owner, 2026-12-12):** Chat page in the sidebar; tabs plus an Open chat list; real CLI sessions with AssCode tools. Each turn is its own process in its own process group (Stop ends exactly that turn).
+- **.git is never writable by models:** hooks and config there run on the owner's machine outside the sandbox.

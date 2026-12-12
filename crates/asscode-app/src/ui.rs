@@ -1,6 +1,6 @@
 use crate::{
     APP_ID,
-    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
+    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_CHAT, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
     glass,
     theme::{self, Appearance, MATERIALS},
 };
@@ -266,6 +266,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let mut nav = Vec::new();
     let mut nav_pages = Vec::new();
     for (page, name) in [
+        (PAGE_CHAT, "Chat"),
         (PAGE_QUEUE, "Work queue"),
         (PAGE_REVIEW, "Review"),
         (PAGE_HISTORY, "History"),
@@ -723,6 +724,22 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
 
+    let chat_page = crate::chat_ui::build(
+        store.clone(),
+        win.clone(),
+        Rc::clone(&providers),
+        {
+            let controls = Rc::clone(&controls);
+            Rc::new(move || {
+                let path = controls.borrow().view.policy_path.clone();
+                (!path.is_empty()).then(|| PathBuf::from(path))
+            })
+        },
+        notice.clone(),
+    );
+    stack.add_named(&chat_page.root, Some("chat"));
+    let refresh_chat_providers = Rc::clone(&chat_page.refresh_providers);
+
     for (item, &page) in nav.iter().zip(&nav_pages) {
         let show_settings = show_settings.clone();
         let page = page as usize;
@@ -741,6 +758,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 stack.set_visible_child_name(match page as i32 {
                     4 => "appearance",
                     PAGE_SETTINGS => "settings",
+                    PAGE_CHAT => "chat",
                     _ => "browser",
                 });
                 if page as i32 == PAGE_SETTINGS {
@@ -1117,6 +1135,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 provider_pick.set_selected(keep.map_or(0, |index| index as u32 + 1));
                 show_models(provider_pick.selected());
                 label_submit();
+                refresh_chat_providers();
                 let ready: Vec<String> = providers
                     .borrow()
                     .iter()
@@ -1137,7 +1156,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             }
             if update.close_composer {
                 // A queued job is active work: show it in the Work queue.
-                if let Some(queue) = nav.first() {
+                if let Some(queue) = nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_QUEUE).map(|(item, _)| item) {
                     queue.set_active(true);
                 }
                 widgets.stack.set_visible_child_name("browser");
@@ -1393,6 +1412,7 @@ impl Widgets {
             2 => "Allow or deny the exact sandbox command.".into(),
             3 => "Read-only operator policy.".into(),
             PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
+            PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),
         };
         self.heading.set_text(&heading);
@@ -1419,7 +1439,7 @@ impl Widgets {
 }
 
 /// Colour unified-diff lines in the detail view: additions green, removals red, hunk headers blue.
-fn colour_diff(buffer: &gtk::TextBuffer) {
+pub(crate) fn colour_diff(buffer: &gtk::TextBuffer) {
     let table = buffer.tag_table();
     for (name, colour) in [("diff-add", "#3fb950"), ("diff-del", "#f85149"), ("diff-hunk", "#58a6ff")] {
         if table.lookup(name).is_none() {

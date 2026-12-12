@@ -1,5 +1,12 @@
 # Milestone progress
 
+## 2026-12-12 (late night) — Chat page, New policy, .git guard
+
+- Chat page (first in the sidebar): tabs, + New chat, Open chat… list, streaming answers, Stop, file changes and undo per chat. Real CLI sessions (Claude --session-id/--resume, Codex exec resume; both verified to remember across turns). Each message runs as its own `--chat-turn` process through the job gates.
+- Verified live: Claude and Codex chats remember a code word across turns; a Claude chat with tools edits with edit_file and bash, and undo restores; the desktop test sends two real messages through the window.
+- New policy for a folder… (no hand-written TOML). write_file/edit_file/bash deletions refuse anything in .git (hooks would run on the owner's machine). 78 conformance cases.
+- Owner's first handoff jobs ran blind: no policy was open, so tools were off. New policy fixes the path to tools.
+
 ## 2026-12-12 (night) — Settings, network on request, developer/Unreal support
 
 - Settings page (all off by default): network for bash (outgoing only, listen() always blocked), owner's own MCP servers. A bash command that fails for lack of network asks the owner in the desktop and waits up to 90 s; the model is told to retry or to report it.

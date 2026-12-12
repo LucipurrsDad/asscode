@@ -33,6 +33,20 @@ about any repository, file or system that are not in the text you were given; ma
 as \"to verify\". Start your answer with a section headed \"Summary\" of at most five short bullet points: what you \
 concluded, what the reader must decide, and the most important risk. Then give the full answer.";
 
+/// Rules for a chat without tools: conversational, but just as honest.
+pub const CHAT_RULES: &str = "You are chatting with the owner through AssCode with NO tools: you cannot read files, list \
+folders, run commands or browse. Do not write tool calls or describe results of commands you did not run, and do not \
+state facts about any repository, file or system that are not in this conversation; say what you would need to check.";
+
+/// Rules for a chat with AssCode's tools.
+pub const CHAT_TOOL_RULES: &str = "You are chatting with the owner through AssCode. Your ONLY tools are the AssCode tools \
+(named asscode / mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, \
+list_commands and run_command, all limited to the owner's workspace. bash runs any command line in a sandbox over the \
+workspace (network only if the owner switched it on) and brings file changes back; every file change can be undone \
+by the owner. Prefer edit_file for small changes. Use the tools to look at real files instead of guessing; state as \
+fact only what a tool result showed you. Never claim a command ran unless a tool returned its exit status. Do what \
+the owner asks and keep answers to the point.";
+
 const PRETEND_MARKERS: [&str; 5] = ["<invoke", "<function_calls>", "<parameter name=", "<tool_use>", "\"tool_use\""];
 
 /// Signs that an answer imitates tool use (and its "findings" are therefore made up).
@@ -224,8 +238,8 @@ impl<E: Into<anyhow::Error>> From<E> for Stop {
 /// Standing rules when AssCode tools are available.
 pub const TOOL_RULES: &str = "You are working through AssCode. Your ONLY tools are the AssCode tools (named asscode / \
 mcp__asscode__*): read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands and \
-run_command, all limited to the operator's workspace. bash runs any command line in a sandboxed copy of the workspace \
-(no network) and brings file changes back for the owner's review; prefer edit_file for small changes to a file. Use \
+run_command, all limited to the operator's workspace. bash runs any command line in a sandbox over the workspace \
+(network only if the owner switched it on) and brings file changes back for the owner's review; prefer edit_file for small changes to a file. Use \
 the tools to look at real files instead of guessing; state as fact only what a tool result showed you, and \
 mark everything else \"to verify\". Never claim a command ran unless run_command returned its exit status; a command \
 that needs the owner's approval returns a request number instead. Start your answer with a section headed \
@@ -358,6 +372,22 @@ pub struct Observed {
     pub mcp_calls: Vec<String>,
     /// Startup notices from the CLI (Codex reports disabled features as error items).
     pub notices: Vec<String>,
+    /// The session or thread id the CLI reported.
+    pub session: Option<String>,
+}
+
+/// A chat's CLI session, kept across turns so the model remembers the conversation (Claude: a session id AssCode
+/// picks; Codex: the thread id Codex reports on the first turn).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Session {
+    pub id: Option<String>,
+    /// A turn has completed, so the next one resumes.
+    pub started: bool,
+}
+
+fn new_uuid() -> Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/uuid").context("could not make a session id")?;
+    Ok(id.trim().to_owned())
 }
 
 /// The installed CLI's version, as `--version` prints it.
@@ -395,6 +425,16 @@ fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<()
 /// Run a job in `dir` (a fresh private attempt directory). Text appears in `dir/stream.txt` as it arrives; the
 /// answer is written to `dir/result.json` as `{"answer", "provider", "model"}`.
 pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
+    run_with(job, dir, None)
+}
+
+/// One chat turn: like `run`, but in the chat's own working folder (the CLIs file sessions by folder), with chat
+/// rules, resuming the chat's session. The session is updated when the turn succeeds.
+pub fn run_chat(job: &Job, dir: &Path, workdir: &Path, session: &mut Session) -> std::result::Result<String, Stop> {
+    run_with(job, dir, Some((workdir, session)))
+}
+
+fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> std::result::Result<String, Stop> {
     let config = Config::load().map_err(Stop::Failed)?;
     let model = job.model.as_deref().filter(|model| !model.is_empty() && *model != "default");
     if job.provider != Provider::Ollama {
@@ -411,24 +451,37 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
         (None, _) => None,
     };
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
-    let workdir = dir.join("workdir");
-    fs::create_dir(&workdir)?;
+    let workdir = match &chat {
+        Some((workdir, _)) => {
+            fs::create_dir_all(workdir)?;
+            workdir.to_path_buf()
+        }
+        None => {
+            let workdir = dir.join("workdir");
+            fs::create_dir(&workdir)?;
+            workdir
+        }
+    };
     let owner_tools = mcp.as_ref().map(|mcp| {
         mcp.externals.iter().map(|server| format!("{} ({})", server.name, server.tools.join(", "))).collect::<Vec<_>>()
     }).unwrap_or_default();
+    let (no_tools, with_tools) = if chat.is_some() { (CHAT_RULES, CHAT_TOOL_RULES) } else { (JOB_RULES, TOOL_RULES) };
     let rules_owned = if mcp.is_none() {
-        JOB_RULES.to_owned()
+        no_tools.to_owned()
     } else if owner_tools.is_empty() {
-        TOOL_RULES.to_owned()
+        with_tools.to_owned()
     } else {
         format!(
-            "{TOOL_RULES} You also have the owner's own MCP tools: {}. They act outside AssCode's sandbox (for example \
+            "{with_tools} You also have the owner's own MCP tools: {}. They act outside AssCode's sandbox (for example \
              in the Unreal editor) and cannot be undone by AssCode: use them only as far as the task needs.",
             owner_tools.join("; ")
         )
     };
     let rules = rules_owned.as_str();
-    let framed = format!("{rules}\n\n---\n\n{}", job.prompt);
+    // A resumed Codex thread already has the rules from its first turn.
+    let resumed = chat.as_ref().is_some_and(|(_, session)| session.started);
+    let framed = if resumed { job.prompt.clone() } else { format!("{rules}\n\n---\n\n{}", job.prompt) };
+    let session = chat.as_mut().map(|(_, session)| &mut **session);
     struct Overlay<'a>(&'a Path);
     impl Drop for Overlay<'_> {
         fn drop(&mut self) {
@@ -438,13 +491,28 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
     let _overlay = Overlay(dir);
     let answer = match job.provider {
         Provider::Claude => {
-            let observed = claude(&job.prompt, rules, model, &workdir, mcp.as_ref(), &mut stream)?;
+            let mut session = session;
+            if let Some(session) = session.as_deref_mut()
+                && session.id.is_none()
+            {
+                session.id = Some(new_uuid()?);
+            }
+            let observed = claude(&job.prompt, rules, model, &workdir, mcp.as_ref(), session.as_deref(), &mut stream)?;
             enforce_builtins_off(&observed, Provider::Claude, mcp.as_ref())?;
+            if let Some(session) = session {
+                session.started = true;
+            }
             observed.answer
         }
         Provider::OpenAi => {
-            let observed = codex(&framed, model, &workdir, dir, mcp.as_ref(), &mut stream)?;
+            let observed = codex(&framed, model, &workdir, dir, mcp.as_ref(), session.as_deref(), &mut stream)?;
             enforce_builtins_off(&observed, Provider::OpenAi, mcp.as_ref())?;
+            if let Some(session) = session {
+                if session.id.is_none() {
+                    session.id = observed.session.clone();
+                }
+                session.started = session.id.is_some();
+            }
             observed.answer
         }
         Provider::Ollama => {
@@ -568,7 +636,15 @@ pub fn claude_args(rules: &str, model: Option<&str>, mcp_config: Option<&Path>, 
 
 /// Claude through the user's claude CLI: no built-in tools, no MCP servers but AssCode's, no user/project settings,
 /// no saved session. The stream's rate-limit events say whether a request draws on overage; the job stops if one does.
-pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mcp: Option<&Mcp>, stream: &mut Stream) -> std::result::Result<Observed, Stop> {
+pub fn claude(
+    prompt: &str,
+    rules: &str,
+    model: Option<&str>,
+    workdir: &Path,
+    mcp: Option<&Mcp>,
+    session: Option<&Session>,
+    stream: &mut Stream,
+) -> std::result::Result<Observed, Stop> {
     let exe = process::find("claude").ok_or_else(|| Stop::Blocked("the claude CLI is not installed".into()))?;
     claude_auth(&exe).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
     let mcp_config = match mcp {
@@ -600,6 +676,12 @@ pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mc
         args[index + 1] = format!("{},{}", args[index + 1], externals.join(","));
     }
     tools.clear();
+    // A chat keeps its session on disk (in Claude's own session store) so the next turn can resume it.
+    if let Some(Session { id: Some(id), started }) = session {
+        args.retain(|arg| arg != "--no-session-persistence");
+        args.push(if *started { "--resume".into() } else { "--session-id".into() });
+        args.push(id.clone());
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
     let reader = BufReader::new(child.stdout.take().context("no claude output")?);
@@ -629,6 +711,7 @@ pub fn claude(prompt: &str, rules: &str, model: Option<&str>, workdir: &Path, mc
                     )));
                 }
                 observed.init_tools = Some(listed);
+                observed.session = event["session_id"].as_str().map(String::from);
             }
             Some("stream_event") => {
                 let delta = &event["event"]["delta"];
@@ -764,7 +847,15 @@ impl Drop for RemoveOnDrop {
 /// OpenAI through the user's codex CLI with its ChatGPT login: built-in shell, web search, image viewing and
 /// sub-agents off (strict config, so an option Codex no longer knows is an error), read-only sandbox, no saved
 /// session, run in an empty directory.
-pub fn codex(prompt: &str, model: Option<&str>, workdir: &Path, dir: &Path, mcp: Option<&Mcp>, stream: &mut Stream) -> std::result::Result<Observed, Stop> {
+pub fn codex(
+    prompt: &str,
+    model: Option<&str>,
+    workdir: &Path,
+    dir: &Path,
+    mcp: Option<&Mcp>,
+    session: Option<&Session>,
+    stream: &mut Stream,
+) -> std::result::Result<Observed, Stop> {
     let exe = process::find("codex").ok_or_else(|| Stop::Blocked("the codex CLI is not installed".into()))?;
     codex_auth(&exe).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
     let home = codex_home().ok_or_else(|| Stop::Blocked("cannot find Codex's home folder".into()))?;
@@ -783,6 +874,13 @@ pub fn codex(prompt: &str, model: Option<&str>, workdir: &Path, dir: &Path, mcp:
     if let Some(model) = model {
         args.extend(["--model", model]);
     }
+    // A chat keeps its thread in Codex's session store; later turns resume it (run options go before `resume`).
+    if let Some(session) = session {
+        args.retain(|arg| *arg != "--ephemeral");
+        if let (true, Some(id)) = (session.started, session.id.as_deref()) {
+            args.extend(["resume", id]);
+        }
+    }
     args.push("-");
     let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
     let reader = BufReader::new(child.stdout.take().context("no codex output")?);
@@ -792,6 +890,9 @@ pub fn codex(prompt: &str, model: Option<&str>, workdir: &Path, dir: &Path, mcp:
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
         let item = &event["item"];
         let kind = item["type"].as_str().unwrap_or("");
+        if event["type"] == "thread.started" {
+            observed.session = event["thread_id"].as_str().map(String::from);
+        }
         match (event["type"].as_str(), kind) {
             (Some("item.started" | "item.completed"), "command_execution" | "file_change" | "web_search" | "image_view") => {
                 process::stop(&mut child);

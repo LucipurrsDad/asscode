@@ -73,6 +73,20 @@ Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launche
 or run `asscode-desktop`. The desktop builds against GTK 4 and GDK Wayland.
 An optional install root stages both the binary and the desktop entry.
 
+**Chat.** The first page. Each tab is one conversation with Claude, OpenAI or a
+local Ollama model, and the model remembers it: AssCode keeps the CLI's own
+session (Claude `--resume`, Codex `exec resume`; Ollama gets the conversation
+with each message). **+ New chat** asks who to talk to, which model, and
+whether it may use AssCode tools in the open policy's folder; that stays fixed
+for the chat. **Open chat…** lists every chat to reopen in a tab; **×** closes
+a tab without deleting the chat. Answers stream in; **Stop** ends the running
+answer. File changes made in a chat show under **Show file changes** and come
+back with **Undo file changes**. Ctrl+Enter sends.
+
+**Policy.** **New policy for a folder…** asks for the project folder models may
+work in and writes the policy for you (`~/.config/asscode/policies/`); edit it
+to protect files. Models never change anything inside `.git`.
+
 **Pages.** *Work queue* lists active work only (queued, starting, running).
 *Review* holds what needs you: answers waiting for approval, and blocked,
 paused or failed tasks. *History* keeps approved, archived and cancelled tasks.

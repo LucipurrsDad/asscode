@@ -6,9 +6,9 @@ asscode/
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
-│   ├── asscode-app/           # GTK desktop: supervisor autostart, provider jobs, dialogs, Mineral Glass
+│   ├── asscode-app/           # GTK desktop: Chat page (chat_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
-│   ├── asscode-core/          # Lifecycle, task scheduling, worker supervision and case outcomes
+│   ├── asscode-core/          # Lifecycle, scheduling, worker supervision; chats that keep CLI sessions (chat.rs)
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, qualification suite
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama, admission, live transcripts
