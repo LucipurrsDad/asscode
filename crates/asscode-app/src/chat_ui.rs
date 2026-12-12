@@ -32,6 +32,11 @@ struct State {
     showing_changes: bool,
     /// Tool calls the owner opened (chat:turn:index); everything else stays collapsed.
     expanded: std::collections::HashSet<String>,
+    /// The blocks the view shows now, and each tool call's row (to update its mark in place).
+    shown_blocks: Vec<Block>,
+    tool_rows: HashMap<String, (gtk::Expander, gtk::Label)>,
+    /// Count the chat's videos again (after a turn ended or another chat was opened).
+    recount_videos: bool,
 }
 
 /// One piece of the conversation view.
@@ -186,68 +191,121 @@ fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
             None => blocks.push(Block::Text(message.text.trim_end().to_owned())),
         }
     }
+    // The answer being written looks exactly as it will when finished (the "answering" note is next to Send), so
+    // nothing is redrawn when the turn ends.
     if chat::running(store, &chat.id).is_some() {
-        blocks.push(Block::Name(format!("{model} (answering)")));
         let live = chat::turns(store, &chat.id).pop().and_then(|(number, _)| turn_blocks(store, &chat.id, number, true)).unwrap_or_default();
-        blocks.extend(live);
-        blocks.push(Block::Text("…".to_owned()));
+        if !live.is_empty() {
+            blocks.push(Block::Name(model.to_owned()));
+            blocks.extend(live);
+        }
     }
     blocks
 }
 
-/// Draw the blocks into the view: names in bold, text as text, each tool call as a collapsed row with an arrow.
-fn show_blocks(view: &gtk::TextView, blocks: &[Block], state: &Rc<RefCell<State>>) {
+/// Draw one block at the end of the view: names in bold, text as text, a tool call as a collapsed row with an arrow.
+fn draw_block(view: &gtk::TextView, block: &Block, first: bool, state: &Rc<RefCell<State>>) {
     let buffer = view.buffer();
-    buffer.set_text("");
     let mut end = buffer.end_iter();
-    let mut first = true;
-    for block in blocks {
-        match block {
-            Block::Name(name) => {
-                if !first {
-                    buffer.insert(&mut end, "\n");
+    match block {
+        Block::Name(name) => {
+            if !first {
+                buffer.insert(&mut end, "\n");
+            }
+            let start = end.offset();
+            buffer.insert(&mut end, name);
+            let from = buffer.iter_at_offset(start);
+            buffer.apply_tag_by_name("who", &from, &end);
+            buffer.insert(&mut end, "\n");
+        }
+        Block::Text(text) => {
+            buffer.insert(&mut end, text.trim_end());
+            buffer.insert(&mut end, "\n");
+        }
+        Block::Tool { key, title, detail } => {
+            let anchor = buffer.create_child_anchor(&mut end);
+            let expander = gtk::Expander::new(Some(title));
+            expander.set_widget_name("chat-tool");
+            expander.add_css_class("chat-tool");
+            let body = gtk::Label::new(Some(detail));
+            body.set_xalign(0.0);
+            body.set_wrap(true);
+            body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            body.set_selectable(true);
+            body.set_max_width_chars(110);
+            body.add_css_class("monospace");
+            body.set_margin_start(18);
+            expander.set_child(Some(&body));
+            expander.set_expanded(state.borrow().expanded.contains(key));
+            let remembered = key.clone();
+            let remember = Rc::clone(state);
+            expander.connect_expanded_notify(move |expander| {
+                let mut state = remember.borrow_mut();
+                if expander.is_expanded() {
+                    state.expanded.insert(remembered.clone());
+                } else {
+                    state.expanded.remove(&remembered);
                 }
-                let start = end.offset();
-                buffer.insert(&mut end, name);
-                let from = buffer.iter_at_offset(start);
-                buffer.apply_tag_by_name("who", &from, &end);
-                buffer.insert(&mut end, "\n");
+            });
+            view.add_child_at_anchor(&expander, &anchor);
+            let mut end = buffer.end_iter();
+            buffer.insert(&mut end, "\n");
+            state.borrow_mut().tool_rows.insert(key.clone(), (expander, body));
+        }
+    }
+}
+
+/// Draw the whole conversation from scratch (another chat, or a change that is not just new output).
+fn show_blocks(view: &gtk::TextView, blocks: &[Block], state: &Rc<RefCell<State>>) {
+    view.buffer().set_text("");
+    state.borrow_mut().tool_rows.clear();
+    for (index, block) in blocks.iter().enumerate() {
+        draw_block(view, block, index == 0, state);
+    }
+    state.borrow_mut().shown_blocks = blocks.to_vec();
+}
+
+/// Bring the view up to `blocks` by changing only what changed: text that grew gets its new end, new blocks are
+/// added, a tool call whose outcome arrived gets its mark in place. Anything else redraws everything. Returns whether
+/// the view changed.
+fn update_blocks(view: &gtk::TextView, blocks: &[Block], state: &Rc<RefCell<State>>) -> bool {
+    let old = state.borrow().shown_blocks.clone();
+    if old == blocks {
+        return false;
+    }
+    if blocks.len() < old.len() {
+        show_blocks(view, blocks, state);
+        return true;
+    }
+    let buffer = view.buffer();
+    for (index, (was, now)) in old.iter().zip(blocks).enumerate() {
+        if was == now {
+            continue;
+        }
+        match (was, now) {
+            (Block::Tool { key: was_key, .. }, Block::Tool { key, title, detail }) if was_key == key => {
+                if let Some((expander, body)) = state.borrow().tool_rows.get(key) {
+                    expander.set_label(Some(title));
+                    body.set_text(detail);
+                }
             }
-            Block::Text(text) => {
-                buffer.insert(&mut end, text.trim_end());
-                buffer.insert(&mut end, "\n");
+            // The last text grew: only its new end is added.
+            (Block::Text(was_text), Block::Text(text)) if index == old.len() - 1 && text.starts_with(was_text.trim_end()) => {
+                let mut at = buffer.end_iter();
+                at.backward_char(); // before the closing newline
+                buffer.insert(&mut at, &text.trim_end()[was_text.trim_end().len()..]);
             }
-            Block::Tool { key, title, detail } => {
-                let anchor = buffer.create_child_anchor(&mut end);
-                let expander = gtk::Expander::new(Some(title));
-                expander.set_widget_name("chat-tool");
-                expander.add_css_class("chat-tool");
-                let body = gtk::Label::new(Some(detail));
-                body.set_xalign(0.0);
-                body.set_wrap(true);
-                body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                body.set_selectable(true);
-                body.set_max_width_chars(110);
-                body.add_css_class("monospace");
-                body.set_margin_start(18);
-                expander.set_child(Some(&body));
-                expander.set_expanded(state.borrow().expanded.contains(key));
-                let key = key.clone();
-                let remember = Rc::clone(state);
-                expander.connect_expanded_notify(move |expander| {
-                    let mut state = remember.borrow_mut();
-                    if expander.is_expanded() {
-                        state.expanded.insert(key.clone());
-                    } else {
-                        state.expanded.remove(&key);
-                    }
-                });
-                view.add_child_at_anchor(&expander, &anchor);
-                buffer.insert(&mut end, "\n");
+            _ => {
+                show_blocks(view, blocks, state);
+                return true;
             }
         }
-        first = false;
     }
+    for block in &blocks[old.len()..] {
+        draw_block(view, block, old.is_empty(), state);
+    }
+    state.borrow_mut().shown_blocks = blocks.to_vec();
+    true
 }
 
 pub fn build(
@@ -356,6 +414,7 @@ pub fn build(
     undo.set_widget_name("chat-undo");
     undo.add_css_class("destructive-action");
     let hint = label("Ctrl+Enter sends.", "muted");
+    hint.set_widget_name("chat-hint");
     hint.set_hexpand(true);
     for widget in [send.upcast_ref::<gtk::Widget>(), stop.upcast_ref(), changes.upcast_ref(), evidence.upcast_ref(), videos.upcast_ref(), undo.upcast_ref(), hint.upcast_ref()] {
         actions.append(widget);
@@ -815,7 +874,8 @@ pub fn build(
                 Ok(None) => true,
             });
             if finished {
-                state.borrow_mut().shown = None;
+                // Not a redraw: the finished answer is already on screen (the view shows turns as they stream).
+                state.borrow_mut().recount_videos = true;
                 rebuild_tabs();
             }
             if !root.is_mapped() {
@@ -833,36 +893,58 @@ pub fn build(
             undo.set_visible(undoable > 0 && !busy);
             evidence.set_visible(chat.is_some());
             // Counted only when the conversation changes (not on every refresh).
-            if state.borrow().shown.is_none() {
+            if state.borrow().shown.is_none() || std::mem::take(&mut state.borrow_mut().recount_videos) {
                 videos.set_visible(chat.as_ref().is_some_and(|chat| !asscode_core::evidence::videos(&store, &chat.id).is_empty()));
             }
+            hint.set_text(if busy { "Answering… (Stop ends it)" } else { "Ctrl+Enter sends." });
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;
-            let (signature, blocks, diffs) = match (&chat, showing_changes) {
+            let adjustment = transcript.vadjustment();
+            let at_end = adjustment.value() + adjustment.page_size() >= adjustment.upper() - 40.0;
+            // What is shown: "chat:<id>" (the conversation, updated in place) or the file changes.
+            let showing = match (&chat, showing_changes) {
+                (Some(chat), true) => format!("changes:{}", chat.id),
+                (Some(chat), false) => format!("chat:{}", chat.id),
+                (None, _) => String::new(),
+            };
+            let fresh = state.borrow().shown.as_ref() != Some(&showing);
+            let changed = match (&chat, showing_changes) {
                 (Some(chat), true) => {
                     let diffs = chat::diffs(&store, &chat.id);
                     let diffs = if diffs.is_empty() { "This chat has no file changes left.".to_owned() } else { diffs };
-                    (diffs.clone(), vec![], Some(diffs))
+                    let buffer = view.buffer();
+                    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                    if fresh || current != diffs {
+                        buffer.set_text(&diffs);
+                        crate::ui::colour_diff(&buffer);
+                        state.borrow_mut().shown_blocks.clear();
+                        true
+                    } else {
+                        false
+                    }
                 }
                 (Some(chat), false) => {
                     let blocks = render(&store, chat);
-                    (format!("{blocks:?}"), blocks, None)
-                }
-                (None, _) => (String::new(), vec![], None),
-            };
-            if state.borrow().shown.as_ref() != Some(&signature) {
-                match diffs {
-                    Some(diffs) => {
-                        let buffer = view.buffer();
-                        buffer.set_text(&diffs);
-                        crate::ui::colour_diff(&buffer);
+                    if fresh {
+                        show_blocks(&view, &blocks, &state);
+                        true
+                    } else {
+                        update_blocks(&view, &blocks, &state)
                     }
-                    None => show_blocks(&view, &blocks, &state),
                 }
-                state.borrow_mut().shown = Some(signature);
-                let adjustment = transcript.vadjustment();
-                glib::idle_add_local_once(move || adjustment.set_value(adjustment.upper()));
+                (None, _) => {
+                    if fresh {
+                        view.buffer().set_text("");
+                        state.borrow_mut().shown_blocks.clear();
+                    }
+                    fresh
+                }
+            };
+            state.borrow_mut().shown = Some(showing);
+            // Follow new output only when the reader is at the end already (or another chat was just opened).
+            if changed && (fresh || at_end) {
+                glib::idle_add_local_once(move || adjustment.set_value(adjustment.upper() - adjustment.page_size()));
             }
             glib::ControlFlow::Continue
         });

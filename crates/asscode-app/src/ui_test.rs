@@ -576,6 +576,36 @@ fn desktop_commits_real_operator_actions() {
     asscode_core::chat::note(&store, &tooled.id, "A later note.").unwrap();
     wait_for(|| { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("A later note.") });
     wait_for(|| expanders().len() == 2 && expanders()[0].is_expanded() && !expanders()[1].is_expanded());
+    // While an answer streams, only new output is added: the tool call row stays the same widget (no redraw), its
+    // mark changes in place, and the end of the turn redraws nothing either.
+    let live_chat = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let live_turn = asscode_core::chat::send(&store, &live_chat.id, "Build it").unwrap();
+    let live_dir = store.join("chats").join(&live_chat.id).join("turns").join(live_turn.to_string());
+    fs::write(store.join("chats").join(&live_chat.id).join("running"), std::process::id().to_string()).unwrap();
+    fs::write(live_dir.join("stream.txt"), "Working on it.\n[tool: bash {\"command\":\"make\"}]\n").unwrap();
+    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": live_chat.id})).unwrap()).unwrap();
+    let view_text = || { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    wait_for(|| expanders().len() == 1 && view_text().contains("Working on it."));
+    let row = expanders()[0].clone();
+    assert_eq!(row.label().unwrap().as_str(), "bash  make  …");
+    fs::write(live_dir.join("tools.jsonl"), "{\"tool\":\"bash\",\"args\":{\"command\":\"make\"},\"verdict\":\"ok\",\"detail\":\"exit status 0\"}\n").unwrap();
+    fs::write(live_dir.join("stream.txt"), "Working on it.\n[tool: bash {\"command\":\"make\"}]\nIt builds. Done.").unwrap();
+    wait_for(|| view_text().contains("It builds. Done.") && row.label().unwrap().as_str() == "bash  make  ✓");
+    assert!(expanders().len() == 1 && expanders()[0] == row, "the row was updated in place, not redrawn");
+    fs::remove_file(store.join("chats").join(&live_chat.id).join("running")).unwrap();
+    let messages = store.join("chats").join(&live_chat.id).join("messages.jsonl");
+    let mut log = fs::read_to_string(&messages).unwrap();
+    log.push_str(&serde_json::to_string(&asscode_core::chat::Message { role: "model".into(), text: "It builds. Done.".into(), time: 1797070003, turn: Some(live_turn) }).unwrap());
+    log.push('\n');
+    fs::write(&messages, log).unwrap();
+    wait_for(|| widget::<gtk::Label>(&root, "chat-hint").text().as_str() == "Ctrl+Enter sends.");
+    for _ in 0..4 {
+        let context = glib::MainContext::default();
+        while context.pending() { context.iteration(false); }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(expanders().len() == 1 && expanders()[0] == row, "the end of the turn redrew nothing");
+    assert_eq!(view_text().matches("It builds. Done.").count(), 1, "{}", view_text());
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_TOOLS") {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);
