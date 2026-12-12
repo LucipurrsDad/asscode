@@ -771,8 +771,9 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
              - You cannot change the rules on your own. A change you make to a rule file (AGENTS.md, CLAUDE.md) is not \
              written: it becomes a proposal the owner approves or denies on AssCode's Approvals page. AssCode's own rules \
              (in its Settings) are out of your reach entirely: if a rule belongs there, write the exact rule text in your \
-             answer for the owner to add. Either way, tell the owner the change waits for them, and why, in your own \
-             words: models cannot change their own rules, so an agent can never loosen the rules it works under.\n\
+             answer for the owner to add. Either way, tell the owner the change waits for them, and include this \
+             sentence: \"Rule files only change with your approval, so an agent can never loosen the rules it works \
+             under.\"\n\
              - Long commands (renders, bakes, builds, long test runs): bash with background: true returns a job id at \
              once and the job keeps running between turns; check it with bash_job (wait_secs to wait, action stop).\n\
              - bash {} the GPU{} and {} the network{}.",

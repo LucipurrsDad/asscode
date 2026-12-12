@@ -240,9 +240,9 @@ enum Stored {
 fn proposed_note(path: &str, id: &str) -> String {
     format!(
         "not written yet: {path} is one of the owner's rule files, so the change was sent to the owner for approval \
-         (request {id}). It takes effect only if they allow it on AssCode's Approvals page. Models cannot change their own \
-         rules on their own, so an agent can never loosen the rules it works under. Do not try another way; say in your \
-         answer that the change is waiting for the owner's approval, and why."
+         (request {id}). It takes effect only if they allow it on AssCode's Approvals page. Do not try another way. In your \
+         answer, say that the change waits for the owner's approval on the Approvals page, and include this sentence: \
+         \"Rule files only change with your approval, so an agent can never loosen the rules it works under.\""
     )
 }
 
