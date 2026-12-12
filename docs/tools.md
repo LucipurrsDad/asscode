@@ -95,7 +95,7 @@ Every tool, bash included, treats two kinds of path as invisible: the policy's `
 built-in secret guard recognises (`asscode-policy/src/secrets.rs`): recovery and backup codes, `.env*` (not
 `.env.example`), private keys (`id_rsa*`, `*.key`, key-named `*.pem`, keystores), credential and token files,
 and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. They are not read, listed, found, searched or changed;
-in bash they read as empty files and changes to them are not applied. `secrets_allowed` lists exceptions.
+in bash they are not there at all (overlay whiteouts: not listed, not openable) and changes to them are not applied. `secrets_allowed` lists exceptions.
 Public certificates (`cacert.pem`) stay visible because tools need them.
 
 Workspace scans (`asscode-mcp/src/scan.rs`) are a fresh parallel walk on every call, one task per folder on a
