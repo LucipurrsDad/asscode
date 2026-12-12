@@ -1,7 +1,7 @@
 //! Gameplay verification is six independent receipts for one workspace revision.
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,15 +12,15 @@ use std::{
     path::{Component, Path},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
-    feature: String,
-    workspace_revision: String,
-    production_map: String,
-    actors: Vec<String>,
-    runtime_checks: Vec<String>,
-    regression_checks: Vec<String>,
+    pub feature: String,
+    pub workspace_revision: String,
+    pub production_map: String,
+    pub actors: Vec<String>,
+    pub runtime_checks: Vec<String>,
+    pub regression_checks: Vec<String>,
 }
 
 #[derive(Deserialize)]

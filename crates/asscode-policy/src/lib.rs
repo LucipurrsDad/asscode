@@ -1,6 +1,6 @@
 //! Native policy primitives used by the OpenCode enforcement adapter.
 
-mod gameplay;
+pub mod gameplay;
 pub mod profile;
 
 use anyhow::{Context, Result, bail, ensure};

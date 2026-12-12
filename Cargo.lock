@@ -31,12 +31,14 @@ name = "asscode-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "asscode-policy",
  "asscode-sandbox",
  "asscode-store",
  "libc",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
 ]
 

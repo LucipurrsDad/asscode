@@ -2,9 +2,13 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fs::OpenOptions,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const SCHEMA: &str = include_str!("queue.sql");
@@ -21,6 +25,35 @@ pub struct TaskSpec {
     #[serde(default)]
     pub after: Vec<String>,
     pub steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "TaskKind::is_general")]
+    pub kind: TaskKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gameplay: Option<GameplayReview>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    General,
+    Gameplay,
+}
+
+impl TaskKind {
+    fn is_general(&self) -> bool {
+        matches!(self, Self::General)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameplayReview {
+    workspace: PathBuf,
+    feature: String,
+    production_map: String,
+    actors: Vec<String>,
+    runtime_checks: Vec<String>,
+    regression_checks: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -99,17 +132,24 @@ impl Queue {
     pub fn open(directory: &Path, write: bool) -> Result<Self> {
         let mut sql = asscode_store::storage::database(directory, "queue.sqlite3", write)?;
         let version: i64 = sql.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == 0 && write {
+        if version < 2 && write {
             let tx = sql.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if version == 0 {
                 tx.execute_batch(SCHEMA)?;
+            } else if version == 1 {
+                tx.execute_batch(
+                    "ALTER TABLE task ADD COLUMN gameplay_report TEXT; PRAGMA user_version = 2;",
+                )?;
             } else {
-                ensure!(version == 1, "unsupported queue database schema");
+                ensure!(version == 2, "unsupported queue database schema");
             }
             tx.commit()?;
         } else {
-            ensure!(version == 1, "unsupported queue database schema");
+            ensure!(
+                matches!(version, 1 | 2),
+                "unsupported queue database schema"
+            );
         }
         Ok(Self(sql))
     }
@@ -119,6 +159,31 @@ impl Queue {
         validate_label(&spec.title, 512)?;
         if let Some(handoff) = &spec.handoff_key {
             validate_label(handoff, 4096)?;
+        }
+        ensure!(
+            matches!(spec.kind, TaskKind::Gameplay) == spec.gameplay.is_some(),
+            "gameplay tasks require a gameplay contract; general tasks cannot declare one"
+        );
+        if let Some(gameplay) = &spec.gameplay {
+            ensure!(
+                gameplay.workspace.is_absolute(),
+                "gameplay workspace must be absolute"
+            );
+            validate_label(&gameplay.feature, 512)?;
+            validate_label(&gameplay.production_map, 512)?;
+            for names in [
+                &gameplay.actors,
+                &gameplay.runtime_checks,
+                &gameplay.regression_checks,
+            ] {
+                ensure!(
+                    !names.is_empty() && names.len() <= 64,
+                    "gameplay contract requires named actors and checks"
+                );
+                for name in names {
+                    validate_label(name, 512)?;
+                }
+            }
         }
         ensure!(
             (1..=32).contains(&spec.steps.len()),
@@ -337,12 +402,13 @@ impl Queue {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (index, total, cancelled): (i64, i64, bool) = tx
+        let (index, total, cancelled, gameplay): (i64, i64, bool, bool) = tx
             .query_row(
-                "SELECT next_step, step_count, cancel_requested FROM task
+                "SELECT next_step, step_count, cancel_requested,
+                        COALESCE(json_type(definition, '$.gameplay') = 'object', 0) FROM task
              WHERE key = ?1 AND state IN ('starting', 'running')",
                 [key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .context("no active claim for task")?;
         let (state, reason, advanced) = match (cancelled, result) {
@@ -350,6 +416,11 @@ impl Queue {
                 "cancelled",
                 "worker stopped or finished after cancellation request",
                 false,
+            ),
+            (_, Outcome::Complete) if index + 1 == total && gameplay => (
+                "blocked",
+                "waiting for six independent gameplay receipts",
+                true,
             ),
             (_, Outcome::Complete) if index + 1 == total => {
                 ("waiting_review", "all steps reported success", true)
@@ -406,21 +477,60 @@ impl Queue {
         )?)
     }
 
+    pub fn gameplay_evidence(&mut self, key: &str, file: &Path) -> Result<Value> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let definition: String = tx.query_row(
+            "SELECT definition FROM task WHERE key = ?1 AND state IN ('blocked', 'waiting_review')
+             AND next_step = step_count",
+            [key], |row| row.get(0),
+        ).context("gameplay task must have finished its implementation steps")?;
+        let task: TaskSpec = serde_json::from_str(&definition)?;
+        let gameplay = task.gameplay.context("task has no gameplay contract")?;
+        let file = file
+            .canonicalize()
+            .context("cannot resolve gameplay report")?;
+        let metrics = gameplay.verify(&file)?;
+        let file = file
+            .to_str()
+            .context("gameplay report path must be UTF-8")?;
+        tx.execute(
+            "UPDATE task SET state = 'waiting_review', reason = 'six gameplay gates verified',
+                    gameplay_report = ?2, updated_at = unixepoch() WHERE key = ?1",
+            params![key, file],
+        )?;
+        record(&tx, key)?;
+        tx.commit()?;
+        Ok(metrics)
+    }
+
     pub fn change(&mut self, key: &str, action: &str, reason: &str) -> Result<()> {
         validate_label(reason, 2048)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let state: String = tx
-            .query_row("SELECT state FROM task WHERE key = ?1", [key], |row| {
-                row.get(0)
-            })
+        let (state, finished, definition, report): (String, bool, String, Option<String>) = tx
+            .query_row(
+                "SELECT state, next_step = step_count, definition, gameplay_report
+                        FROM task WHERE key = ?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
             .context("unknown task")?;
         let (next, cancel_requested) = match (action, state.as_str()) {
-            ("approve", "waiting_review") => ("approved", false),
+            ("approve", "waiting_review") => {
+                let task: TaskSpec = serde_json::from_str(&definition)?;
+                if let Some(gameplay) = task.gameplay {
+                    gameplay.verify(Path::new(
+                        report.as_deref().context("gameplay report missing")?,
+                    ))?;
+                }
+                ("approved", false)
+            }
             ("revise", "waiting_review") => ("needs_revision", false),
             ("archive", "approved") => ("archived", false),
-            ("resume", "blocked" | "paused" | "failed") => ("queued", false),
+            ("resume", "blocked" | "paused" | "failed") if !finished => ("queued", false),
             ("cancel", "starting" | "running") => (state.as_str(), true),
             (
                 "cancel",
@@ -460,6 +570,62 @@ impl Queue {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+impl GameplayReview {
+    fn verify(self, report: &Path) -> Result<Value> {
+        let workspace = self
+            .workspace
+            .canonicalize()
+            .context("cannot resolve gameplay workspace")?;
+        let bundle = report.parent().context("no gameplay evidence directory")?;
+        ensure!(
+            !bundle.starts_with(&workspace),
+            "gameplay receipts must live outside the model workspace"
+        );
+        let git = |args: &[&str]| -> Result<Vec<u8>> {
+            let output = Command::new("/usr/bin/git")
+                .args(["-c", "core.fsmonitor=false"])
+                .args(args)
+                .current_dir(&workspace)
+                .env_clear()
+                .env("PATH", "/usr/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "cannot verify the gameplay Git revision"
+            );
+            Ok(output.stdout)
+        };
+        let top_level = git(&["rev-parse", "--show-toplevel"])?;
+        ensure!(
+            top_level.trim_ascii_end() == workspace.as_os_str().as_encoded_bytes(),
+            "gameplay workspace must be the Git root"
+        );
+        ensure!(
+            git(&["status", "--porcelain", "--untracked-files=all"])?.is_empty(),
+            "gameplay evidence requires a clean committed workspace"
+        );
+        let commit = git(&["rev-parse", "--verify", "HEAD"])?;
+        let contract = asscode_policy::gameplay::Contract {
+            feature: self.feature,
+            workspace_revision: format!("{:x}", Sha256::digest(commit.trim_ascii_end())),
+            production_map: self.production_map,
+            actors: self.actors,
+            runtime_checks: self.runtime_checks,
+            regression_checks: self.regression_checks,
+        };
+        asscode_policy::verify(
+            asscode_policy::EvidenceRule::GameplayGates(contract),
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(report)?,
+            Some(bundle),
+        )
     }
 }
 

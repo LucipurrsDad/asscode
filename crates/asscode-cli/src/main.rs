@@ -37,6 +37,7 @@ fn run() -> Result<()> {
   asscode queue list STORE
   asscode queue events STORE [AFTER_SEQUENCE]
   asscode queue receipts STORE TASK
+  asscode queue gameplay-evidence STORE TASK TRUSTED_REPORT
   asscode queue <cancel|resume|approve|revise|archive> STORE TASK REASON
   asscode serve STORE [SLOTS] [--fixtures]
   asscode sandbox propose PROFILE STORE COMMAND
@@ -273,6 +274,9 @@ fn queue_command(operation: &str, directory: &Path, tail: &[std::ffi::OsString])
             ))
         }
         ("receipts", [key]) => Ok(json!(Queue::open(directory, false)?.receipts(text(key)?)?)),
+        ("gameplay-evidence", [key, report]) => {
+            Queue::open(directory, true)?.gameplay_evidence(text(key)?, Path::new(report))
+        }
         ("cancel" | "resume" | "approve" | "revise" | "archive", [key, reason]) => {
             let key = text(key)?;
             Queue::open(directory, true)?.change(key, operation, text(reason)?)?;

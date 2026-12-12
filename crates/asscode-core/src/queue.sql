@@ -11,6 +11,7 @@ CREATE TABLE task (
     next_step INTEGER NOT NULL DEFAULT 0 CHECK (next_step BETWEEN 0 AND step_count),
     step_count INTEGER NOT NULL,
     definition TEXT NOT NULL,
+    gameplay_report TEXT,
     worker_pid INTEGER,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -57,4 +58,4 @@ CREATE TABLE step_receipt (
 ) STRICT;
 CREATE INDEX receipts_by_task ON step_receipt(task_key, id);
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
