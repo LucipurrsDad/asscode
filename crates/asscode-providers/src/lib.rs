@@ -10,6 +10,7 @@ pub mod admission;
 pub mod config;
 pub mod probe;
 mod http;
+pub mod local_tools;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -555,9 +556,9 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         return Err(Stop::Blocked(format!("{reason:#}")));
     }
     let mcp = match (&job.tools, job.provider) {
-        (Some(_), Provider::Ollama) => {
-            return Err(Stop::Blocked("AssCode tools are not available for Ollama jobs yet".into()));
-        }
+        // Local models get a smaller set (see local_tools); there is no CLI to qualify, so the tools' own conformance
+        // results decide.
+        (Some(access), Provider::Ollama) => Some(prepare_mcp_for(access, dir, Some(&local_tools::TOOLS), None)?),
         (Some(access), provider) => Some(prepare_mcp_for(access, dir, None, Some(provider))?),
         (None, _) => None,
     };
@@ -631,8 +632,12 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         }
         Provider::Ollama => {
             let model = model.ok_or_else(|| Stop::Blocked("choose an Ollama model".into()))?;
+            if let Some(mcp) = &mcp {
+                let rules = format!("{}\n\n{}", local_tools::RULES, local_tools::instructions(&owner_instructions(job.tools.as_ref())));
+                ollama_with_tools(&config, model, &rules, &job.prompt, mcp, dir, &mut stream)?
+            } else {
             match config::ollama_guard(&config) {
-                Some(guard) => ollama_guarded(&guard, &framed, model, dir, &mut stream)?,
+                Some(guard) => ollama_guarded(&guard, &framed, model, config.ollama_allow_cpu, dir, &mut stream)?,
                 None => {
                     let mut seen = String::new();
                     let mut stopped = false;
@@ -650,6 +655,7 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
                         other => other?,
                     }
                 }
+            }
             }
         }
     };
@@ -1235,7 +1241,7 @@ pub fn codex(
 
 /// Ollama through the operator's guard (one resident model, GPU admission, unload afterwards). The guard answers
 /// with a schema-checked JSON object; it does not stream.
-fn ollama_guarded(guard: &Path, prompt: &str, model: &str, dir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+fn ollama_guarded(guard: &Path, prompt: &str, model: &str, allow_cpu: bool, dir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
     let prompt_file = dir.join("prompt.txt");
     let schema_file = dir.join("schema.json");
     let out = dir.join("guard-result.json");
@@ -1243,7 +1249,7 @@ fn ollama_guarded(guard: &Path, prompt: &str, model: &str, dir: &Path, stream: &
     let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
     write_private(&schema_file, &serde_json::to_vec(&schema)?)?;
     stream.push("Waiting for the local model guard…\n")?;
-    let code = process::run_guard(guard, model, &prompt_file, &schema_file, &out)?;
+    let code = process::run_guard(guard, model, &prompt_file, &schema_file, &out, allow_cpu)?;
     match code {
         0 => {}
         3 => return Err(Stop::Blocked("the local model guard is busy or the GPU is in use; retry later".into())),
@@ -1253,6 +1259,42 @@ fn ollama_guarded(guard: &Path, prompt: &str, model: &str, dir: &Path, stream: &
     let answer = value["answer"].as_str().context("the guard's answer has no text")?.to_owned();
     stream.push(&answer)?;
     Ok(answer)
+}
+
+/// A local model with AssCode tools: AssCode runs the loop (see local_tools), one guarded request per round.
+fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp: &Mcp, dir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+    let client = asscode_mcp::client::ToolClient::connect(&mcp.exe, &mcp.job_config).map_err(Stop::Failed)?;
+    let tools = client.tools().map_err(Stop::Failed)?;
+    let guard = config::ollama_guard(config);
+    if guard.is_some() {
+        stream.push("Waiting for the local model guard…\n")?;
+    }
+    let mut round = 0;
+    let mut complete = |prompt: &str, schema: &Value| -> std::result::Result<String, Stop> {
+        round += 1;
+        match &guard {
+            Some(guard) => {
+                let (prompt_file, schema_file, out) = (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
+                write_private(&prompt_file, prompt.as_bytes())?;
+                write_private(&schema_file, &serde_json::to_vec(schema)?)?;
+                // One retry: a reply that broke the schema or the context is not the end of the run.
+                for attempt in 0..2 {
+                    let _ = fs::remove_file(&out);
+                    match process::run_guard(guard, model, &prompt_file, &schema_file, &out, config.ollama_allow_cpu)? {
+                        0 => return Ok(fs::read_to_string(&out).context("the guard wrote no answer")?),
+                        3 => return Err(Stop::Blocked(
+                            "the local model guard is busy or the GPU is in use (for example by a game or Unreal); retry later".into())),
+                        _ if attempt == 0 => continue,
+                        code => return Err(Stop::Failed(anyhow::anyhow!("the local model guard exited with status {code} in round {round}"))),
+                    }
+                }
+                unreachable!()
+            }
+            None => Ok(http::ollama_generate(&config.ollama_url, model, prompt, schema)?),
+        }
+    };
+    let mut call = |name: &str, arguments: Value| client.call(name, arguments);
+    local_tools::run(rules, task, &tools, &mut complete, &mut call, stream)
 }
 
 /// Path of the live transcript and the task it belongs to, for the desktop.

@@ -9,6 +9,7 @@
 
 pub mod background;
 pub mod changes;
+pub mod client;
 pub mod qualify;
 pub mod rule_changes;
 pub mod scan;

@@ -166,12 +166,15 @@ pub fn finish(mut child: Child, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run_guard(guard: &Path, model: &str, prompt: &Path, schema: &Path, out: &Path) -> Result<i32> {
+pub fn run_guard(guard: &Path, model: &str, prompt: &Path, schema: &Path, out: &Path, allow_cpu: bool) -> Result<i32> {
     let (prompt, schema, out) = (prompt.to_string_lossy(), schema.to_string_lossy(), out.to_string_lossy());
-    let args = [
+    let mut args = vec![
         "run", "--model", model, "--category", "asscode", "--agent", "asscode", "--wait", "600", "--prompt-file",
         &prompt, "--schema", &schema, "--out", &out,
     ];
+    if allow_cpu {
+        args.push("--allow-cpu");
+    }
     let mut child = command(guard, &args, None)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

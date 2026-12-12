@@ -148,6 +148,26 @@ pub fn ollama_chat(url: &str, model: &str, prompt: &str, on_text: &mut dyn FnMut
     Ok(answer)
 }
 
+/// One reply that follows `schema` (no streaming), for AssCode's own tool loop when no guard is in between.
+pub fn ollama_generate(url: &str, model: &str, prompt: &str, schema: &Value) -> Result<String> {
+    let mut body = json!({"model": model, "prompt": prompt, "stream": false, "format": schema, "options": {"temperature": 0}, "keep_alive": "60s"});
+    if model.starts_with("qwen3") {
+        body["think"] = json!(false);
+    }
+    let mut reader = request(url, "POST", "/api/generate", Some(&body))?;
+    let (chunked, length) = response_head(&mut reader)?;
+    let mut text = String::new();
+    body_lines(&mut reader, chunked, length, &mut |line| {
+        text.push_str(line);
+        Ok(true)
+    })?;
+    let event: Value = serde_json::from_str(&text).context("unexpected Ollama reply")?;
+    if let Some(error) = event["error"].as_str() {
+        bail!("Ollama: {error}");
+    }
+    Ok(event["response"].as_str().context("Ollama sent no response")?.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

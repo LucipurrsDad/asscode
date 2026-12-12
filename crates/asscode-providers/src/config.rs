@@ -10,6 +10,8 @@
 //! ollama_url = "http://127.0.0.1:11434"
 //! # "auto": use the operator's local-model guard when it is installed; "off": talk to Ollama directly
 //! ollama_guard = "auto"
+//! # Through the guard: run on the CPU (slow) instead of refusing while the GPU is busy (a game, Unreal, Blender)
+//! ollama_allow_cpu = false
 //! ```
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -22,6 +24,7 @@ pub struct Config {
     pub min_remaining_percent: f64,
     pub ollama_url: String,
     pub ollama_guard: String,
+    pub ollama_allow_cpu: bool,
 }
 
 impl Default for Config {
@@ -31,6 +34,7 @@ impl Default for Config {
             min_remaining_percent: 5.0,
             ollama_url: "http://127.0.0.1:11434".into(),
             ollama_guard: "auto".into(),
+            ollama_allow_cpu: false,
         }
     }
 }

@@ -447,17 +447,18 @@ pub fn build(
             }
             let ollama = status.is_some_and(|status| Provider::parse(&status.provider).ok() == Some(Provider::Ollama));
             let folder = policy();
-            use_tools.set_sensitive(folder.is_some() && !ollama);
-            // On whenever the chosen provider can use tools in an open policy's folder; the owner can untick it.
-            use_tools.set_active(folder.is_some() && !ollama);
-            use_tools.set_label(Some(&match (&folder, ollama) {
-                (_, true) => "AssCode tools are not available for Ollama yet".to_owned(),
-                (None, _) => "Let it use AssCode tools (first add a folder on the Folders page)".to_owned(),
-                (Some(path), _) => {
+            use_tools.set_sensitive(folder.is_some());
+            // On whenever an open policy has a folder; the owner can untick it.
+            use_tools.set_active(folder.is_some());
+            use_tools.set_label(Some(&match &folder {
+                None => "Let it use AssCode tools (first add a folder on the Folders page)".to_owned(),
+                Some(path) => {
                     let workspace = asscode_policy::profile::Profile::load(path)
                         .map(|(profile, _)| profile.describe())
                         .unwrap_or_else(|_| path.display().to_string());
-                    format!("Let it use AssCode tools in {workspace}")
+                    // Local models get the file, search, shell and memory tools (no web, images or background jobs).
+                    let which = if ollama { "file and shell tools" } else { "tools" };
+                    format!("Let it use AssCode {which} in {workspace}")
                 }
             }));
         }
