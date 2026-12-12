@@ -1,5 +1,11 @@
 # Milestone progress
 
+## 2026-12-12 (night) — Multithreaded scan and search
+
+- Measured against OpenCode/ripgrep: the scan cache (0.68 s warm) lost to a fresh parallel walk (0.22 s). Benchmarked rayon + read_dir, `ignore` WalkParallel and raw getdents64 on the owner's 522k-file ~/Documents; took rayon + read_dir. jwalk is deprecated, parawalk too new to trust. Cache removed (no stale data possible).
+- search_files multithreaded with a whole-file regex prefilter; find/search filter in parallel before sorting. Warm: bash scan 0.25 s, find 0.23 s, search everything 0.73 s (ripgrep 9.7 s). 113 conformance cases.
+- Web search in OpenCode needs a paid add-on (HTTP 402); not used. Research notes from the owner's Claude chat adopted (parallel walk, no stale cache, detection before speed).
+
 ## 2026-12-12 (night) — Incremental workspace scan
 
 - Owner keeps ~/Documents as the workspace. bash's two full walks (hard links, secrets) replaced by one incremental scan with a folder-mtime cache (git-index style): 744k entries, cold 3.7 s, warm 0.57 s (was ~4-5 s every call); cache 10.8 MB as a name tree. New conformance case: a secret and a hard link added between calls are still hidden. 113 cases.

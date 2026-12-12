@@ -18,6 +18,13 @@ pub fn looks_secret(relative: &Path) -> bool {
     parts.iter().any(|part| SECRET_DIRS.contains(&part.as_str())) || secret_name(name)
 }
 
+/// Whether one file or folder name looks like a secret (for walks that never enter secret folders, where the name
+/// alone decides). Same result as `looks_secret` on a path whose folders are not secret.
+pub fn name_looks_secret(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    SECRET_DIRS.contains(&name.as_str()) || secret_name(&name)
+}
+
 fn secret_name(name: &str) -> bool {
     // Examples and public halves are not secret.
     let harmless = [".example", ".sample", ".template", ".dist", ".pub"];

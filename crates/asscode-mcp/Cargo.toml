@@ -7,6 +7,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rayon = "1.12"
+memchr = "2.8"
 anyhow.workspace = true
 asscode-policy.workspace = true
 asscode-sandbox.workspace = true

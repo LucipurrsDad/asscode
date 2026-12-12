@@ -81,12 +81,14 @@ and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. They are not read, liste
 in bash they read as empty files and changes to them are not applied. `secrets_allowed` lists exceptions.
 Public certificates (`cacert.pem`) stay visible because tools need them.
 
-Before each bash call the workspace is scanned for secrets and hard-linked files incrementally
-(`asscode-mcp/src/scan.rs`): like git's index, a cache keeps each folder's modification time and inode, and only
-folders whose time changed are read again (adding, removing or renaming an entry always changes it). The cache
-holds raw facts, never policy decisions, and is rebuilt when older than an hour. The same cache keeps file names per
-folder, so find_files and search_files list files from it too. Measured on a 744k-entry workspace (521k files):
-4.3 s cold, about 0.7 s warm with the full file list (a plain full walk takes 2.5 s); cache 28 MB.
+Workspace scans (`asscode-mcp/src/scan.rs`) are a fresh parallel walk on every call, one task per folder on a
+work-stealing pool, never a cache, so a security decision always sees the folder as it is. bash gets secrets and
+hard-linked files; find_files and search_files get the file list, filtered on every core before sorting.
+search_files searches files in parallel, checking each whole file with the regex first (its literal prefilter
+rejects most files) and splitting only matching files into lines; each file is checked for hard links on the
+opened file. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
+(ripgrep: 9.7 s, as it also reads binaries and large files). Compared walkers: rayon + read_dir 0.22 s, the
+`ignore` crate's parallel walker 0.27 s, raw getdents64 0.25 s, the earlier on-disk cache 0.68 s.
 
 ## Diff and undo
 
