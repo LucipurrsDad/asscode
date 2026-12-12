@@ -1,0 +1,19 @@
+[package]
+name = "asscode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "asscode"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+asscode-core.workspace = true
+asscode-policy.workspace = true
+asscode-sandbox.workspace = true
+asscode-store.workspace = true
+serde_json.workspace = true

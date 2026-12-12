@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/asscode-cli",
+    "crates/asscode-core",
+    "crates/asscode-policy",
+    "crates/asscode-sandbox",
+    "crates/asscode-store",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/LucipurrsDad/asscode"
+rust-version = "1.89"
+
+[workspace.dependencies]
+anyhow = "1.0"
+asscode-core = { path = "crates/asscode-core" }
+asscode-policy = { path = "crates/asscode-policy" }
+asscode-sandbox = { path = "crates/asscode-sandbox" }
+asscode-store = { path = "crates/asscode-store" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+rusqlite = "0.44"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+signal-hook = "0.4"
+toml = "0.8"

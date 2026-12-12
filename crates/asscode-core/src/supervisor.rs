@@ -1,0 +1,308 @@
+use crate::queue::{Claim, FixtureOutcome, Outcome, Queue, Step};
+use anyhow::{Context, Result, ensure};
+use std::{
+    env,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_millis(100);
+const TERM_GRACE: Duration = Duration::from_secs(20);
+const MAX_RESULT_BYTES: u64 = 1024 * 1024;
+
+fn lock_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path.join("supervisor.lock"))?)
+}
+
+pub fn online(path: &Path) -> Result<bool> {
+    let file = match File::open(path.join("supervisor.lock")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
+    ensure!(
+        (1..=16).contains(&slots),
+        "worker slots must be between 1 and 16"
+    );
+    asscode_store::storage::private_dir(directory, true)?;
+    let directory = directory.canonicalize()?;
+    let lock = lock_file(&directory)?;
+    lock.try_lock()
+        .context("an AssCode supervisor already owns this store")?;
+    let attempts = directory.join("attempts");
+    asscode_store::storage::private_dir(&attempts, true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
+    let mut queue = Queue::open(&directory, true)?;
+    queue.recover()?;
+    let mut workers = Vec::<Worker>::new();
+
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        let mut index = 0;
+        while index < workers.len() {
+            let worker = &mut workers[index];
+            if let Some(outcome) = worker.poll(stopping, &queue)? {
+                let artifact = if matches!(outcome, Outcome::Complete) {
+                    worker.artifact.as_deref().and_then(Path::to_str)
+                } else {
+                    None
+                };
+                queue.finish(&worker.key, outcome, artifact)?;
+                workers.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if stopping {
+            if workers.is_empty() {
+                return Ok(());
+            }
+        } else {
+            while workers.len() < slots && !stop.load(Ordering::Relaxed) {
+                let Some(claim) = queue.claim(fixtures)? else {
+                    break;
+                };
+                if queue.cancel_requested(&claim.key)? {
+                    queue.finish(&claim.key, Outcome::Stopped, None)?;
+                    continue;
+                }
+                let key = claim.key.clone();
+                match Worker::spawn(&attempts, claim) {
+                    Ok(worker) => {
+                        queue.started(&key, worker.child.id())?;
+                        workers.push(worker);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"task": key, "error": error.to_string()})
+                        );
+                        queue.finish(&key, Outcome::Failed, None)?;
+                    }
+                }
+            }
+        }
+        thread::sleep(TICK);
+    }
+}
+
+struct Worker {
+    key: String,
+    child: Child,
+    artifact: Option<PathBuf>,
+    deadline: Instant,
+    termination: Option<(Instant, Outcome)>,
+    reaped: bool,
+}
+
+impl Worker {
+    fn spawn(attempts: &Path, claim: Claim) -> Result<Self> {
+        let mut artifact = None;
+        let timeout;
+        let mut command;
+        match claim.step {
+            Step::Fixture { millis, outcome } => {
+                command = Command::new(env::current_exe()?);
+                command.args([
+                    "_fixture",
+                    &millis.to_string(),
+                    match outcome {
+                        FixtureOutcome::Pass => "0",
+                        FixtureOutcome::Fail => "4",
+                        FixtureOutcome::Busy => "3",
+                    },
+                ]);
+                timeout = Duration::from_millis(millis) + Duration::from_secs(5);
+            }
+            Step::Intern {
+                model,
+                category,
+                prompt,
+                schema,
+                input,
+                timeout_secs,
+            } => {
+                let home = PathBuf::from(
+                    env::var_os("HOME").context("HOME is required for the shared intern guard")?,
+                );
+                ensure!(home.is_absolute(), "HOME must be absolute");
+                let attempt = attempts.join(claim.attempt.to_string());
+                fs::create_dir(&attempt)
+                    .context("cannot create unique worker attempt directory")?;
+                let output = attempt.join("result.json");
+                command = Command::new(home.join(".config/agent-rules/bin/intern"));
+                command
+                    .env_clear()
+                    .env("HOME", &home)
+                    .args(["run", "--model"])
+                    .arg(&model)
+                    .args(["--category"])
+                    .arg(&category)
+                    .args(["--agent", "asscode", "--wait", "0", "--prompt-file"])
+                    .arg(prompt)
+                    .arg("--schema")
+                    .arg(schema)
+                    .arg("--out")
+                    .arg(&output);
+                if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") {
+                    command.env("XDG_RUNTIME_DIR", runtime);
+                }
+                if let Some(input) = input {
+                    command.arg("--input").arg(input);
+                }
+                artifact = Some(output);
+                timeout = Duration::from_secs(timeout_secs);
+            }
+        }
+        command
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(attempts)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // pre_exec runs in the forked child. Only async-signal-safe operations here.
+        // Parent ID must match both before and after installing the death signal.
+        let parent = std::process::id();
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(125);
+                }
+                Ok(())
+            });
+        }
+        let child = command
+            .spawn()
+            .with_context(|| format!("could not start worker for step {}", claim.step_index))?;
+        Ok(Self {
+            key: claim.key,
+            child,
+            artifact,
+            deadline: Instant::now() + timeout,
+            termination: None,
+            reaped: false,
+        })
+    }
+
+    fn poll(&mut self, stopping: bool, queue: &Queue) -> Result<Option<Outcome>> {
+        if let Some(status) = self.child.try_wait()? {
+            self.reaped = true;
+            let outcome = match self.termination.take() {
+                Some((_, outcome)) => outcome,
+                None => self.check_result(status),
+            };
+            return Ok(Some(outcome));
+        }
+        if let Some((sent_at, _)) = self.termination {
+            if sent_at.elapsed() >= TERM_GRACE {
+                self.child.kill()?;
+            }
+            return Ok(None);
+        }
+        let reason = if stopping || queue.cancel_requested(&self.key)? {
+            Some(Outcome::Stopped)
+        } else if Instant::now() >= self.deadline {
+            Some(Outcome::TimedOut)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.terminate()?;
+            self.termination = Some((Instant::now(), reason));
+        }
+        Ok(None)
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        // `Child` still owns an unreaped PID. A terminated child remains a zombie
+        // until we reap it, so its PID cannot be reassigned between check and signal.
+        let pid = self.child.id() as libc::pid_t;
+        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
+    fn check_result(&self, status: ExitStatus) -> Outcome {
+        match status.code() {
+            Some(0) if self.artifact.as_ref().is_none_or(|path| valid_result(path)) => {
+                Outcome::Complete
+            }
+            Some(3) => Outcome::Blocked,
+            _ => Outcome::Failed,
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = self.terminate();
+        let start = Instant::now();
+        while start.elapsed() < TERM_GRACE {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(TICK);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn valid_result(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|data| data.is_file() && data.len() <= MAX_RESULT_BYTES)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RESULT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes.len() as u64 <= MAX_RESULT_BYTES
+        && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
+}

@@ -1,0 +1,283 @@
+use anyhow::{Context, Result, bail};
+use asscode_core::{continuation, queue, supervisor};
+use asscode_policy as policy;
+use asscode_policy::profile::Profile;
+use asscode_store::approvals::Approvals;
+use asscode_store::{handoffs, sessions};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, Read},
+    path::Path,
+    thread,
+    time::Duration,
+};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{}", json!({"error": error.to_string()}));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let result = match args.as_slice() {
+        [action] if action == "--version" => {
+            json!({"name": "asscode", "version": env!("CARGO_PKG_VERSION")})
+        }
+        [action] if action == "--help" => {
+            println!(
+                "AssCode
+  asscode sessions <capture|list|restore> STORE KEY_OR_CHECKPOINT
+  asscode handoffs import STORE SOURCE_ROOT
+  asscode handoffs list STORE
+  asscode handoffs show STORE HANDOFF_KEY
+  asscode queue add STORE                         # read task JSON from stdin
+  asscode queue list STORE
+  asscode queue events STORE [AFTER_SEQUENCE]
+  asscode queue receipts STORE TASK
+  asscode queue <cancel|resume|approve|revise|archive> STORE TASK REASON
+  asscode serve STORE [SLOTS] [--fixtures]
+  asscode sandbox propose PROFILE STORE COMMAND
+  asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
+  asscode approvals list STORE
+  asscode approvals decide STORE ID <allow|deny> REASON
+  asscode policy validate-cases WORKSPACE         # read a trusted case contract from stdin"
+            );
+            return Ok(());
+        }
+        [action, directory, options @ ..] if action == "serve" => {
+            let (slots, fixtures) = match options {
+                [] => (2, false),
+                [flag] if flag == "--fixtures" => (2, true),
+                [slots] => (text(slots)?.parse()?, false),
+                [slots, flag] if flag == "--fixtures" => (text(slots)?.parse()?, true),
+                _ => bail!("usage: asscode serve STORE [SLOTS] [--fixtures]"),
+            };
+            return supervisor::serve(Path::new(directory), slots, fixtures);
+        }
+        [action, millis, status] if action == "_fixture" => {
+            thread::sleep(Duration::from_millis(text(millis)?.parse()?));
+            std::process::exit(text(status)?.parse()?);
+        }
+        [resource, operation, directory, argument] if resource == "sessions" => {
+            session(text(operation)?, Path::new(directory), text(argument)?)?
+        }
+        [resource, operation, directory, tail @ ..] if resource == "queue" => {
+            queue_command(text(operation)?, Path::new(directory), tail)?
+        }
+        [resource, operation, directory, tail @ ..] if resource == "handoffs" => {
+            handoff_command(text(operation)?, Path::new(directory), tail)?
+        }
+        [resource, operation, manifest, phase] if resource == "policy" && operation == "write" => {
+            policy::replace(
+                Path::new(manifest),
+                text(phase)?.parse()?,
+                io::stdin().lock(),
+            )?
+        }
+        [resource, operation, rule, root @ ..]
+            if resource == "policy" && operation == "verify-evidence" =>
+        {
+            anyhow::ensure!(root.len() <= 1, "expected at most one evidence directory");
+            policy::verify(
+                serde_json::from_str(text(rule)?)?,
+                io::stdin().lock(),
+                root.first().map(Path::new),
+            )?
+        }
+        [resource, operation] if resource == "policy" && operation == "lifecycle" => {
+            serde_json::to_value(continuation::decide(io::stdin().lock())?)?
+        }
+        [resource, operation, workspace]
+            if resource == "policy" && operation == "validate-cases" =>
+        {
+            let report =
+                asscode_core::validation::python_cases(Path::new(workspace), io::stdin().lock())?;
+            return print_and_exit(
+                &serde_json::to_value(&report)?,
+                i32::from(report.exit_status),
+            );
+        }
+        [resource, operation, profile, store, name, approval @ ..] if resource == "sandbox" => {
+            let (profile, fingerprint) = Profile::load(Path::new(profile))?;
+            let name = text(name)?;
+            let command = profile.command(name)?;
+            let store = Path::new(store);
+            match (text(operation)?, approval) {
+                ("propose", []) => {
+                    anyhow::ensure!(
+                        command.requires_approval(),
+                        "command does not require approval"
+                    );
+                    let exact = json!({"program": command.program, "args": command.args});
+                    let id = Approvals::open(store, true)?.add(
+                        &fingerprint,
+                        name,
+                        &exact.to_string(),
+                    )?;
+                    json!({"id": id, "name": name, "exact_command": exact, "state": "pending"})
+                }
+                ("run", []) if !command.requires_approval() => {
+                    return sandbox(&profile, command);
+                }
+                ("run", [id]) if command.requires_approval() => {
+                    Approvals::open(store, true)?.consume(
+                        text(id)?.parse()?,
+                        &fingerprint,
+                        name,
+                    )?;
+                    return sandbox(&profile, command);
+                }
+                _ => bail!("command not admitted; request a one-time approval if required"),
+            }
+        }
+        [resource, operation, store] if resource == "approvals" && operation == "list" => {
+            json!(Approvals::open(Path::new(store), false)?.list()?)
+        }
+        [resource, operation, store, id, decision, reason]
+            if resource == "approvals" && operation == "decide" =>
+        {
+            let allow = match text(decision)? {
+                "allow" => true,
+                "deny" => false,
+                _ => bail!("invalid operator decision"),
+            };
+            let id = text(id)?.parse()?;
+            Approvals::open(Path::new(store), true)?.decide(id, allow, text(reason)?)?;
+            json!({"id": id, "allowed": allow})
+        }
+        _ => bail!("unknown command; see asscode --help"),
+    };
+    serde_json::to_writer(io::stdout().lock(), &result)?;
+    println!();
+    Ok(())
+}
+
+fn sandbox(profile: &Profile, command: &policy::profile::ApprovedCommand) -> Result<()> {
+    let output = asscode_sandbox::run(&asscode_sandbox::Request {
+        workspace: &profile.workspace,
+        inputs: &command.inputs,
+        program: &command.program,
+        args: &command.args,
+        timeout: Duration::from_millis(command.timeout_ms),
+    })?;
+    let code = if output.timed_out {
+        124
+    } else {
+        output
+            .code
+            .unwrap_or_else(|| 128 + output.signal.unwrap_or(1))
+    };
+    print_and_exit(
+        &json!({"success": output.success(), "process": output}),
+        code,
+    )
+}
+
+fn print_and_exit(result: &Value, code: i32) -> Result<()> {
+    use std::io::Write;
+    let mut stream = io::stdout().lock();
+    serde_json::to_writer(&mut stream, result)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    std::process::exit(code);
+}
+
+fn handoff_command(
+    operation: &str,
+    directory: &Path,
+    tail: &[std::ffi::OsString],
+) -> Result<Value> {
+    use handoffs::Handoffs;
+    match (operation, tail) {
+        ("import", [root]) => Ok(json!({
+            "imported": Handoffs::open(directory, true)?.import(Path::new(root))?,
+        })),
+        ("list", []) => Ok(json!(Handoffs::open(directory, false)?.list()?)),
+        ("show", [key]) => {
+            let key = text(key)?;
+            let handoff = Handoffs::open(directory, false)?.show(key)?;
+            let checkpoints = session("list", directory, key);
+            let checkpoints = match checkpoints {
+                Ok(checkpoints) => checkpoints,
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+                {
+                    json!([])
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(json!({"handoff": handoff, "checkpoints": checkpoints}))
+        }
+        _ => bail!("invalid handoff command; see asscode --help"),
+    }
+}
+
+fn text(value: &std::ffi::OsStr) -> Result<&str> {
+    value.to_str().context("argument must be UTF-8")
+}
+
+fn session(operation: &str, directory: &Path, argument: &str) -> Result<Value> {
+    match operation {
+        "capture" => {
+            let document = sessions::read_export(io::stdin().lock())?;
+            let mut store = sessions::Store::open(directory, true)?;
+            let receipt = store.capture(argument, document)?;
+            Ok(serde_json::to_value(receipt)?)
+        }
+        "restore" => {
+            let id = argument.parse::<i64>().context("invalid checkpoint ID")?;
+            sessions::Store::open(directory, false)?.restore(id)
+        }
+        "list" => {
+            let store = sessions::Store::open(directory, false)?;
+            Ok(serde_json::to_value(store.list(argument)?)?)
+        }
+        _ => bail!("unknown session command"),
+    }
+}
+
+fn queue_command(operation: &str, directory: &Path, tail: &[std::ffi::OsString]) -> Result<Value> {
+    use queue::Queue;
+    match (operation, tail) {
+        ("add", []) => {
+            let mut bytes = Vec::new();
+            const LIMIT: u64 = 128 * 1024;
+            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= LIMIT,
+                "task definition exceeds 128 KiB"
+            );
+            let task: queue::TaskSpec =
+                serde_json::from_slice(&bytes).context("invalid task definition")?;
+            let key = task.key.clone();
+            let created = Queue::open(directory, true)?.add(task)?;
+            Ok(json!({"key": key, "created": created}))
+        }
+        ("list", []) => {
+            let queue = Queue::open(directory, false)?;
+            let online = supervisor::online(directory)?;
+            Ok(json!({"supervisor_online": online, "tasks": queue.list(online)?}))
+        }
+        ("events", [] | [_]) => {
+            let after = tail
+                .first()
+                .map(|arg| -> Result<i64> { Ok(text(arg)?.parse()?) })
+                .transpose()?;
+            Ok(json!(
+                Queue::open(directory, false)?.events(after.unwrap_or(0))?
+            ))
+        }
+        ("receipts", [key]) => Ok(json!(Queue::open(directory, false)?.receipts(text(key)?)?)),
+        ("cancel" | "resume" | "approve" | "revise" | "archive", [key, reason]) => {
+            let key = text(key)?;
+            Queue::open(directory, true)?.change(key, operation, text(reason)?)?;
+            Ok(json!({"key": key, "action": operation}))
+        }
+        _ => bail!("invalid queue command; see asscode --help"),
+    }
+}

@@ -1,0 +1,7 @@
+# Session
+
+**Stage:** standalone policy and Linux sandbox foundation; gameplay evidence contract.
+
+**Evidence:** see `PROGRESS.md`. The old evidence-forgery regression now rejects the false report after a forced restart. The original AgentForge repository remains intact.
+
+**Resume:** work from the native supervisor and typed evidence contracts. Add the durable standalone coding run and its provider boundary. For gameplay phase testing, the trusted Unreal collector must assemble the six independent receipts from the real production build and gameplay.
