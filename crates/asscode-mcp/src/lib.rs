@@ -27,18 +27,21 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 14] = [
+pub const TOOLS: [&str; 15] = [
     "read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands",
-    "run_command", "remember", "ask_owner", "web_search", "web_fetch", "open_path",
+    "run_command", "remember", "ask_owner", "web_search", "web_fetch", "open_path", "view_image",
 ];
+
+/// view_image: images larger than this (pixels on the long side, or bytes) are scaled down before they are returned.
+const IMAGE_MAX_SIDE: u32 = 1568;
+const IMAGE_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// Files larger than this are not decoded at all.
+const IMAGE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// open_path: at most this many folders opened per minute (so a model cannot fill the screen with windows).
 const OPENS_PER_MINUTE: usize = 3;
@@ -73,7 +76,9 @@ pub fn web_helper() -> Option<(PathBuf, PathBuf, PathBuf)> {
 const READ_LIMIT: u64 = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
 const LIST_LIMIT: usize = 500;
-const SEARCH_LIMIT: usize = 200;
+/// search_files: at most this many results per call, and never more than this many characters of output.
+const SEARCH_LIMIT_MAX: usize = 500;
+const SEARCH_OUTPUT_LIMIT: usize = 24_000;
 const SEARCH_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const BASH_CHANGE_LIMIT: usize = 500;
 const BASH_FILE_LIMIT: usize = 16 * 1024 * 1024;
@@ -164,14 +169,26 @@ pub struct EditArgs {
 pub struct SearchArgs {
     #[schemars(description = "Regular expression to look for, line by line")]
     pub pattern: String,
-    #[schemars(description = "Optional glob limiting the files searched, e.g. \"src/**/*.rs\"")]
+    #[schemars(description = "Optional glob limiting the files searched, e.g. \"src/**/*.rs\". Build output, dependencies and caches (node_modules, Cargo target, venvs, Unreal Binaries/Intermediate/Saved/DerivedDataCache) are skipped unless the glob names them")]
     pub glob: Option<String>,
+    #[schemars(description = "At most this many matching lines (default 100, at most 500)")]
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    #[schemars(description = "Skip this many matches first (to page through a long result)")]
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[schemars(description = "Only list the matching files with their number of matching lines")]
+    #[serde(default)]
+    pub files_only: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindArgs {
-    #[schemars(description = "Glob relative to the workspace root, e.g. \"**/*.rs\"")]
+    #[schemars(description = "Glob relative to the workspace root, e.g. \"**/*.rs\". Build output, dependencies and caches are skipped unless the glob names them")]
     pub glob: String,
+    #[schemars(description = "Skip this many paths first (to page through a long result)")]
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// A glob over workspace-relative paths; absolute paths and ".." are refused.
@@ -397,9 +414,11 @@ impl AssCodeTools {
     /// skipped, and the walk stops after a bounded number of entries.
     /// Every visible regular file in the workspace that `keep` accepts (hidden paths and secrets left out), sorted
     /// by path. Fresh parallel walk; the filter runs on every core before anything is sorted.
-    fn walk_matching(&self, keep: impl Fn(&str) -> bool + Sync) -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    fn walk_matching(&self, glob: Option<&str>, keep: impl Fn(&str) -> bool + Sync) -> std::result::Result<Vec<(String, PathBuf)>, String> {
         let ws = self.workspace();
-        let scanned = self.scan_folders(true)?;
+        // Build output and caches only when the glob asks for them by name.
+        let skip_build = !glob.is_some_and(|glob| scan::BUILD_FOLDER_NAMES.iter().any(|name| glob.contains(name)) || glob.contains("target"));
+        let scanned = self.scan_folders_with(true, skip_build)?;
         // The scan already found the secret-looking files (and never entered secret folders): only those, and the
         // policy's own hidden list, need the full check.
         let secret: std::collections::HashSet<&PathBuf> = scanned.secret_files.iter().collect();
@@ -421,10 +440,18 @@ impl AssCodeTools {
 
     /// Every folder scanned on its own (never the rest of their common parent), as one workspace-relative scan.
     fn scan_folders(&self, with_files: bool) -> std::result::Result<scan::Scan, String> {
+        self.scan_folders_with(with_files, false)
+    }
+
+    fn scan_folders_with(&self, with_files: bool, skip_build: bool) -> std::result::Result<scan::Scan, String> {
         let ws = self.workspace();
         let mut all = scan::Scan::default();
         for root in self.state.profile.folder_roots() {
-            let found = if with_files { scan::scan_with_files(&ws.join(&root))? } else { scan::scan(&ws.join(&root))? };
+            let found = match (with_files, skip_build) {
+                (true, true) => scan::scan_project_files(&ws.join(&root))?,
+                (true, false) => scan::scan_with_files(&ws.join(&root))?,
+                _ => scan::scan(&ws.join(&root))?,
+            };
             let prefix = |paths: Vec<PathBuf>| paths.into_iter().map(|path| root.join(path)).collect::<Vec<_>>();
             all.secret_dirs.extend(prefix(found.secret_dirs));
             all.secret_files.extend(prefix(found.secret_files));
@@ -537,6 +564,8 @@ impl AssCodeTools {
             ));
         }
         let hidden_links = linked.len();
+        // Named in the report so the model knows what it cannot see (secret-looking or hidden names stay unnamed).
+        let named_links: Vec<String> = linked.iter().filter(|path| !self.hidden(path)).map(|path| path.display().to_string()).collect();
         hidden_files.extend(linked);
         let visible = |path: &PathBuf| !self.hidden(path);
         let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
@@ -571,11 +600,13 @@ impl AssCodeTools {
         let started = SystemTime::now();
         let output = asscode_sandbox::run_shell(
             &asscode_sandbox::Overlay {
+                root: &ws,
                 layers: &layers,
                 hidden_dirs: &hidden_dirs,
                 hidden_files: &hidden_files,
                 read_only: &profile.read_only,
                 network: settings.network,
+                gpu: settings.gpu,
             },
             &args.command,
             timeout,
@@ -655,7 +686,17 @@ impl AssCodeTools {
             text.push_str(&format!("({hidden_secrets} hidden path(s), such as secrets, are not visible in the sandbox)\n"));
         }
         if hidden_links > 0 {
-            text.push_str(&format!("({hidden_links} hard-linked file(s) were not visible in the sandbox)\n"));
+            let mut shown: Vec<String> = named_links.iter().take(30).cloned().collect();
+            if named_links.len() > 30 {
+                shown.push(format!("and {} more", named_links.len() - 30));
+            }
+            let unnamed = hidden_links - named_links.len();
+            text.push_str(&format!(
+                "({hidden_links} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
+                 outside your folders or with a hidden or protected file{}{})\n",
+                if shown.is_empty() { String::new() } else { format!(": {}", shown.join(", ")) },
+                if unnamed > 0 && !shown.is_empty() { format!("; {unnamed} more with secret-looking or hidden names") } else { String::new() }
+            ));
         }
         if held_back > 0 {
             text.push_str(&format!("({held_back} build-output file(s) stayed in the sandbox for later commands in this job)\n"));
@@ -1313,62 +1354,87 @@ impl AssCodeTools {
             let filter = args.glob.as_deref().map(compile_glob).transpose()?;
             // Without an explicit glob, build output and binary assets are not searched.
             let build = self.sandbox_only();
-            let candidates: Vec<(String, PathBuf)> = self.walk_matching(|relative| match &filter {
+            let candidates: Vec<(String, PathBuf)> = self.walk_matching(args.glob.as_deref(), |relative| match &filter {
                 Some(glob) => glob.is_match(relative),
                 None => !build.iter().any(|glob| glob.is_match(relative)) && !is_binary_name(relative),
             })?;
             // Every core searches; each file is checked as a whole first (the regex engine's literal prefilter
-            // rejects most files without looking at lines), and only matching files are split into lines.
-            let found = AtomicUsize::new(0);
-            let stop = AtomicBool::new(false);
-            let mut hits: Vec<(String, Vec<String>)> = candidates
-                .par_iter()
-                .filter_map(|(relative, path)| {
-                    if stop.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    let mut file = File::open(path).ok()?;
-                    // Checked on the opened file, so it cannot be swapped between the check and the read.
-                    let meta = file.metadata().ok()?;
-                    if !meta.is_file() || meta.len() > SEARCH_FILE_LIMIT || meta.nlink() > 1 {
-                        return None;
-                    }
-                    let mut bytes = Vec::with_capacity(meta.len() as usize);
-                    file.read_to_end(&mut bytes).ok()?;
-                    if memchr::memchr(0, &bytes).is_some() {
-                        return None; // binary
-                    }
-                    let text = std::str::from_utf8(&bytes).ok()?;
-                    if !regex.is_match(text) {
-                        return None;
-                    }
-                    let lines: Vec<String> = text
-                        .lines()
-                        .enumerate()
-                        .filter(|(_, line)| regex.is_match(line))
-                        .take(SEARCH_LIMIT + 1)
-                        .map(|(number, line)| format!("{relative}:{}: {}", number + 1, line.chars().take(300).collect::<String>()))
-                        .collect();
-                    if lines.is_empty() {
-                        return None;
-                    }
-                    if found.fetch_add(lines.len(), Ordering::Relaxed) + lines.len() > SEARCH_LIMIT {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    Some((relative.clone(), lines))
-                })
-                .collect();
-            hits.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut lines: Vec<String> = hits.into_iter().flat_map(|(_, lines)| lines).collect();
-            if lines.is_empty() {
+            // rejects most files without looking at lines), and only matching files are split into lines. Files go in
+            // path-ordered chunks, so the first N matches (and so every page) are the same on every call.
+            let max = args.max_results.unwrap_or(100).clamp(1, SEARCH_LIMIT_MAX);
+            let offset = args.offset.unwrap_or(0);
+            let wanted = offset + max + 1;
+            let mut hits: Vec<(String, Vec<String>)> = Vec::new();
+            let mut matched = 0usize;
+            for chunk in candidates.chunks(2048) {
+                let mut found: Vec<(String, Vec<String>)> = chunk
+                    .par_iter()
+                    .filter_map(|(relative, path)| {
+                        let mut file = File::open(path).ok()?;
+                        // Checked on the opened file, so it cannot be swapped between the check and the read.
+                        let meta = file.metadata().ok()?;
+                        if !meta.is_file() || meta.len() > SEARCH_FILE_LIMIT || meta.nlink() > 1 {
+                            return None;
+                        }
+                        let mut bytes = Vec::with_capacity(meta.len() as usize);
+                        file.read_to_end(&mut bytes).ok()?;
+                        if memchr::memchr(0, &bytes).is_some() {
+                            return None; // binary
+                        }
+                        let text = std::str::from_utf8(&bytes).ok()?;
+                        if !regex.is_match(text) {
+                            return None;
+                        }
+                        let lines: Vec<String> = text
+                            .lines()
+                            .enumerate()
+                            .filter(|(_, line)| regex.is_match(line))
+                            .take(wanted)
+                            .map(|(number, line)| format!("{relative}:{}: {}", number + 1, line.chars().take(300).collect::<String>()))
+                            .collect();
+                        (!lines.is_empty()).then(|| (relative.clone(), lines))
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                matched += found.iter().map(|(_, lines)| lines.len()).sum::<usize>();
+                hits.extend(found);
+                if matched >= wanted {
+                    break;
+                }
+            }
+            if hits.is_empty() {
                 return Ok("no matches".into());
             }
-            let more = lines.len() > SEARCH_LIMIT || stop.load(Ordering::Relaxed);
-            lines.truncate(SEARCH_LIMIT);
-            if more {
-                lines.push(format!("[stopped at {SEARCH_LIMIT} matches; narrow the pattern or the glob]"));
+            let (entries, more): (Vec<String>, bool) = if args.files_only {
+                let files: Vec<String> = hits.iter().map(|(file, lines)| format!("{file} ({} matching line{})", lines.len(), if lines.len() == 1 { "" } else { "s" })).collect();
+                let more = files.len() > offset + max || matched >= wanted;
+                (files.into_iter().skip(offset).take(max).collect(), more)
+            } else {
+                let lines: Vec<String> = hits.into_iter().flat_map(|(_, lines)| lines).collect();
+                let more = lines.len() > offset + max;
+                (lines.into_iter().skip(offset).take(max).collect(), more)
+            };
+            // Never more than SEARCH_OUTPUT_LIMIT characters: long results come back in pages, not as one huge answer.
+            let mut text = String::new();
+            let mut shown = 0;
+            for entry in &entries {
+                if text.len() + entry.len() + 1 > SEARCH_OUTPUT_LIMIT {
+                    break;
+                }
+                text.push_str(entry);
+                text.push('\n');
+                shown += 1;
             }
-            Ok(lines.join("\n"))
+            if entries.is_empty() {
+                return Ok(format!("no matches after offset {offset}"));
+            }
+            if more || shown < entries.len() {
+                text.push_str(&format!(
+                    "[more matches: continue with offset={}; or narrow the pattern or glob, or use files_only]",
+                    offset + shown
+                ));
+            }
+            Ok(text.trim_end().to_owned())
         })();
         self.finish("search_files", log, result)
     }
@@ -1378,16 +1444,19 @@ impl AssCodeTools {
         let log = json!({"glob": args.glob});
         let result = (|| -> std::result::Result<String, String> {
             let glob = compile_glob(&args.glob)?;
-            let mut found: Vec<String> = self.walk_matching(|relative| glob.is_match(relative))?.into_iter().map(|(relative, _)| relative).collect();
+            let mut found: Vec<String> =
+                self.walk_matching(Some(&args.glob), |relative| glob.is_match(relative))?.into_iter().map(|(relative, _)| relative).collect();
             found.sort();
             let total = found.len();
-            found.truncate(LIST_LIMIT);
-            if found.is_empty() {
+            if total == 0 {
                 return Ok("no files match".into());
             }
-            let mut text = found.join("\n");
-            if total > LIST_LIMIT {
-                text.push_str(&format!("\n[{} more not shown; narrow the glob]", total - LIST_LIMIT));
+            let offset = args.offset.unwrap_or(0).min(total);
+            let page: Vec<String> = found.into_iter().skip(offset).take(LIST_LIMIT).collect();
+            let mut text = page.join("\n");
+            let shown_to = offset + page.len();
+            if shown_to < total {
+                text.push_str(&format!("\n[{} of {total} shown; more with offset={shown_to}, or narrow the glob]", page.len()));
             }
             Ok(text)
         })();
@@ -1470,6 +1539,67 @@ impl AssCodeTools {
             )),
         };
         self.finish("ask_owner", log, result)
+    }
+
+    #[tool(description = "Look at an image in the workspace (PNG, JPEG, GIF or WebP): returns the picture itself so you can see it, scaled down if it is very large. Use it to check renders, screenshots, previews and textures.")]
+    fn view_image(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"path": args.path});
+        let result = (|| -> std::result::Result<(String, &'static str, String), String> {
+            let relative = self.relative(&args.path)?;
+            if self.hidden(&relative) {
+                return Err("no such file or folder in the workspace".into());
+            }
+            let real = self.existing(&relative)?;
+            let mut file = File::open(&real).map_err(|error| error.to_string())?;
+            let meta = file.metadata().map_err(|error| error.to_string())?;
+            if !meta.is_file() {
+                return Err("not a file".into());
+            }
+            if meta.nlink() > 1 {
+                return Err("refusing to read a file with more than one hard link".into());
+            }
+            if meta.len() > IMAGE_FILE_LIMIT {
+                return Err(format!("the image is larger than {} MiB", IMAGE_FILE_LIMIT / 1024 / 1024));
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            // The type comes from the file's own first bytes, never from its name.
+            let format = image::guess_format(&bytes).map_err(|_| "not a PNG, JPEG, GIF or WebP image".to_string())?;
+            let mime = match format {
+                image::ImageFormat::Png => "image/png",
+                image::ImageFormat::Jpeg => "image/jpeg",
+                image::ImageFormat::Gif => "image/gif",
+                image::ImageFormat::WebP => "image/webp",
+                _ => return Err("not a PNG, JPEG, GIF or WebP image".into()),
+            };
+            let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+            let (width, height) = reader.into_dimensions().map_err(|error| format!("cannot read the image: {error}"))?;
+            if width.max(height) <= IMAGE_MAX_SIDE && bytes.len() <= IMAGE_MAX_BYTES {
+                let note = format!("{} ({width}x{height}, {} KB)", relative.display(), bytes.len() / 1024);
+                return Ok((base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes), mime, note));
+            }
+            // Too big to send as it is: decoded (with a memory limit) and scaled down, sent as PNG.
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(512 * 1024 * 1024);
+            reader.limits(limits);
+            let decoded = reader.decode().map_err(|error| format!("cannot decode the image: {error}"))?;
+            let scaled = decoded.resize(IMAGE_MAX_SIDE, IMAGE_MAX_SIDE, image::imageops::FilterType::Triangle);
+            let mut png = Vec::new();
+            scaled.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|error| error.to_string())?;
+            let note = format!("{} ({width}x{height}, shown scaled to {}x{})", relative.display(), scaled.width(), scaled.height());
+            Ok((base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png), "image/png", note))
+        })();
+        match result {
+            Ok((data, mime, note)) => {
+                self.record("view_image", log, "ok", &note);
+                Ok(CallToolResult::success(vec![ContentBlock::image(data, mime), ContentBlock::text(note)]))
+            }
+            Err(reason) => {
+                self.record("view_image", log, "refused", &reason);
+                refused(reason)
+            }
+        }
     }
 
     #[tool(description = "Show the owner a folder in their file manager (their desktop's normal file manager window). Give a workspace path; for a file, its folder is opened (files themselves are never opened or run). Use it when the owner asks to see where something is. At most 3 per minute. Needs the AssCode window to be open.")]
@@ -1728,12 +1858,12 @@ mod search_timing {
         let tools = AssCodeTools::open(&config, &config.tools).unwrap();
         for (pattern, glob) in [("AssCode", None), ("fn main", Some("**/*.rs")), ("zzqx-never-there", None)] {
             let started = std::time::Instant::now();
-            let result = tools.search_files(Parameters(SearchArgs { pattern: pattern.into(), glob: glob.map(String::from) })).unwrap();
+            let result = tools.search_files(Parameters(SearchArgs { pattern: pattern.into(), glob: glob.map(String::from), max_results: None, offset: None, files_only: false })).unwrap();
             let text = text_of(&result);
             println!("SEARCH {pattern:?} glob={glob:?}: {:?}, {} result lines", started.elapsed(), text.lines().count());
         }
         let started = std::time::Instant::now();
-        let result = tools.find_files(Parameters(FindArgs { glob: "**/*.uproject".into() })).unwrap();
+        let result = tools.find_files(Parameters(FindArgs { glob: "**/*.uproject".into(), offset: None })).unwrap();
         println!("FIND **/*.uproject: {:?}, {} paths", started.elapsed(), text_of(&result).lines().count());
     }
 

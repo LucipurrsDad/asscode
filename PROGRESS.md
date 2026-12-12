@@ -1,5 +1,14 @@
 # Milestone progress
 
+## 2026-12-12 — what an agent in the owner's AssCode asked for
+
+- search_files: max_results/offset paging (path-ordered chunks, so pages are stable), files_only, 24,000-character cap; find_files offset. find/search skip node_modules, Cargo target (CACHEDIR.TAG), venvs, Unreal Binaries/Intermediate/Saved/DerivedDataCache unless the glob names them (recognised from each folder's own listing).
+- bash mounts the folders at their real paths, starts in their common parent, /workspace links there; hidden hard-linked files are named (secret-looking ones only counted).
+- view_image (15th tool): the picture itself, scaled to 1568 px when large; type from the bytes.
+- Settings "GPU for bash commands" (off by default): /dev/dri, /dev/kfd, read-only /sys and /opt/rocm. Verified in the sandbox: vulkaninfo sees the RX 9070 XT (Mesa 26.3.2); Blender Cycles renders a frame through HIP. Off: no GPU.
+- Instructions: read each project's AGENTS.md/CLAUDE.md/README and use its tooling; rg over grep -r; view_image; GPU and network state.
+- Test gate fixed: it now also fails on compile errors (it had reported a pass over a test that did not compile).
+
 ## 2026-12-12 — open_path (asked for by an agent in the owner's AssCode)
 
 - 14th tool: `open_path(path)` shows the owner a folder in the file manager. Checked like read_file (hidden, symlinks resolved, real path inside the folders); a file opens its folder; 3 per minute. The CLI passes only some environment variables to MCP servers, so the request goes through the store and the AssCode window opens it from the owner's session (GIO default handler for the folder URI), checking it again against the owner's folders, and reports back; without the window the tool says so. 4 conformance cases, a per-CLI probe step, unit tests for both sides.

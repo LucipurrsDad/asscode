@@ -715,6 +715,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          "Lets models search the web and read public web pages (web_search, web_fetch) through a private SearXNG on this \
           machine. Pages on this computer or your home network are never fetched, and models are told web content is \
           untrusted. While it is off, AssCode asks you when a model needs it."),
+        ("gpu", "GPU for bash commands (Blender, Vulkan, renders, bakes)",
+         "Lets a model's bash commands use the graphics card, for example to render in Blender, run a Vulkan tool or bake \
+          textures. Commands then also see the system's hardware information (read-only). They share the GPU with \
+          everything else on this computer, Unreal included."),
         ("session_logs", "Keep SESSION.md and FILETREE.md up to date",
          "Models with tools keep two files in the workspace root current when they change files: SESSION.md (stage, what was \
           done, next steps) and FILETREE.md (the file tree with a line per file), so the next session can pick up from there."),
@@ -747,6 +751,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     "network" => current.network,
                     "session_logs" => current.session_logs,
                     "web" => current.web,
+                    "gpu" => current.gpu,
                     _ => current.external_mcp,
                 });
             }
@@ -767,6 +772,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 "network" => current.network = switch.is_active(),
                 "session_logs" => current.session_logs = switch.is_active(),
                 "web" => current.web = switch.is_active(),
+                "gpu" => current.gpu = switch.is_active(),
                 _ => current.external_mcp = switch.is_active(),
             }
             show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));

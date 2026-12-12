@@ -193,8 +193,10 @@ pub struct Layer<'a> {
     pub read_only: bool,
 }
 
-/// The owner's folders for a shell command, each a `Layer`.
+/// The owner's folders for a shell command, each a `Layer`, mounted at their real paths under `root` (the folders'
+/// common parent; `/workspace` is a link to it). Nothing else under `root` is there.
 pub struct Overlay<'a> {
+    pub root: &'a Path,
     pub layers: &'a [Layer<'a>],
     /// Workspace-relative folders and files hidden in the sandbox (protected paths, hard-linked files).
     pub hidden_dirs: &'a [PathBuf],
@@ -203,6 +205,9 @@ pub struct Overlay<'a> {
     pub read_only: &'a [PathBuf],
     /// The owner switched network access on in AssCode's settings: share the host network and allow sockets.
     pub network: bool,
+    /// The owner switched GPU access on: the GPU device nodes (/dev/dri, and /dev/kfd for HIP), a read-only /sys (Mesa
+    /// reads the card's details there) and the ROCm runtime in /opt/rocm (Blender Cycles on AMD).
+    pub gpu: bool,
 }
 
 /// A shell command over the workspace overlay. Same isolation as `run`: no network (its own namespace plus a
@@ -210,6 +215,10 @@ pub struct Overlay<'a> {
 /// torn down with it. The real workspace is never written: every change lands in `upper`.
 pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Result<Output> {
     ensure!(!overlay.layers.is_empty() && overlay.layers.len() <= 64, "between 1 and 64 folders");
+    ensure!(overlay.root.is_absolute() && overlay.root != Path::new("/"), "the folders' place must be an absolute folder");
+    for system in ["/usr", "/etc", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sbin"] {
+        ensure!(!overlay.root.starts_with(system) && !Path::new(system).starts_with(overlay.root), "folders cannot live in {system}");
+    }
     for layer in overlay.layers {
         for path in [layer.lower, layer.upper, layer.work] {
             ensure!(path.is_absolute() && path.is_dir(), "overlay folders must exist and be absolute");
@@ -245,16 +254,18 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
             "--ro-bind-try", "/etc/gai.conf", "/etc/gai.conf",
         ]);
     }
+    if overlay.gpu {
+        command.args(["--dev-bind-try", "/dev/dri", "/dev/dri", "--dev-bind-try", "/dev/kfd", "/dev/kfd", "--ro-bind-try", "/sys", "/sys", "--ro-bind-try", "/opt/rocm", "/opt/rocm"]);
+    }
     for path in overlay.read_only {
         ensure!(path.is_absolute(), "read-only paths must be absolute");
         command.arg("--ro-bind-try").arg(path).arg(path);
     }
-    if overlay.layers.len() > 1 {
-        // The folders' common parent: an empty, read-only place (only the folders are mounted in it).
-        command.args(["--dir", "/workspace"]);
-    }
+    // The folders at their real paths (scripts, project files and logs with absolute paths keep working); their common
+    // parent holds nothing else. /workspace is a link to it.
+    command.arg("--dir").arg(overlay.root);
     for layer in overlay.layers {
-        let at = Path::new("/workspace").join(layer.at);
+        let at = overlay.root.join(layer.at);
         if layer.read_only {
             command.arg("--ro-bind").arg(layer.lower).arg(&at);
         } else {
@@ -263,15 +274,16 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     }
     for dir in overlay.hidden_dirs {
         ensure!(dir.is_relative() && dir.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
-        command.arg("--tmpfs").arg(Path::new("/workspace").join(dir));
+        command.arg("--tmpfs").arg(overlay.root.join(dir));
     }
     for file in overlay.hidden_files {
         ensure!(file.is_relative() && file.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
-        command.arg("--ro-bind").arg("/dev/null").arg(Path::new("/workspace").join(file));
+        command.arg("--ro-bind").arg("/dev/null").arg(overlay.root.join(file));
     }
+    command.arg("--symlink").arg(overlay.root).arg("/workspace");
+    command.arg("--chdir").arg(overlay.root);
     command
         .args([
-            "--chdir", "/workspace",
             "--setenv", "HOME", "/tmp",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",

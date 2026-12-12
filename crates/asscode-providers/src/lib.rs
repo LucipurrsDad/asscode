@@ -755,6 +755,24 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
                 text.push_str(&format!("\n\n{memory}"));
             }
         }
+        let settings = asscode_store::settings::load(&access.store);
+        text.push_str(&format!(
+            "\n\n# Working in these folders\n\
+             - Projects keep their own instructions: before working in a project folder, read its AGENTS.md, CLAUDE.md or \
+             README and use the scripts, pipelines and checks it documents instead of writing new ones.\n\
+             - bash runs at the folders' real paths ({}; /workspace links there), so absolute paths in scripts, project \
+             files and logs work. It starts in that folder.\n\
+             - To search, use search_files (it pages long results with max_results and offset, files_only for an overview, \
+             and skips build output and dependencies unless the glob names them) or rg in bash; avoid grep -r over whole \
+             folders.\n\
+             - Look at pictures you make or need to check (renders, screenshots, previews) with view_image.\n\
+             - bash {} the GPU{} and {} the network{}.",
+            workspace.display(),
+            if settings.gpu { "can use" } else { "cannot use" },
+            if settings.gpu { " (Vulkan, Blender Cycles through HIP; it is shared with everything else on this computer)" } else { " (the owner can switch it on in AssCode's Settings; say so if a step needs it)" },
+            if settings.network { "can reach" } else { "cannot reach" },
+            if settings.network { "" } else { " (AssCode asks the owner when a command needs it)" },
+        ));
         text.push_str(
             "\n\nUse the remember tool to save facts or decisions later sessions in this workspace should know. When a \
              decision is genuinely the owner's (what something should do, look or feel like, or which of several \

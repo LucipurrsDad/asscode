@@ -59,6 +59,8 @@ struct Walk {
     root: PathBuf,
     with_files: bool,
     check_links: bool,
+    /// Leave build output and caches out (find_files and search_files without a glob naming them).
+    skip_build: bool,
     entries: AtomicUsize,
     folders: AtomicUsize,
     too_big: AtomicBool,
@@ -77,10 +79,27 @@ impl Walk {
         }
         let Ok(entries) = fs::read_dir(self.root.join(&relative)) else { return };
         self.folders.fetch_add(1, Ordering::Relaxed);
+        let entries: Vec<fs::DirEntry> = entries.flatten().collect();
+        // Build output is recognised from the folder's own listing (no extra reads): a cache folder carries
+        // CACHEDIR.TAG (Cargo's target, many tools' caches); an Unreal project or plugin has a .uproject/.uplugin
+        // next to its Binaries, Intermediate, Saved and DerivedDataCache; the engine's own folder is called Engine.
+        let (cache, unreal) = if self.skip_build {
+            let names = || entries.iter().map(|entry| entry.file_name());
+            (
+                !relative.as_os_str().is_empty() && names().any(|name| name == "CACHEDIR.TAG"),
+                relative.file_name().is_some_and(|name| name == "Engine")
+                    || names().any(|name| name.to_str().is_some_and(|name| name.ends_with(".uproject") || name.ends_with(".uplugin"))),
+            )
+        } else {
+            (false, false)
+        };
+        if cache {
+            return;
+        }
         // Collected per folder and added under the lock once, so threads rarely wait on each other.
         let mut local = Local::default();
         let mut count = 0usize;
-        for entry in entries.flatten() {
+        for entry in entries {
             count += 1;
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name();
@@ -93,6 +112,8 @@ impl Walk {
                 let path = relative.join(&name);
                 if secret {
                     local.scan.secret_dirs.push(path);
+                } else if self.skip_build && is_build_folder(&name, unreal) {
+                    continue;
                 } else {
                     scope.spawn(move |scope| self.visit(path, scope));
                 }
@@ -126,11 +147,25 @@ impl Walk {
     }
 }
 
-fn run(workspace: &Path, with_files: bool, check_links: bool) -> Result<Scan, String> {
+/// Folders that hold build output, dependencies or caches rather than the project's own files.
+fn is_build_folder(name: &std::ffi::OsStr, unreal: bool) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    matches!(name, "node_modules" | "__pycache__" | ".venv" | "venv" | ".tox" | ".mypy_cache" | ".pytest_cache" | ".gradle")
+        || (unreal && matches!(name, "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache"))
+}
+
+/// Names of the folders left out by default (a glob that names one searches it after all).
+pub const BUILD_FOLDER_NAMES: [&str; 12] = [
+    "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", "Binaries",
+    "Intermediate", "Saved", "DerivedDataCache",
+];
+
+fn run(workspace: &Path, with_files: bool, check_links: bool, skip_build: bool) -> Result<Scan, String> {
     let walk = Walk {
         root: workspace.to_path_buf(),
         with_files,
         check_links,
+        skip_build,
         entries: AtomicUsize::new(0),
         folders: AtomicUsize::new(0),
         too_big: AtomicBool::new(false),
@@ -165,12 +200,17 @@ fn run(workspace: &Path, with_files: bool, check_links: bool) -> Result<Scan, St
 
 /// Secrets and hard-linked files, for the bash sandbox.
 pub fn scan(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, false, true)
+    run(workspace, false, true, false)
 }
 
 /// Every regular file plus secrets (no hard-link checks), for find_files and search_files.
 pub fn scan_with_files(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, true, false)
+    run(workspace, true, false, false)
+}
+
+/// Like scan_with_files, without build output, dependencies and caches (see is_build_folder).
+pub fn scan_project_files(workspace: &Path) -> Result<Scan, String> {
+    run(workspace, true, false, true)
 }
 
 /// The on-disk scan cache of earlier builds is no longer used.
@@ -212,6 +252,20 @@ mod tests {
         let outside = third.linked.iter().find(|group| group.paths == vec![PathBuf::from("c/outside-link.txt")]).unwrap();
         assert!(!outside.all_inside());
         assert!(second.files.is_empty(), "files are only listed when asked for");
+        // Build output, dependencies and caches are left out of the project file list only.
+        for folder in ["node_modules/pkg", "rust/target/debug", "game/Intermediate", "game/Source", "notes/Saved"] {
+            fs::create_dir_all(ws.join(folder)).unwrap();
+        }
+        fs::write(ws.join("rust/target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+        fs::write(ws.join("game/Game.uproject"), "{}").unwrap();
+        for file in ["node_modules/pkg/i.js", "rust/target/debug/x", "game/Intermediate/y", "game/Source/a.cpp", "notes/Saved/keep.md"] {
+            fs::write(ws.join(file), "x").unwrap();
+        }
+        let project = super::scan_project_files(&ws).unwrap();
+        let listed: Vec<String> = project.files.iter().map(|path| path.display().to_string()).collect();
+        assert!(listed.contains(&"game/Source/a.cpp".to_string()) && listed.contains(&"notes/Saved/keep.md".to_string()), "{listed:?}");
+        assert!(!listed.iter().any(|path| path.starts_with("node_modules") || path.starts_with("rust/target") || path.contains("Intermediate")), "{listed:?}");
+        assert!(scan_with_files(&ws).unwrap().files.iter().any(|path| path.starts_with("node_modules")), "the full list keeps them");
     }
 }
 

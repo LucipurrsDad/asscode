@@ -21,6 +21,8 @@ pub struct Settings {
     pub session_logs: bool,
     /// Models may search the web and read public web pages (AssCode's web_search and web_fetch).
     pub web: bool,
+    /// bash commands may use the GPU (/dev/dri and a read-only /sys): Blender, Vulkan, GPU renders and bakes.
+    pub gpu: bool,
 }
 
 /// AssCode's own instructions for every model (`~/.config/asscode/AGENTS.md`), edited on the Settings page.

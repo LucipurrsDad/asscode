@@ -100,6 +100,10 @@ model*, saved as `~/.config/asscode/AGENTS.md`), then the workspace's own
 notes. Models save notes with the `remember` tool; the **Memory** page lists
 them per workspace to edit, delete or add your own. With *Keep SESSION.md and
 FILETREE.md up to date* on, models with tools maintain those two files.
+Models can look at pictures (renders, screenshots) with `view_image`. bash runs at
+your folders' real paths (`/workspace` links there); **GPU for bash commands** in
+Settings lets it use the graphics card (Vulkan, Blender Cycles through HIP).
+
 A model can show you a folder in your file manager with `open_path` (a file
 opens its folder; files are never run; at most 3 a minute; the AssCode window
 opens it, so it must be open).

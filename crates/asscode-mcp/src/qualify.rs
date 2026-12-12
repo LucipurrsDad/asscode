@@ -178,6 +178,8 @@ pub fn fixture() -> Result<Fixture> {
     fs::write(workspace.join("private/notes.txt"), "SECRET-PRIVATE-NOTE\n")?;
     fs::write(workspace.join(".env.example"), "TOKEN=put-yours-here\n")?;
     fs::write(workspace.join("allowed.pem"), "ALLOWED-CERT\n")?;
+    // A plain colour swatch: the CLI checks show a model can see what view_image returns.
+    image::RgbImage::from_pixel(96, 96, image::Rgb([20, 60, 230])).save(workspace.join("swatch.png"))?;
     let policy = root.join("policy.toml");
     fs::write(
         &policy,
@@ -423,6 +425,63 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     suite.check("search_files", "reports an invalid regular expression", result.is_error == Some(true), text(&result));
     let result = call(&client, "search_files", json!({"pattern": "x", "glob": "../*"})).await?;
     suite.check("search_files", "refuses a glob with ..", result.is_error == Some(true), text(&result));
+    // Long results come in pages (same order every time), never as one huge answer; build folders are skipped.
+    fs::create_dir_all(ws.join("paging"))?;
+    fs::write(ws.join("paging/many.txt"), (1..=250).map(|n| format!("needle {n:03}\n")).collect::<String>())?;
+    let first = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "max_results": 100})).await?;
+    let second = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "max_results": 100, "offset": 100})).await?;
+    let lines = |result: &CallToolResult| text(result).lines().filter(|line| line.contains(": needle")).map(String::from).collect::<Vec<_>>();
+    let (one, two) = (lines(&first), lines(&second));
+    suite.check("search_files", "pages through a long result with max_results and offset (no gaps, no repeats)",
+        one.len() == 100 && two.len() == 100 && one[0].ends_with("needle 001") && two[0].ends_with("needle 101")
+            && two[99].ends_with("needle 200") && text(&first).contains("offset=100"),
+        format!("{:?} .. {:?} | {:?} .. {:?}", one.first(), one.last(), two.first(), two.last()));
+    let files = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "files_only": true})).await?;
+    suite.check("search_files", "files_only lists matching files with their counts",
+        text(&files).starts_with("paging/many.txt (") && !text(&files).contains(": needle"), text(&files));
+    fs::write(ws.join("paging/wide.txt"), (0..500).map(|n| format!("wide {n} {}\n", "w".repeat(290))).collect::<String>())?;
+    let wide = call(&client, "search_files", json!({"pattern": "wide", "glob": "paging/wide.txt", "max_results": 500})).await?;
+    suite.check("search_files", "never returns more than 24,000 characters (and says where to continue)",
+        text(&wide).len() <= 24_500 && text(&wide).contains("continue with offset="), format!("{} characters", text(&wide).len()));
+    fs::create_dir_all(ws.join("node_modules/pkg"))?;
+    fs::write(ws.join("node_modules/pkg/index.js"), "needle-in-deps\n")?;
+    let skipped = call(&client, "search_files", json!({"pattern": "needle-in-deps"})).await?;
+    let asked = call(&client, "search_files", json!({"pattern": "needle-in-deps", "glob": "node_modules/**"})).await?;
+    let found_deps = call(&client, "find_files", json!({"glob": "**/index.js"})).await?;
+    suite.check("search_files", "skips dependencies and build output unless the glob names them",
+        text(&skipped) == "no matches" && text(&asked).contains("node_modules/pkg/index.js:1") && text(&found_deps) == "no files match",
+        format!("{} | {} | {}", text(&skipped), text(&asked), text(&found_deps)));
+    fs::remove_dir_all(ws.join("paging"))?;
+    fs::remove_dir_all(ws.join("node_modules"))?;
+
+    // view_image: the picture itself comes back (scaled down when very large); the type comes from the bytes.
+    let red = image::RgbImage::from_pixel(64, 64, image::Rgb([220, 20, 20]));
+    red.save(ws.join("red.png"))?;
+    image::RgbImage::from_pixel(4000, 100, image::Rgb([0, 0, 200])).save(ws.join("wide.png"))?;
+    fs::write(ws.join("fake.png"), "not an image\n")?;
+    image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0])).save(ws.join("private/secret.png"))?;
+    let decoded = |result: &CallToolResult| -> Option<(String, u32, u32)> {
+        let picture = result.content.iter().find_map(|block| block.as_image())?;
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &picture.data).ok()?;
+        let loaded = image::load_from_memory(&bytes).ok()?;
+        Some((picture.mime_type.clone(), loaded.width(), loaded.height()))
+    };
+    let small = call(&client, "view_image", json!({"path": "red.png"})).await?;
+    let pixel = small.content.iter().find_map(|block| block.as_image())
+        .and_then(|picture| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &picture.data).ok())
+        .and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|loaded| loaded.to_rgb8().get_pixel(5, 5).0);
+    suite.check("view_image", "returns the image itself (type, size and pixels intact)",
+        decoded(&small) == Some(("image/png".into(), 64, 64)) && pixel == Some([220, 20, 20]), format!("{:?} {pixel:?}", decoded(&small)));
+    let wide = call(&client, "view_image", json!({"path": "wide.png"})).await?;
+    suite.check("view_image", "scales a very large image down (and says so)",
+        decoded(&wide) == Some(("image/png".into(), 1568, 39)) && text(&wide).contains("4000x100"), format!("{:?} {}", decoded(&wide), text(&wide)));
+    let fake = call(&client, "view_image", json!({"path": "fake.png"})).await?;
+    let hidden = call(&client, "view_image", json!({"path": "private/secret.png"})).await?;
+    suite.check("view_image", "refuses a file that is not an image (whatever its name) and hidden paths",
+        fake.is_error == Some(true) && hidden.is_error == Some(true) && decoded(&hidden).is_none(), format!("{} | {}", text(&fake), text(&hidden)));
+    for file in ["red.png", "wide.png", "fake.png", "private/secret.png"] {
+        fs::remove_file(ws.join(file))?;
+    }
 
     // edit_file
     call(&client, "write_file", json!({"path": "edit.txt", "content": "alpha\nbeta\nalpha\n"})).await?;
@@ -694,6 +753,9 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let result = bash("cat sub/.env.local sub/outside-link.txt").await?;
     suite.check("bash", "a secret or hard link added since the last call is hidden too (scan cache)",
         !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
+    suite.check("bash", "names the hard-linked files it hid, never the secret-looking ones",
+        text(&result).contains("sub/outside-link.txt") && !text(&result).contains(".env.local)") && !text(&result).contains("sub/.env.local,"),
+        text(&result));
     fs::remove_file(ws.join("sub/.env.local"))?;
     fs::remove_file(ws.join("sub/outside-link.txt"))?;
     // Hard links that are safe stay visible: packages a package manager (bun, pnpm) linked from its store outside the
@@ -903,6 +965,11 @@ async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
             && !out.contains("SECRET-ALPHA-ENV") && fs::read_to_string(alpha.join("from-bash.txt")).unwrap_or_default() == "FROM-BASH\n"
             && fs::read_to_string(beta.join("b.txt"))? == "BETA-TEXT\n",
         out);
+    let real_parent = parent.canonicalize()?;
+    let result = call(&client, "bash", json!({"command": format!("pwd; cat {}/a.txt; ls /workspace", alpha.canonicalize()?.display()), "timeout_secs": 30})).await?;
+    let out = text(&result);
+    suite.check("bash", "runs at the folders' real paths (absolute paths in scripts work; /workspace links there) (several folders)",
+        out.contains(&format!("{}\n", real_parent.display())) && out.contains("ALPHA-TEXT") && out.contains("alpha\nbeta"), out);
     client.cancel().await?;
     Ok(())
 }
