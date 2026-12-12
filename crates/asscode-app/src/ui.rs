@@ -435,9 +435,17 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let priority =
         gtk::DropDown::from_strings(&["High priority", "Normal priority", "Low priority"]);
     priority.set_selected(1);
-    choices.append(&provider_pick);
-    choices.append(&model);
-    choices.append(&priority);
+    // Each choice is labelled; nothing is picked for you: queueing waits until a provider is chosen.
+    for (caption, widget) in [
+        ("Provider", provider_pick.clone().upcast::<gtk::Widget>()),
+        ("Model", model.clone().upcast::<gtk::Widget>()),
+        ("Priority", priority.clone().upcast::<gtk::Widget>()),
+    ] {
+        let field = vertical(2);
+        field.append(&label(caption, "muted"));
+        field.append(&widget);
+        choices.append(&field);
+    }
     composer.append(&choices);
     let provider_note = label("", "muted");
     provider_note.set_widget_name("provider-note");
@@ -449,8 +457,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let provider_note = provider_note.clone();
         move |index: u32| {
             let providers = providers.borrow();
-            let Some(status) = providers.get(index as usize) else { return };
             model_names.splice(0, model_names.n_items(), &[]);
+            // Item 0 is "Choose a provider…"; providers start at 1.
+            let Some(status) = index.checked_sub(1).and_then(|index| providers.get(index as usize)) else {
+                provider_note.set_text("Pick who should do this job: Claude, OpenAI or a local Ollama model.");
+                return;
+            };
             for name in &status.models {
                 model_names.append(if name == "default" { "Default model" } else { name });
             }
@@ -473,6 +485,30 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     submit.add_css_class("suggested-action");
     let back = gtk::Button::with_label("Back");
     save_row.append(&back);
+    // The button says exactly what will happen.
+    let label_submit = {
+        let submit = submit.clone();
+        let provider_pick = provider_pick.clone();
+        let model = model.clone();
+        let providers = Rc::clone(&providers);
+        move || {
+            let providers = providers.borrow();
+            let status = provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize));
+            submit.set_label(&match status {
+                Some(status) if status.available => {
+                    let model = status.models.get(model.selected() as usize).map_or("", String::as_str);
+                    let model = if model == "default" { "default model" } else { model };
+                    format!("Queue with {} · {model}", status.label)
+                }
+                Some(status) => format!("{} is unavailable", status.label),
+                None => "Choose a provider first".into(),
+            });
+        }
+    };
+    let relabel = label_submit.clone();
+    provider_pick.connect_selected_notify(move |_| relabel());
+    let relabel = label_submit.clone();
+    model.connect_selected_notify(move |_| relabel());
     save_row.append(&submit);
     composer.append(&save_row);
     let composing_json = Rc::new(Cell::new(false));
@@ -796,11 +832,16 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let chosen = Rc::clone(&providers);
     let submit_provider = provider_pick.clone();
     let submit_brief = Rc::clone(&brief_path);
+    let submit_notice = notice.clone();
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
+        if !composing_json.get() && submit_provider.selected() == 0 {
+            show_notice(&submit_notice, Err(anyhow::anyhow!("Choose a provider (Claude, OpenAI or Ollama) before queueing.")));
+            return;
+        }
         let (provider, model_name) = chosen
             .borrow()
-            .get(submit_provider.selected() as usize)
+            .get(submit_provider.selected().saturating_sub(1) as usize)
             .map(|status| {
                 (status.provider.clone(), status.models.get(model.selected() as usize).cloned().unwrap_or_default())
             })
@@ -874,11 +915,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                         if status.available { status.label.clone() } else { format!("{} (unavailable)", status.label) }
                     })
                     .collect();
-                provider_names.splice(0, provider_names.n_items(), &names.iter().map(String::as_str).collect::<Vec<_>>());
-                let first = providers.borrow().iter().position(|status| status.available).unwrap_or(0) as u32;
-                let keep = previous < provider_names.n_items() && providers.borrow()[previous as usize].available;
-                provider_pick.set_selected(if keep { previous } else { first });
+                let mut items = vec!["Choose a provider…"];
+                items.extend(names.iter().map(String::as_str));
+                provider_names.splice(0, provider_names.n_items(), &items);
+                // Keep the user's own earlier choice when it is still usable; never pick one for them.
+                let keep = previous > 0
+                    && providers.borrow().get(previous as usize - 1).is_some_and(|status| status.available);
+                provider_pick.set_selected(if keep { previous } else { 0 });
                 show_models(provider_pick.selected());
+                label_submit();
                 let ready: Vec<String> = providers
                     .borrow()
                     .iter()

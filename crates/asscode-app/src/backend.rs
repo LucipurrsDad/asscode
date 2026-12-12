@@ -590,6 +590,13 @@ impl Backend {
             if let Some(text) = asscode_providers::live_text(&attempt)
                 && !text.is_empty()
             {
+                if asscode_providers::pretend_tool_calls(&text) {
+                    view.detail.push_str(
+                        "⚠ This answer imitates tool calls (lines like <invoke name=\"Bash\">). The model had no tools, so it \
+did not look at anything: every \"I found\" or \"in the repo\" statement below is made up. Use only what follows from \
+the brief itself, or request a revision.\n\n",
+                    );
+                }
                 view.detail.push_str(&text);
                 view.detail.push_str("\n\n");
                 return self.task_activity(&queue, task, view);

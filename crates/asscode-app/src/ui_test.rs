@@ -91,7 +91,19 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| widget::<gtk::Label>(&root, "provider-summary").text().starts_with("Providers:")
         || widget::<gtk::Label>(&root, "provider-summary").text().starts_with("No model provider"));
     widget::<gtk::Button>(&root, "new-job").emit_clicked();
-    assert!(widget::<gtk::DropDown>(&root, "provider").model().unwrap().n_items() == 3);
+    let provider = widget::<gtk::DropDown>(&root, "provider");
+    assert_eq!(provider.model().unwrap().n_items(), 4, "placeholder plus three providers");
+    assert_eq!(provider.selected(), 0, "no provider is picked for the user");
+    let submit = widget::<gtk::Button>(&root, "submit-job");
+    assert_eq!(submit.label().unwrap(), "Choose a provider first");
+    submit.emit_clicked();
+    wait_for(|| notice.text().contains("Choose a provider"));
+    // Pick the first usable provider; the button then names it.
+    let usable = (1..4).find(|&index| {
+        provider.set_selected(index);
+        submit.label().is_some_and(|label| label.starts_with("Queue with"))
+    });
+    assert!(usable.is_some(), "no provider is usable on this machine");
     widget::<gtk::Entry>(&root, "job-title").set_text("GTK queue fixture");
     widget::<gtk::TextView>(&root, "job-input")
         .buffer()

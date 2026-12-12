@@ -24,6 +24,38 @@ use std::{
 
 pub use config::Config;
 
+/// Standing instructions for every job. The model gets no tools here, and must not pretend otherwise: a model
+/// that is not told this writes imitation tool calls and then invents what they "found".
+pub const JOB_RULES: &str = "You are answering through AssCode with NO tools: you cannot read files, list folders, run \
+commands or browse. Do not write tool calls or describe results of commands you did not run, and do not state facts \
+about any repository, file or system that are not in the text you were given; mark anything you would need to check \
+as \"to verify\". Start your answer with a section headed \"Summary\" of at most five short bullet points: what you \
+concluded, what the reader must decide, and the most important risk. Then give the full answer.";
+
+const PRETEND_MARKERS: [&str; 5] = ["<invoke", "<function_calls>", "<parameter name=", "<tool_use>", "\"tool_use\""];
+
+/// Signs that an answer imitates tool use (and its "findings" are therefore made up).
+pub fn pretend_tool_calls(answer: &str) -> bool {
+    pretend_count(answer) > 0
+}
+
+fn pretend_count(answer: &str) -> usize {
+    PRETEND_MARKERS.iter().map(|marker| answer.matches(marker).count()).sum()
+}
+
+/// A model that keeps imitating tool calls is talking to itself and will not produce an answer: stop it early.
+const PRETEND_LIMIT: usize = 3;
+
+fn runaway(answer: &str) -> Option<Stop> {
+    (pretend_count(answer) >= PRETEND_LIMIT).then(|| {
+        Stop::Failed(anyhow::anyhow!(
+            "stopped: the model kept writing imitation tool calls instead of answering (it has no tools in this job, \
+and anything it says it \"found\" is made up). Try a larger model, or rephrase the job so it does not ask the model to \
+look at files"
+        ))
+    })
+}
+
 /// Largest answer or live transcript a job may write (the supervisor rejects larger results).
 pub const MAX_OUTPUT: usize = 900 * 1024;
 
@@ -189,14 +221,31 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
     let workdir = dir.join("workdir");
     fs::create_dir(&workdir)?;
+    let framed = format!("{JOB_RULES}\n\n---\n\n{}", job.prompt);
     let answer = match job.provider {
         Provider::Claude => claude(&job.prompt, model, &workdir, &mut stream)?,
-        Provider::OpenAi => codex(&job.prompt, model, &workdir, &mut stream)?,
+        Provider::OpenAi => codex(&framed, model, &workdir, &mut stream)?,
         Provider::Ollama => {
             let model = model.ok_or_else(|| Stop::Blocked("choose an Ollama model".into()))?;
             match config::ollama_guard(&config) {
-                Some(guard) => ollama_guarded(&guard, &job.prompt, model, dir, &mut stream)?,
-                None => http::ollama_chat(&config.ollama_url, model, &job.prompt, &mut |text| stream.push(text))?,
+                Some(guard) => ollama_guarded(&guard, &framed, model, dir, &mut stream)?,
+                None => {
+                    let mut seen = String::new();
+                    let mut stopped = false;
+                    let result = http::ollama_chat(&config.ollama_url, model, &framed, &mut |text| {
+                        stream.push(text)?;
+                        seen.push_str(text);
+                        if runaway(&seen).is_some() {
+                            stopped = true;
+                            anyhow::bail!("runaway");
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Err(_) if stopped => return Err(runaway(&seen).expect("runaway")),
+                        other => other?,
+                    }
+                }
             }
         }
     };
@@ -204,7 +253,8 @@ pub fn run(job: &Job, dir: &Path) -> std::result::Result<String, Stop> {
         return Err(Stop::Failed(anyhow::anyhow!("the provider returned an empty answer")));
     }
     let answer: String = answer.chars().take(MAX_OUTPUT / 4).collect();
-    let result = json!({"answer": answer, "provider": job.provider.id(), "model": model.unwrap_or("default")});
+    let result = json!({"answer": answer, "provider": job.provider.id(), "model": model.unwrap_or("default"),
+                        "pretend_tool_calls": pretend_tool_calls(&answer)});
     write_private(&dir.join("result.json"), &serde_json::to_vec(&result)?)?;
     Ok(answer)
 }
@@ -255,6 +305,7 @@ fn claude(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream
     let mut args = vec![
         "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "",
         "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
+        "--append-system-prompt", JOB_RULES,
     ];
     if let Some(model) = model {
         args.extend(["--model", model]);
@@ -274,6 +325,10 @@ fn claude(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream
                 {
                     answer.push_str(text);
                     stream.push(text)?;
+                    if let Some(stop) = runaway(&answer) {
+                        process::stop(&mut child);
+                        return Err(stop);
+                    }
                 }
             }
             Some("rate_limit_event") => {
@@ -331,6 +386,10 @@ fn codex(prompt: &str, model: Option<&str>, workdir: &Path, stream: &mut Stream)
                     }
                     answer.push_str(text);
                     stream.push(text)?;
+                    if let Some(stop) = runaway(&answer) {
+                        process::stop(&mut child);
+                        return Err(stop);
+                    }
                 }
             }
             Some("turn.failed") | Some("error") => {

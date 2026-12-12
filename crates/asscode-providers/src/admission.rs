@@ -92,6 +92,12 @@ mod tests {
     }
 
     #[test]
+    fn pretend_tool_calls_are_recognised() {
+        assert!(crate::pretend_tool_calls("I'll look.\n<invoke name=\"Bash\">\n<parameter name=\"command\">ls</parameter>"));
+        assert!(!crate::pretend_tool_calls("Summary\n- plan the suite\n- run step 0 first"));
+    }
+
+    #[test]
     fn windows_freshness_and_errors() {
         let now = 10_000.0;
         assert!(check(&entry(now - 60.0, 50.0), "Claude", now, 5.0).is_ok());

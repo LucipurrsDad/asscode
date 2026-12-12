@@ -12,6 +12,15 @@ The CLIs are optional dependencies, found on `PATH` or in `~/.local/bin`. They r
 (only `HOME`, `XDG_*`, `LANG` and `PATH` pass through, so an `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the
 user's shell is never inherited), in an empty private working directory, with a parent-death signal.
 
+## Honest answers
+
+Jobs have no tools (the CLIs' own tools are off so AssCode's policy stays in charge). Every job gets standing rules
+(`JOB_RULES`, passed to Claude with `--append-system-prompt`, prepended for Codex and Ollama): no tools, no imitation
+tool calls, no facts about files or systems that are not in the given text ("to verify" instead), and a short
+**Summary** first. A model that still writes imitation tool calls is stopped after three; an answer containing any is
+flagged in the task view, because its "findings" are invented. Found 2026-12-12: an untold Claude invented a whole
+repository layout behind fake Bash calls, and haiku looped on fake calls until stopped.
+
 ## Jobs
 
 A provider job is a queue step (`{"kind":"provider","provider":"claude|openai|ollama","model":null|"…","prompt":"/abs/file","timeout_secs":900}`).
