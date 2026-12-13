@@ -676,19 +676,31 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
                 ollama_with_tools(&config, model, &rules, &job.prompt, mcp, dir, &mut stream)?
             } else {
                 match config::ollama_guard(&config) {
-                    Some(guard) => ollama_guarded(&guard, &framed, model, config.ollama_allow_cpu, dir, &mut stream)?,
+                    Some(guard) => ollama_guarded(
+                        &guard,
+                        &local_tools::fit_plain(rules, &job.prompt),
+                        model,
+                        config.ollama_allow_cpu,
+                        dir,
+                        &mut stream,
+                    )?,
                     None => {
                         let mut seen = String::new();
                         let mut stopped = false;
-                        let result = http::ollama_chat(&config.ollama_url, model, &framed, &mut |text| {
-                            stream.push(text)?;
-                            seen.push_str(text);
-                            if runaway(&seen).is_some() {
-                                stopped = true;
-                                anyhow::bail!("runaway");
-                            }
-                            Ok(())
-                        });
+                        let result = http::ollama_chat(
+                            &config.ollama_url,
+                            model,
+                            &local_tools::fit_plain(rules, &job.prompt),
+                            &mut |text| {
+                                stream.push(text)?;
+                                seen.push_str(text);
+                                if runaway(&seen).is_some() {
+                                    stopped = true;
+                                    anyhow::bail!("runaway");
+                                }
+                                Ok(())
+                            },
+                        );
                         match result {
                             Err(_) if stopped => return Err(runaway(&seen).expect("runaway")),
                             other => other?,

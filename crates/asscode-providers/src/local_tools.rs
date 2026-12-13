@@ -195,6 +195,14 @@ fn tail(text: &str, limit: usize) -> String {
     format!("[the start was cut to fit the local model's context]\n…{kept}")
 }
 
+/// A prompt for a local model without tools (rules, then the conversation), within its context: the rules keep their
+/// share and a long conversation loses its oldest messages first, with a note.
+pub fn fit_plain(rules: &str, prompt: &str) -> String {
+    let rules = instructions(rules);
+    let room = (PROMPT_BUDGET + 1_000).saturating_sub(rules.chars().count() + 16);
+    format!("{rules}\n\n---\n\n{}", tail(prompt.trim(), room.max(1_000)))
+}
+
 /// The owner's instructions and notes for a local model, within its share of the budget.
 pub fn instructions(text: &str) -> String {
     let text = text.trim();
@@ -421,6 +429,21 @@ mod tests {
             }
         }
         assert!(strings_bounded(&schema));
+    }
+
+    #[test]
+    fn a_long_chat_without_tools_keeps_its_rules_and_newest_messages() {
+        let chat = format!(
+            "Owner: first message\n\n{}\n\nOwner: the newest question",
+            "You (assistant): words. ".repeat(3_000)
+        );
+        let text = fit_plain("Rules: be brief.", &chat);
+        assert!(text.chars().count() <= PROMPT_BUDGET + 1_000 + 200, "{}", text.chars().count());
+        assert!(text.starts_with("Rules: be brief.") && text.ends_with("Owner: the newest question"));
+        assert!(
+            text.contains("[the start was cut to fit the local model's context]") && !text.contains("first message")
+        );
+        assert_eq!(fit_plain("R", "short chat"), "R\n\n---\n\nshort chat");
     }
 
     #[test]
