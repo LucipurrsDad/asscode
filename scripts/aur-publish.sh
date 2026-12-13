@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Publish packaging/aur to the AUR package "asscode" (first upload creates it).
-# Needs: an AUR account with the public key of ~/.ssh/aur_ed25519 added (My Account -> SSH Public Key), and the
+# Needs: an AUR account with the public key of ~/.ssh/aur (or $AUR_KEY) added (My Account -> SSH Public Key), and the
 # release tag pushed (the PKGBUILD's checksum is taken from GitHub's archive of that tag).
 # Usage: scripts/aur-publish.sh
 set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-key="$HOME/.ssh/aur_ed25519"
+key="${AUR_KEY:-$HOME/.ssh/aur}"
 [[ -f "$key" ]] || { echo "no AUR key at $key" >&2; exit 1; }
 export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
 

@@ -13,7 +13,7 @@ optdepends=('ollama: local models'
             'python: web search for models (SearXNG, installed per user)')
 install=asscode.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('7e07e623b77740e163325ef87d6fad76d5e7022fe2514b947653db38c364db32')
 options=('!lto')
 
 prepare() {

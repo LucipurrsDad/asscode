@@ -23,7 +23,8 @@ translated or copied OpenCode source.
 git clone https://github.com/LucipurrsDad/asscode && cd asscode/packaging/aur && makepkg -si
 ```
 
-**Any x86_64 Linux** with GTK 4.10+, bubblewrap and git: download `asscode-<version>-x86_64-linux.tar.gz` from the
+**Any x86_64 Linux** with GTK 4.10+, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
+but its bash tools stay off): download `asscode-<version>-x86_64-linux.tar.gz` from the
 [releases](https://github.com/LucipurrsDad/asscode/releases), then
 
 ```sh
