@@ -37,7 +37,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo build --locked --workspace
           cargo test --locked --workspace
-          xvfb-run -a cargo test --locked -p asscode-app -- --ignored
+          # The desktop test needs one working provider in the list (it never runs one): a loopback fake Ollama.
+          # A real notification needs a desktop session's notification service, which the runner has not.
+          python3 tests/fake_ollama.py &
+          xvfb-run -a cargo test --locked -p asscode-app -- --ignored --skip sends_a_real_notification
       - name: Enforcement and session regressions
         run: |
           python3 tests/kernel_policy.py
