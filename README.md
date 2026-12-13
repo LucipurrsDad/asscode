@@ -1,6 +1,41 @@
 # AssCode
 
-AssCode is a Linux coding-agent harness. Models propose actions; the harness controls execution, workspace writes, phase completion, and approvals. The first milestone is a native Rust policy, sandbox, and state layer. A pinned OpenCode adapter is used for compatibility and regression tests only. OpenCode inspired the workflow; this repository contains no translated or copied OpenCode source.
+AssCode is a Linux desktop where Claude, Codex and local Ollama models work in your folders through AssCode's own
+governed tools. Models propose; AssCode decides what runs: every file change is undoable, bash runs in a bubblewrap
+sandbox that cannot see your secrets, rule files change only with your approval, and jobs only start inside your
+plan's included allowance (plan logins, never API keys). OpenCode inspired the workflow; this repository contains no
+translated or copied OpenCode source.
+
+![Chat: the model's words with its tool calls as collapsible rows](docs/screenshots/chat.png)
+
+| | |
+| --- | --- |
+| ![Folders page](docs/screenshots/folders.png) | ![Settings page](docs/screenshots/settings.png) |
+| **Folders:** the folders models may see, each optionally read-only. Nothing else on the computer is visible to them. | **Settings:** network, your own MCP servers, web search and the GPU for bash, each off until you switch it on (shown with network on). |
+| ![Memory page](docs/screenshots/memory.png) | ![Appearance page](docs/screenshots/appearance.png) |
+| **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** palettes and the KDE glass effect. |
+
+## Install
+
+**Arch / CachyOS:** from the AUR, `paru -S asscode` (or `yay -S asscode`), or build the package in this repository:
+
+```sh
+git clone https://github.com/LucipurrsDad/asscode && cd asscode/packaging/aur && makepkg -si
+```
+
+**Any x86_64 Linux** with GTK 4.10+, bubblewrap and git: download `asscode-<version>-x86_64-linux.tar.gz` from the
+[releases](https://github.com/LucipurrsDad/asscode/releases), then
+
+```sh
+tar xf asscode-*-x86_64-linux.tar.gz && asscode-*-x86_64-linux/install.sh    # installs to ~/.local
+```
+
+Verify a download: `sha256sum -c asscode-*.tar.gz.sha256`, and
+`gh attestation verify asscode-*.tar.gz --repo LucipurrsDad/asscode` (a Sigstore signature from this repository's
+release workflow: it proves the file was built by GitHub Actions from the tagged source).
+
+Then, once per user and after every update: `asscode qualify --tools-only` (checks the tools against this build), sign
+in to the CLIs you use (`claude`, `codex`) and run `asscode qualify`.
 
 ## What you need
 

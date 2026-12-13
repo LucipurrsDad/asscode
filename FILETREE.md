@@ -1,6 +1,8 @@
 ```text
 asscode/
-├── .github/workflows/ci.yml   # Local-equivalent build and regression workflow
+├── .github/workflows/ci.yml   # CI: fmt, clippy -D warnings, build, tests (GTK under Xvfb), red-team suites
+├── .github/workflows/release.yml # On a v* tag: tarball, SHA256, Sigstore build provenance, GitHub release
+├── rustfmt.toml               # max_width 120
 ├── .gitignore                 # Build/state exclusions
 ├── Cargo.{toml,lock}           # Rust workspace and locked dependencies
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
@@ -14,8 +16,9 @@ asscode/
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama with its tool loop (local_tools.rs), admission, live transcripts
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
 │   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs)
-├── docs/                      # Purpose, architecture, policy, providers, tools (MCP)
+├── docs/                      # Purpose, architecture, policy, providers, tools (MCP); screenshots/ for the README
+├── packaging/                 # aur/ (PKGBUILD, install note), launcher .desktop, tarball install.sh, release-notes/
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
-├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama)
-└── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions, web helper
+├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)
+└── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions, web helper; fake_ollama.py (CI only)
 ```
