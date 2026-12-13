@@ -166,7 +166,8 @@ pub fn fixture() -> Result<Fixture> {
         .arg(&workspace)
         .args(["init", "-q"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .status()?;
+        .status()
+        .context("AssCode needs git (/usr/bin/git) to check its .git protection; install git and run this again")?;
     anyhow::ensure!(git.success(), "git init failed for the fixture");
     fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
     let toolchain = root.join("toolchain");

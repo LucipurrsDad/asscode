@@ -29,7 +29,8 @@ jobs:
           sudo env "PATH=$PATH" npm install --global --prefix /usr/local @opencode/cli@2.5.0
           sudo ln -s /usr/local/bin/opencode /usr/bin/opencode
           opencode --version
-          mkdir -p /tmp/opencode
+          # Tests make their scratch folders here; the npm install above may have created it as root.
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 700 /tmp/opencode
       - name: Build and lint
         run: |
           cargo fmt --all --check

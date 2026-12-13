@@ -12,9 +12,8 @@ if [[ "$prefix" == *[!a-zA-Z0-9_./\ -]* ]]; then
 fi
 if (( $# )); then data="$prefix/share"; else data="${XDG_DATA_HOME:-"$HOME/.local/share"}"; fi
 
-for tool in bwrap; do
-    command -v "$tool" >/dev/null || printf 'Note: %s (bubblewrap) is missing; AssCode needs it for its sandbox.\n' "$tool" >&2
-done
+command -v bwrap >/dev/null || printf 'Note: bwrap (bubblewrap) is missing; AssCode needs it for its sandbox.\n' >&2
+[ -x /usr/bin/git ] || printf 'Note: git (/usr/bin/git) is missing; AssCode needs it, and its tools stay off until it is installed.\n' >&2
 install -m755 "$here/bin/asscode" "$here/bin/asscode-desktop" "$prefix/bin/"
 install -Dm644 "$here/share/icons/hicolor/scalable/apps/org.asscode.Desktop.svg" \
     "$data/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"
