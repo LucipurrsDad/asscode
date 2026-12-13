@@ -824,11 +824,14 @@ impl AssCodeTools {
         let folders = &plan.folders;
         // Changes per writable folder, as workspace-relative paths (the folder's place in front).
         let mut changes: Vec<(usize, OverlayChange)> = Vec::new();
+        let mut gone_dirs: Vec<String> = Vec::new();
         for (index, folder) in folders.iter().enumerate().filter(|(_, folder)| !folder.read_only) {
-            for mut change in overlay_changes(&folder.upper, &folder.real) {
+            let (folder_changes, folder_gone) = overlay_changes(&folder.upper, &folder.real);
+            for mut change in folder_changes {
                 change.path = folder.root.join(&change.path).display().to_string();
                 changes.push((index, change));
             }
+            gone_dirs.extend(folder_gone.into_iter().map(|dir| folder.root.join(dir).display().to_string()));
         }
         let sandbox_only = self.sandbox_only();
         let ignored = self.git_ignored(changes.iter().map(|(_, change)| change.path.as_str()));
@@ -878,6 +881,16 @@ impl AssCodeTools {
             let folder = &folders[*index];
             if let Ok(inner) = Path::new(&change.path).strip_prefix(&folder.root) {
                 forget(&folder.upper, &inner.display().to_string());
+            }
+        }
+        // Folders the command deleted go too once their files are gone, deepest first. Only empty real folders are
+        // removed, so a folder keeps any file that was held back, refused or added meanwhile; undoing a deleted file
+        // recreates its folder.
+        gone_dirs.sort_by_key(|dir| std::cmp::Reverse(Path::new(dir).components().count()));
+        gone_dirs.dedup();
+        for dir in &gone_dirs {
+            if self.remove_empty_dir(dir) {
+                applied.push(format!("D {dir}/ (empty folder)"));
             }
         }
         let mut odd = Vec::new();
@@ -1040,21 +1053,37 @@ impl AssCodeTools {
     /// (a model-controlled .git/config could otherwise run commands on the host).
     fn git_ignored<'a>(&self, paths: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
         let ws = self.workspace();
-        let paths: Vec<&str> = paths.collect();
+        let roots = self.state.profile.folder_roots();
         let mut ignored = std::collections::HashSet::new();
-        // Each folder that is a git repository answers for its own paths.
-        for root in self.state.profile.folder_roots() {
-            let folder = ws.join(&root);
-            if !folder.join(".git").exists() {
+        // Each path is answered by the closest repository that holds it inside its folder, as that repository's own
+        // `git status` would: the folder itself, or one nested in it (projects/<name>/ when the folder is projects/).
+        // Models cannot create .git anywhere (writes refuse that name), so every repository found here is the owner's.
+        let mut by_repo: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        let mut is_repo: std::collections::HashMap<PathBuf, bool> = Default::default();
+        for path in paths {
+            let path = Path::new(path);
+            let Some(root) =
+                roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count())
+            else {
                 continue;
+            };
+            let mut dir = path.parent();
+            while let Some(candidate) = dir.filter(|candidate| candidate.starts_with(root)) {
+                let repo = *is_repo.entry(candidate.to_path_buf()).or_insert_with(|| {
+                    fs::symlink_metadata(ws.join(candidate).join(".git")).is_ok()
+                        && ws.join(candidate).canonicalize().is_ok_and(|real| self.state.profile.contains(&real))
+                });
+                if repo {
+                    if let Ok(inner) = path.strip_prefix(candidate) {
+                        by_repo.entry(candidate.to_path_buf()).or_default().push(inner.display().to_string());
+                    }
+                    break;
+                }
+                dir = candidate.parent();
             }
-            let inner: Vec<String> = paths
-                .iter()
-                .filter_map(|path| Path::new(path).strip_prefix(&root).ok().map(|inner| inner.display().to_string()))
-                .collect();
-            if inner.is_empty() {
-                continue;
-            }
+        }
+        for (repo, inner) in by_repo {
+            let folder = ws.join(&repo);
             let input: String = inner.iter().map(|path| format!("{path}\0")).collect();
             let child = std::process::Command::new("/usr/bin/git")
                 .arg("-C")
@@ -1073,10 +1102,31 @@ impl AssCodeTools {
             }
             let Ok(output) = child.wait_with_output() else { continue };
             for path in String::from_utf8_lossy(&output.stdout).split('\0').filter(|path| !path.is_empty()) {
-                ignored.insert(root.join(path).display().to_string());
+                ignored.insert(repo.join(path).display().to_string());
             }
         }
         ignored
+    }
+
+    /// Remove an empty real folder in the workspace (never a folder root, a protected or hidden path, `.git` or a
+    /// symlink). True when it was removed.
+    fn remove_empty_dir(&self, path: &str) -> bool {
+        let Ok(relative) = self.relative(path) else { return false };
+        if relative.as_os_str().is_empty()
+            || self.state.profile.folder_roots().contains(&relative)
+            || relative.components().any(|part| part.as_os_str() == ".git")
+            || self.write_refusal(&relative).is_some()
+        {
+            return false;
+        }
+        let full = self.workspace().join(&relative);
+        let Some(parent) = full.parent().and_then(|parent| parent.canonicalize().ok()) else { return false };
+        if !self.state.profile.contains(&parent) {
+            return false;
+        }
+        let Some(name) = full.file_name() else { return false };
+        let target = parent.join(name);
+        fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) && fs::remove_dir(&target).is_ok()
     }
 
     /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
@@ -1281,14 +1331,22 @@ fn is_opaque(dir: &Path) -> bool {
     false
 }
 
-/// Created, changed and deleted files in the upper layer, compared with the real workspace (`lower`).
-fn overlay_changes(upper: &Path, lower: &Path) -> Vec<OverlayChange> {
+/// Created, changed and deleted files in the upper layer, compared with the real workspace (`lower`), and the real
+/// folders the command deleted (relative paths; they are removed once empty, after their files' deletions apply).
+fn overlay_changes(upper: &Path, lower: &Path) -> (Vec<OverlayChange>, Vec<String>) {
     let mut changes = Vec::new();
+    let mut gone_dirs = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
         let dir = upper.join(&relative_dir);
         if !relative_dir.as_os_str().is_empty() && is_opaque(&dir) {
             // The folder was replaced: whatever the real one had and the new one lacks was deleted.
+            for inner in walk_dirs(&lower.join(&relative_dir)) {
+                let relative = relative_dir.join(&inner);
+                if fs::symlink_metadata(upper.join(&relative)).is_err() {
+                    gone_dirs.push(relative.display().to_string());
+                }
+            }
             if let Ok(files) = walk_root(&lower.join(&relative_dir)) {
                 for (inner, _) in files {
                     let relative = relative_dir.join(&inner);
@@ -1313,6 +1371,10 @@ fn overlay_changes(upper: &Path, lower: &Path) -> Vec<OverlayChange> {
             if is_whiteout(&meta) {
                 match fs::symlink_metadata(&real) {
                     Ok(real_meta) if real_meta.is_dir() => {
+                        gone_dirs.push(relative.display().to_string());
+                        gone_dirs.extend(
+                            walk_dirs(&real).into_iter().map(|inner| relative.join(inner).display().to_string()),
+                        );
                         for (inner, _) in walk_root(&real).unwrap_or_default() {
                             changes.push(OverlayChange {
                                 path: relative.join(inner).display().to_string(),
@@ -1345,7 +1407,33 @@ fn overlay_changes(upper: &Path, lower: &Path) -> Vec<OverlayChange> {
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
-    changes
+    (changes, gone_dirs)
+}
+
+/// Every real folder under `root` (relative paths, `root` itself excluded): symlinks are never followed, `.git` is
+/// skipped, and the walk is bounded.
+fn walk_dirs(root: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > BIG_WALK_LIMIT {
+                return dirs;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() && !kind.is_symlink() && entry.file_name() != ".git" {
+                let path = entry.path();
+                if let Ok(relative) = path.strip_prefix(root) {
+                    dirs.push(relative.display().to_string());
+                }
+                pending.push(path);
+            }
+        }
+    }
+    dirs
 }
 
 /// Drop a path from the upper layer so the sandbox shows the real workspace there again.
@@ -2516,5 +2604,97 @@ mod search_timing {
             .filter_map(|block| block.as_text().map(|text| text.text.clone()))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod bash_apply {
+    use super::*;
+
+    fn tools_over(root: &Path, store: &Path) -> AssCodeTools {
+        let policy = store.join("policy.toml");
+        fs::write(&policy, format!("version = 1\nworkspace = {root:?}\nprotected = [\"locked\"]\n[commands]\n"))
+            .unwrap();
+        let config = JobConfig {
+            policy,
+            store: store.to_path_buf(),
+            audit: store.join("audit.jsonl"),
+            tools: TOOLS.iter().map(|tool| tool.to_string()).collect(),
+            record: None,
+        };
+        AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", "/nonexistent")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// The folder is not a repository but holds one (projects/ holding projects/<name>/): that repository's
+    /// .gitignore decides, for its own paths only.
+    #[test]
+    fn nested_repository_ignores_its_build_output() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let app = ws.path().join("app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        git(&app, &["init", "-q"]);
+        fs::write(app.join(".gitignore"), "/target/\n").unwrap();
+        fs::create_dir_all(ws.path().join("loose/target")).unwrap();
+        let tools = tools_over(ws.path(), store.path());
+        let ignored = tools
+            .git_ignored(["app/target/debug/out.bin", "app/src/main.rs", "loose/target/x.txt", "top.txt"].into_iter());
+        assert!(ignored.contains("app/target/debug/out.bin"), "{ignored:?}");
+        assert!(!ignored.contains("app/src/main.rs"), "{ignored:?}");
+        // Outside any repository nothing is ignored (another repository's rules never apply).
+        assert!(!ignored.contains("loose/target/x.txt") && !ignored.contains("top.txt"), "{ignored:?}");
+    }
+
+    /// Only empty, real, unprotected folders inside the workspace are removed.
+    #[test]
+    fn removes_only_empty_unprotected_folders() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        for dir in ["gone/inner", "kept", "locked/empty", "repo/.git/refs"] {
+            fs::create_dir_all(ws.path().join(dir)).unwrap();
+        }
+        fs::write(ws.path().join("kept/file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(ws.path().join("gone"), ws.path().join("link")).unwrap();
+        let tools = tools_over(ws.path(), store.path());
+        assert!(!tools.remove_empty_dir("gone"), "not empty yet");
+        assert!(tools.remove_empty_dir("gone/inner") && tools.remove_empty_dir("gone"));
+        assert!(!ws.path().join("gone").exists());
+        assert!(!tools.remove_empty_dir("kept") && ws.path().join("kept/file.txt").exists());
+        assert!(!tools.remove_empty_dir("locked/empty") && ws.path().join("locked/empty").is_dir());
+        assert!(!tools.remove_empty_dir("repo/.git/refs") && ws.path().join("repo/.git/refs").is_dir());
+        assert!(!tools.remove_empty_dir("link") && fs::symlink_metadata(ws.path().join("link")).is_ok());
+        assert!(!tools.remove_empty_dir("../outside") && !tools.remove_empty_dir(""));
+    }
+
+    /// A whiteout over a real folder tree reports its files as deleted and every folder in it as gone.
+    #[test]
+    fn deleted_folder_tree_is_reported() {
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        fs::create_dir_all(lower.path().join("probe/a/b")).unwrap();
+        fs::create_dir_all(lower.path().join("probe/.git/objects")).unwrap();
+        fs::write(lower.path().join("probe/a/file.txt"), "x").unwrap();
+        if whiteout(&upper.path().join("probe")).is_err() {
+            eprintln!("skipped: this system does not let unprivileged processes create overlay whiteouts");
+            return;
+        }
+        let (changes, mut gone) = overlay_changes(upper.path(), lower.path());
+        gone.sort();
+        assert_eq!(changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["probe/a/file.txt"]);
+        assert!(changes.iter().all(|change| change.source.is_none()));
+        assert_eq!(gone, ["probe", "probe/a", "probe/a/b"]);
     }
 }
