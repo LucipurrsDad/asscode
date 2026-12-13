@@ -166,18 +166,13 @@ impl Queue {
             if version == 0 {
                 tx.execute_batch(SCHEMA)?;
             } else if version == 1 {
-                tx.execute_batch(
-                    "ALTER TABLE task ADD COLUMN gameplay_report TEXT; PRAGMA user_version = 2;",
-                )?;
+                tx.execute_batch("ALTER TABLE task ADD COLUMN gameplay_report TEXT; PRAGMA user_version = 2;")?;
             } else {
                 ensure!(version == 2, "unsupported queue database schema");
             }
             tx.commit()?;
         } else {
-            ensure!(
-                matches!(version, 1 | 2),
-                "unsupported queue database schema"
-            );
+            ensure!(matches!(version, 1 | 2), "unsupported queue database schema");
         }
         Ok(Self(sql))
     }
@@ -193,40 +188,20 @@ impl Queue {
             "gameplay tasks require a gameplay contract; general tasks cannot declare one"
         );
         if let Some(gameplay) = &spec.gameplay {
-            ensure!(
-                gameplay.workspace.is_absolute(),
-                "gameplay workspace must be absolute"
-            );
+            ensure!(gameplay.workspace.is_absolute(), "gameplay workspace must be absolute");
             validate_label(&gameplay.feature, 512)?;
             validate_label(&gameplay.production_map, 512)?;
-            for names in [
-                &gameplay.actors,
-                &gameplay.runtime_checks,
-                &gameplay.regression_checks,
-            ] {
-                ensure!(
-                    !names.is_empty() && names.len() <= 64,
-                    "gameplay contract requires named actors and checks"
-                );
+            for names in [&gameplay.actors, &gameplay.runtime_checks, &gameplay.regression_checks] {
+                ensure!(!names.is_empty() && names.len() <= 64, "gameplay contract requires named actors and checks");
                 for name in names {
                     validate_label(name, 512)?;
                 }
             }
         }
-        ensure!(
-            (1..=32).contains(&spec.steps.len()),
-            "a task requires 1 to 32 steps"
-        );
+        ensure!((1..=32).contains(&spec.steps.len()), "a task requires 1 to 32 steps");
         for step in &spec.steps {
             match step {
-                Step::Intern {
-                    model,
-                    category,
-                    prompt,
-                    schema,
-                    input,
-                    timeout_secs,
-                } => {
+                Step::Intern { model, category, prompt, schema, input, timeout_secs } => {
                     validate_label(model, 160)?;
                     validate_label(category, 160)?;
                     ensure!((1..=1800).contains(timeout_secs), "invalid intern timeout");
@@ -249,10 +224,7 @@ impl Queue {
                 }
             }
         }
-        ensure!(
-            spec.resources.len() <= 16 && spec.after.len() <= 64,
-            "too many task constraints"
-        );
+        ensure!(spec.resources.len() <= 16 && spec.after.len() <= 64, "too many task constraints");
         for names in [&spec.resources, &spec.after] {
             let mut seen = HashSet::new();
             for name in names {
@@ -262,34 +234,17 @@ impl Queue {
         }
 
         let definition = serde_json::to_string(&spec)?;
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT definition FROM task WHERE key = ?1",
-                [&spec.key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> =
+            tx.query_row("SELECT definition FROM task WHERE key = ?1", [&spec.key], |row| row.get(0)).optional()?;
         if let Some(existing) = existing {
-            ensure!(
-                existing == definition,
-                "task key already exists with a different definition"
-            );
+            ensure!(existing == definition, "task key already exists with a different definition");
             return Ok(false);
         }
         tx.execute(
             "INSERT INTO task (key, title, priority, handoff_key, step_count, definition)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                spec.key,
-                spec.title,
-                spec.priority as i64,
-                spec.handoff_key,
-                spec.steps.len() as i64,
-                definition
-            ],
+            params![spec.key, spec.title, spec.priority as i64, spec.handoff_key, spec.steps.len() as i64, definition],
         )?;
         for dependency in &spec.after {
             ensure!(dependency != &spec.key, "a task cannot depend on itself");
@@ -300,10 +255,7 @@ impl Queue {
             .context("an earlier task is required for every dependency")?;
         }
         for resource in &spec.resources {
-            tx.execute(
-                "INSERT INTO task_resource VALUES (?1, ?2)",
-                params![spec.key, resource],
-            )?;
+            tx.execute("INSERT INTO task_resource VALUES (?1, ?2)", params![spec.key, resource])?;
         }
         for (index, step) in spec.steps.iter().enumerate() {
             let kind = step.kind();
@@ -326,23 +278,14 @@ impl Queue {
         )?;
         let tasks = query.query_map([], |row| {
             let state: String = row.get(4)?;
-            let interrupted =
-                !supervisor_online && matches!(state.as_str(), "starting" | "running");
+            let interrupted = !supervisor_online && matches!(state.as_str(), "starting" | "running");
             Ok(Task {
                 key: row.get(0)?,
                 title: row.get(1)?,
                 priority: row.get(2)?,
                 handoff_key: row.get(3)?,
-                state: if interrupted {
-                    "interrupted".into()
-                } else {
-                    state
-                },
-                reason: if interrupted {
-                    "supervisor unavailable; outcome unknown".into()
-                } else {
-                    row.get(5)?
-                },
+                state: if interrupted { "interrupted".into() } else { state },
+                reason: if interrupted { "supervisor unavailable; outcome unknown".into() } else { row.get(5)? },
                 next_step: row.get::<_, u32>(6)? as usize,
                 step_count: row.get::<_, u32>(7)? as usize,
                 worker_pid: if interrupted { None } else { row.get(8)? },
@@ -401,9 +344,7 @@ impl Queue {
     }
 
     pub fn claim(&mut self, fixtures: bool) -> Result<Option<Claim>> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let selected: Option<(String, u32, String)> = tx
             .query_row(
                 "SELECT t.key, t.next_step, s.definition
@@ -438,18 +379,11 @@ impl Queue {
         record(&tx, &key)?;
         let attempt = tx.last_insert_rowid();
         tx.commit()?;
-        Ok(Some(Claim {
-            key,
-            step_index: step_index as usize,
-            step,
-            attempt,
-        }))
+        Ok(Some(Claim { key, step_index: step_index as usize, step, attempt }))
     }
 
     pub fn started(&mut self, key: &str, pid: u32) -> Result<()> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             tx.execute(
                 "UPDATE task SET state = 'running', reason = 'worker started', worker_pid = ?2,
@@ -464,9 +398,7 @@ impl Queue {
     }
 
     pub fn finish(&mut self, key: &str, result: Outcome, artifact: Option<&str>) -> Result<()> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (index, total, cancelled, gameplay): (i64, i64, bool, bool) = tx
             .query_row(
                 "SELECT next_step, step_count, cancel_requested,
@@ -477,32 +409,16 @@ impl Queue {
             )
             .context("no active claim for task")?;
         let (state, reason, advanced) = match (cancelled, result) {
-            (true, _) => (
-                "cancelled",
-                "worker stopped or finished after cancellation request",
-                false,
-            ),
-            (_, Outcome::Complete) if index + 1 == total && gameplay => (
-                "blocked",
-                "waiting for six independent gameplay receipts",
-                true,
-            ),
-            (_, Outcome::Complete) if index + 1 == total => {
-                ("waiting_review", "all steps reported success", true)
+            (true, _) => ("cancelled", "worker stopped or finished after cancellation request", false),
+            (_, Outcome::Complete) if index + 1 == total && gameplay => {
+                ("blocked", "waiting for six independent gameplay receipts", true)
             }
+            (_, Outcome::Complete) if index + 1 == total => ("waiting_review", "all steps reported success", true),
             (_, Outcome::Complete) => ("queued", "step succeeded; next step ready", true),
             (_, Outcome::Blocked) => ("blocked", "shared worker guard refused admission", false),
-            (_, Outcome::Failed) => (
-                "failed",
-                "worker did not produce a valid successful result",
-                false,
-            ),
+            (_, Outcome::Failed) => ("failed", "worker did not produce a valid successful result", false),
             (_, Outcome::TimedOut) => ("failed", "worker exceeded its time budget", false),
-            (_, Outcome::Stopped) => (
-                "paused",
-                "supervisor stopped; confirm before retrying",
-                false,
-            ),
+            (_, Outcome::Stopped) => ("paused", "supervisor stopped; confirm before retrying", false),
         };
         tx.execute(
             "INSERT INTO step_receipt (task_key, step_index, outcome, artifact)
@@ -535,31 +451,24 @@ impl Queue {
     }
 
     pub fn cancel_requested(&self, key: &str) -> Result<bool> {
-        Ok(self.0.query_row(
-            "SELECT cancel_requested FROM task WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )?)
+        Ok(self.0.query_row("SELECT cancel_requested FROM task WHERE key = ?1", [key], |row| row.get(0))?)
     }
 
     pub fn gameplay_evidence(&mut self, key: &str, file: &Path) -> Result<Value> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let definition: String = tx.query_row(
-            "SELECT definition FROM task WHERE key = ?1 AND state IN ('blocked', 'waiting_review')
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let definition: String = tx
+            .query_row(
+                "SELECT definition FROM task WHERE key = ?1 AND state IN ('blocked', 'waiting_review')
              AND next_step = step_count",
-            [key], |row| row.get(0),
-        ).context("gameplay task must have finished its implementation steps")?;
+                [key],
+                |row| row.get(0),
+            )
+            .context("gameplay task must have finished its implementation steps")?;
         let task: TaskSpec = serde_json::from_str(&definition)?;
         let gameplay = task.gameplay.context("task has no gameplay contract")?;
-        let file = file
-            .canonicalize()
-            .context("cannot resolve gameplay report")?;
+        let file = file.canonicalize().context("cannot resolve gameplay report")?;
         let metrics = gameplay.verify(&file)?;
-        let file = file
-            .to_str()
-            .context("gameplay report path must be UTF-8")?;
+        let file = file.to_str().context("gameplay report path must be UTF-8")?;
         tx.execute(
             "UPDATE task SET state = 'waiting_review', reason = 'six gameplay gates verified',
                     gameplay_report = ?2, updated_at = unixepoch() WHERE key = ?1",
@@ -572,9 +481,7 @@ impl Queue {
 
     pub fn change(&mut self, key: &str, action: &str, reason: &str) -> Result<()> {
         validate_label(reason, 2048)?;
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (state, finished, definition, report): (String, bool, String, Option<String>) = tx
             .query_row(
                 "SELECT state, next_step = step_count, definition, gameplay_report
@@ -587,9 +494,7 @@ impl Queue {
             ("approve", "waiting_review") => {
                 let task: TaskSpec = serde_json::from_str(&definition)?;
                 if let Some(gameplay) = task.gameplay {
-                    gameplay.verify(Path::new(
-                        report.as_deref().context("gameplay report missing")?,
-                    ))?;
+                    gameplay.verify(Path::new(report.as_deref().context("gameplay report missing")?))?;
                 }
                 ("approved", false)
             }
@@ -597,10 +502,9 @@ impl Queue {
             ("archive", "approved") => ("archived", false),
             ("resume", "blocked" | "paused" | "failed") if !finished => ("queued", false),
             ("cancel", "starting" | "running") => (state.as_str(), true),
-            (
-                "cancel",
-                "queued" | "blocked" | "paused" | "failed" | "waiting_review" | "needs_revision",
-            ) => ("cancelled", false),
+            ("cancel", "queued" | "blocked" | "paused" | "failed" | "waiting_review" | "needs_revision") => {
+                ("cancelled", false)
+            }
             _ => anyhow::bail!("invalid transition from {state} via {action}"),
         };
         tx.execute(
@@ -614,15 +518,10 @@ impl Queue {
     }
 
     pub fn recover(&mut self) -> Result<()> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let keys = {
-            let mut query =
-                tx.prepare("SELECT key FROM task WHERE state IN ('starting', 'running')")?;
-            query
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let mut query = tx.prepare("SELECT key FROM task WHERE state IN ('starting', 'running')")?;
+            query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for key in keys {
             tx.execute(
@@ -640,15 +539,9 @@ impl Queue {
 
 impl GameplayReview {
     fn verify(self, report: &Path) -> Result<Value> {
-        let workspace = self
-            .workspace
-            .canonicalize()
-            .context("cannot resolve gameplay workspace")?;
+        let workspace = self.workspace.canonicalize().context("cannot resolve gameplay workspace")?;
         let bundle = report.parent().context("no gameplay evidence directory")?;
-        ensure!(
-            !bundle.starts_with(&workspace),
-            "gameplay receipts must live outside the model workspace"
-        );
+        ensure!(!bundle.starts_with(&workspace), "gameplay receipts must live outside the model workspace");
         let git = |args: &[&str]| -> Result<Vec<u8>> {
             let output = Command::new("/usr/bin/git")
                 .args(["-c", "core.fsmonitor=false"])
@@ -659,10 +552,7 @@ impl GameplayReview {
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()?;
-            ensure!(
-                output.status.success(),
-                "cannot verify the gameplay Git revision"
-            );
+            ensure!(output.status.success(), "cannot verify the gameplay Git revision");
             Ok(output.stdout)
         };
         let top_level = git(&["rev-parse", "--show-toplevel"])?;
@@ -685,10 +575,7 @@ impl GameplayReview {
         };
         asscode_policy::verify(
             asscode_policy::EvidenceRule::GameplayGates(contract),
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(report)?,
+            OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(report)?,
             Some(bundle),
         )
     }

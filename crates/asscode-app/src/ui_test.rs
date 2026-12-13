@@ -66,9 +66,15 @@ fn desktop_commits_real_operator_actions() {
     fs::create_dir_all(root.join(".handoffs")).unwrap();
     fs::create_dir_all(root.join("normal")).unwrap();
     fs::write(root.join("normal/Brief.md"), "# GTK brief\nbrief body").unwrap();
-    fs::write(root.join(".handoffs/ledger.json"),
-        serde_json::to_vec(&json!({"version": 1, "entries": [{"file": "normal/Brief.md", "title": "GTK brief", "status": "open",
-            "archived": null, "evidence": [root.join("normal/notes.txt"), root.join("normal/Review.html")]}]})).unwrap()).unwrap();
+    fs::write(
+        root.join(".handoffs/ledger.json"),
+        serde_json::to_vec(
+            &json!({"version": 1, "entries": [{"file": "normal/Brief.md", "title": "GTK brief", "status": "open",
+            "archived": null, "evidence": [root.join("normal/notes.txt"), root.join("normal/Review.html")]}]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(root.join("normal/Review.html"), "<html><body>review</body></html>").unwrap();
     fs::create_dir_all(&store).unwrap();
     std::os::unix::fs::PermissionsExt::set_mode(&mut fs::metadata(&store).unwrap().permissions(), 0o700);
@@ -77,19 +83,16 @@ fn desktop_commits_real_operator_actions() {
     fs::create_dir_all(&project).unwrap();
     let policy_file = sandbox.path().join("project-policy.toml");
     fs::write(&policy_file, format!("version = 1\nworkspace = {project:?}\nprotected = []\n[commands]\n")).unwrap();
-    fs::write(store.join("desktop-settings.json"), serde_json::to_vec(&json!({"handoff_roots":[root], "policy": policy_file})).unwrap()).unwrap();
+    fs::write(
+        store.join("desktop-settings.json"),
+        serde_json::to_vec(&json!({"handoff_roots":[root], "policy": policy_file})).unwrap(),
+    )
+    .unwrap();
     let approval = Approvals::open(&store, true)
         .unwrap()
-        .add(
-            "fixture-policy",
-            "inspect logs",
-            r#"{"program":"/usr/bin/cat","args":["receipt"]}"#,
-        )
+        .add("fixture-policy", "inspect logs", r#"{"program":"/usr/bin/cat","args":["receipt"]}"#)
         .unwrap();
-    let app = gtk::Application::new(
-        Some("org.asscode.Desktop.Test"),
-        gtk::gio::ApplicationFlags::NON_UNIQUE,
-    );
+    let app = gtk::Application::new(Some("org.asscode.Desktop.Test"), gtk::gio::ApplicationFlags::NON_UNIQUE);
     app.register(gtk::gio::Cancellable::NONE).unwrap();
     open(&app, store.clone(), None).unwrap();
     let window = app.active_window().unwrap();
@@ -98,13 +101,24 @@ fn desktop_commits_real_operator_actions() {
     let detail = widget::<gtk::TextView>(&root, "record-detail");
     let records = widget::<gtk::ListBox>(&root, "records");
 
-    wait_for(|| widget::<gtk::Label>(&root, "provider-summary").text().starts_with("Providers:")
-        || widget::<gtk::Label>(&root, "provider-summary").text().starts_with("No model provider"));
+    wait_for(|| {
+        widget::<gtk::Label>(&root, "provider-summary").text().starts_with("Providers:")
+            || widget::<gtk::Label>(&root, "provider-summary").text().starts_with("No model provider")
+    });
     widget::<gtk::Button>(&root, "new-job").emit_clicked();
     let provider = widget::<gtk::DropDown>(&root, "provider");
-    let working = widget::<gtk::Label>(&root, "provider-summary").text().trim_start_matches("Providers:").split(',').filter(|name| !name.trim().is_empty()).count();
+    let working = widget::<gtk::Label>(&root, "provider-summary")
+        .text()
+        .trim_start_matches("Providers:")
+        .split(',')
+        .filter(|name| !name.trim().is_empty())
+        .count();
     assert!(working >= 1, "at least one provider works on this machine");
-    assert_eq!(provider.model().unwrap().n_items() as usize, working + 1, "placeholder plus every working provider, nothing else");
+    assert_eq!(
+        provider.model().unwrap().n_items() as usize,
+        working + 1,
+        "placeholder plus every working provider, nothing else"
+    );
     assert_eq!(provider.selected(), 0, "no provider is picked for the user");
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_PROVIDERS") {
         provider.emit_by_name::<()>("activate", &[]);
@@ -130,11 +144,18 @@ fn desktop_commits_real_operator_actions() {
     }
     // With a policy open, the tools box names the workspace folder and remembers the owner's choice.
     let tools_box = widget::<gtk::CheckButton>(&root, "use-tools");
-    wait_for(|| tools_box.is_sensitive() && tools_box.label().is_some_and(|text| text.contains(&project.canonicalize().unwrap().display().to_string())));
-    assert!(tools_box.is_active(), "tools are on by default when a policy is open");
-    let saved = |off: bool| fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| {
-        serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|settings| settings["tools_off"] == off)
+    wait_for(|| {
+        tools_box.is_sensitive()
+            && tools_box
+                .label()
+                .is_some_and(|text| text.contains(&project.canonicalize().unwrap().display().to_string()))
     });
+    assert!(tools_box.is_active(), "tools are on by default when a policy is open");
+    let saved = |off: bool| {
+        fs::read_to_string(store.join("desktop-settings.json")).is_ok_and(|text| {
+            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|settings| settings["tools_off"] == off)
+        })
+    };
     tools_box.set_active(false);
     wait_for(|| saved(true));
     tools_box.set_active(true);
@@ -174,9 +195,7 @@ fn desktop_commits_real_operator_actions() {
     });
     assert!(usable.is_some(), "no provider is usable on this machine");
     widget::<gtk::Entry>(&root, "job-title").set_text("GTK queue fixture");
-    widget::<gtk::TextView>(&root, "job-input")
-        .buffer()
-        .set_text("Answer with a small synthetic string.");
+    widget::<gtk::TextView>(&root, "job-input").buffer().set_text("Answer with a small synthetic string.");
     widget::<gtk::Button>(&root, "submit-job").emit_clicked();
     wait_for(|| notice.text().contains("Task queued"));
     let tasks = Queue::open(&store, false).unwrap().list(false).unwrap();
@@ -191,25 +210,26 @@ fn desktop_commits_real_operator_actions() {
     }
 
     widget::<gtk::ToggleButton>(&root, "nav-2").set_active(true);
-    wait_for(|| {
-        records
-            .row_at_index(0)
-            .is_some_and(|row| row.widget_name() == approval.to_string())
-    });
+    wait_for(|| records.row_at_index(0).is_some_and(|row| row.widget_name() == approval.to_string()));
     records.select_row(records.row_at_index(0).as_ref());
     wait_for(|| edit_text(&detail).contains("/usr/bin/cat"));
     widget::<gtk::Entry>(&root, "reason").set_text("Tested exact sandbox command");
     widget::<gtk::Button>(&root, "allow-command").emit_clicked();
     wait_for(|| notice.text().contains("One-use approval recorded"));
-    assert_eq!(
-        Approvals::open(&store, false).unwrap().list().unwrap()[0].state,
-        "allowed"
-    );
+    assert_eq!(Approvals::open(&store, false).unwrap().list().unwrap()[0].state, "allowed");
     // A model's proposed rule change waits on the same page: its diff is shown, Allow applies it.
     let rules = project.join("AGENTS.md");
     fs::write(&rules, "- Use 4 spaces.\n").unwrap();
-    let proposal = asscode_mcp::rule_changes::propose(&store, &rules, "AGENTS.md", Some(b"- Use 4 spaces.\n"), b"- Use tabs.\n",
-        &sandbox.path().join("rule-undo"), std::path::Path::new("AGENTS.md")).unwrap();
+    let proposal = asscode_mcp::rule_changes::propose(
+        &store,
+        &rules,
+        "AGENTS.md",
+        Some(b"- Use 4 spaces.\n"),
+        b"- Use tabs.\n",
+        &sandbox.path().join("rule-undo"),
+        std::path::Path::new("AGENTS.md"),
+    )
+    .unwrap();
     let rule_key = format!("rule:{proposal}");
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
     widget::<gtk::ToggleButton>(&root, "nav-2").set_active(true);
@@ -225,7 +245,8 @@ fn desktop_commits_real_operator_actions() {
 
     // Handoffs: the remembered folder is listed; open normal/, pick the brief, then its saved checkpoint.
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
-    let row_named = |name: &str| (0..20).filter_map(|i| records.row_at_index(i)).find(|row| row.widget_name().ends_with(name));
+    let row_named =
+        |name: &str| (0..20).filter_map(|i| records.row_at_index(i)).find(|row| row.widget_name().ends_with(name));
     wait_for(|| row_named("/normal").is_some());
     // Selecting or focusing a folder row (as GTK does by itself after a refill) must not navigate.
     records.select_row(records.row_at_index(0).as_ref());
@@ -251,8 +272,10 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| edit_text(&detail).contains("brief body"));
     let key = asscode_store::handoffs::Handoffs::open(&store, false).unwrap().list().unwrap();
     let key = serde_json::to_value(&key).unwrap()[0]["key"].as_str().unwrap().to_owned();
-    asscode_store::sessions::Store::open(&store, true).unwrap()
-        .capture(&key, asscode_store::sessions::read_export(fs::File::open(&export).unwrap()).unwrap()).unwrap();
+    asscode_store::sessions::Store::open(&store, true)
+        .unwrap()
+        .capture(&key, asscode_store::sessions::read_export(fs::File::open(&export).unwrap()).unwrap())
+        .unwrap();
     widget::<gtk::Button>(&root, "refresh").emit_clicked();
     let checkpoint = widget::<gtk::DropDown>(&root, "checkpoint");
     wait_for(|| checkpoint.model().unwrap().n_items() == 1);
@@ -278,11 +301,7 @@ fn desktop_commits_real_operator_actions() {
     material.set_selected(4);
     assert_eq!(Appearance::load(&store).unwrap().material, 4);
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF") {
-        wait_for(|| {
-            widget::<gtk::Label>(&root, "compositor-state")
-                .text()
-                .contains("Compositor backdrop enabled")
-        });
+        wait_for(|| widget::<gtk::Label>(&root, "compositor-state").text().contains("Compositor backdrop enabled"));
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);
@@ -325,7 +344,8 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
     assert!(!asscode_store::settings::load(&store).network);
     // Chat: an earlier chat opens from the list into a tab and shows its conversation; a new chat needs a provider.
-    let earlier = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let earlier =
+        asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
     let earlier_dir = store.join("chats").join(&earlier.id).join("turns/1");
     asscode_core::chat::send(&store, &earlier.id, "Earlier question about wombats").unwrap();
     asscode_core::chat::note(&store, &earlier.id, "Stopped by you.").unwrap();
@@ -334,27 +354,42 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| open_chat.model().is_some_and(|model| model.n_items() == 2));
     open_chat.set_selected(1);
     let chat_view = widget::<gtk::TextView>(&root, "chat-view");
-    let shown = || { let buffer = chat_view.buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    let shown = || {
+        let buffer = chat_view.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
+    };
     wait_for(|| shown().contains("Earlier question about wombats") && shown().contains("Stopped by you."));
     assert!(widget::<gtk::Label>(&root, "chat-about").text().contains("Claude · haiku · no tools"));
     wait_for(|| widget::<gtk::Button>(&root, "chat-evidence").is_visible());
     assert_eq!(asscode_core::chat::open_tabs(&store), vec![earlier.id.clone()]);
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
-    assert!(widget::<gtk::CheckButton>(&root, "chat-tools").is_active(), "a new chat has tools on when a policy is open");
+    assert!(
+        widget::<gtk::CheckButton>(&root, "chat-tools").is_active(),
+        "a new chat has tools on when a policy is open"
+    );
     let input = widget::<gtk::TextView>(&root, "chat-input");
     input.buffer().set_text("hello");
     widget::<gtk::Button>(&root, "chat-send").emit_clicked();
     wait_for(|| notice.text().contains("Choose who to talk to"));
-    wait_for(|| shown().is_empty() && widget::<gtk::Label>(&root, "page-summary").text().contains("Each tab is one conversation"));
+    wait_for(|| {
+        shown().is_empty()
+            && widget::<gtk::Label>(&root, "page-summary").text().contains("Each tab is one conversation")
+    });
     let chat_provider = widget::<gtk::DropDown>(&root, "chat-provider");
     // Named models: Claude offers Fable and Opus by name.
-    let claude_index = (1..chat_provider.model().unwrap().n_items())
-        .find(|index| chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "Claude");
+    let claude_index = (1..chat_provider.model().unwrap().n_items()).find(|index| {
+        chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "Claude"
+    });
     if let Some(index) = claude_index {
         chat_provider.set_selected(index);
         let models = widget::<gtk::DropDown>(&root, "chat-model").model().unwrap();
-        let names: Vec<String> = (0..models.n_items()).map(|index| models.item(index).and_downcast::<gtk::StringObject>().unwrap().string().to_string()).collect();
-        assert!(names.iter().any(|name| name.starts_with("Fable")) && names.iter().any(|name| name.starts_with("Opus")), "{names:?}");
+        let names: Vec<String> = (0..models.n_items())
+            .map(|index| models.item(index).and_downcast::<gtk::StringObject>().unwrap().string().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.starts_with("Fable")) && names.iter().any(|name| name.starts_with("Opus")),
+            "{names:?}"
+        );
         chat_provider.set_selected(0);
     }
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CHAT") {
@@ -366,18 +401,33 @@ fn desktop_commits_real_operator_actions() {
     // A real message through the window, only when asked (it uses the Claude plan).
     if std::env::var_os("ASSCODE_DESKTOP_LIVE_CHAT").is_some() {
         // The desktop binary `cargo build` made, found from this test binary's location.
-        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
+        let exe = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("debug/asscode-desktop"))
             .chain(std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("asscode-desktop")))
             .find(|path| path.is_file() && path != &std::env::current_exe().unwrap())
             .expect("run `cargo build` first so the desktop binary exists");
         unsafe { std::env::set_var("ASSCODE_CHAT_WORKER", &exe) };
         let claude = (1..chat_provider.model().unwrap().n_items())
-            .find(|index| chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == "Claude")
+            .find(|index| {
+                chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string()
+                    == "Claude"
+            })
             .expect("Claude available");
         chat_provider.set_selected(claude);
         let chat_model = widget::<gtk::DropDown>(&root, "chat-model");
         let haiku = (0..chat_model.model().unwrap().n_items())
-            .find(|index| chat_model.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string().starts_with("Haiku"))
+            .find(|index| {
+                chat_model
+                    .model()
+                    .unwrap()
+                    .item(*index)
+                    .and_downcast::<gtk::StringObject>()
+                    .unwrap()
+                    .string()
+                    .starts_with("Haiku")
+            })
             .expect("haiku model");
         chat_model.set_selected(haiku);
         input.buffer().set_text("Remember the code word KESTREL-93. Reply only OK.");
@@ -385,7 +435,10 @@ fn desktop_commits_real_operator_actions() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let answered = |count: usize| {
             let chats = asscode_core::chat::list(&store);
-            chats.iter().find(|chat| chat.id != earlier.id).is_some_and(|chat| asscode_core::chat::messages(&store, &chat.id).len() >= count)
+            chats
+                .iter()
+                .find(|chat| chat.id != earlier.id)
+                .is_some_and(|chat| asscode_core::chat::messages(&store, &chat.id).len() >= count)
                 && widget::<gtk::Button>(&root, "chat-send").is_sensitive()
         };
         while !answered(2) && std::time::Instant::now() < deadline {
@@ -420,7 +473,11 @@ fn desktop_commits_real_operator_actions() {
     let web_question = gtk::Window::list_toplevels()
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-        .find(|candidate| candidate != &window.clone().downcast::<gtk::Window>().unwrap() && candidate.is_visible() && candidate.widget_name() != "question-window")
+        .find(|candidate| {
+            candidate != &window.clone().downcast::<gtk::Window>().unwrap()
+                && candidate.is_visible()
+                && candidate.widget_name() != "question-window"
+        })
         .expect("the web question");
     web_question.close();
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
@@ -437,7 +494,10 @@ fn desktop_commits_real_operator_actions() {
     fs::write(config_home.join("asscode/AGENTS.md"), "Written outside the app.").unwrap();
     widget::<gtk::ToggleButton>(&root, "nav-0").set_active(true);
     widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
-    wait_for(|| { let buffer = widget::<gtk::TextView>(&root, "global-instructions").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == "Written outside the app." });
+    wait_for(|| {
+        let buffer = widget::<gtk::TextView>(&root, "global-instructions").buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == "Written outside the app."
+    });
     widget::<gtk::TextView>(&root, "global-instructions").buffer().set_text("Answer briefly.");
     widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
     assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");
@@ -456,13 +516,30 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::ToggleButton>(&root, "nav-9").set_active(true);
     let memory_pick = widget::<gtk::DropDown>(&root, "memory-workspace");
     wait_for(|| memory_pick.model().is_some_and(|model| model.n_items() == 2));
-    let game = (0..2).find(|index| memory_pick.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string() == workspace.display().to_string()).unwrap();
+    let game = (0..2)
+        .find(|index| {
+            memory_pick.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string()
+                == workspace.display().to_string()
+        })
+        .unwrap();
     memory_pick.set_selected(game);
     wait_for(|| widget::<gtk::Entry>(&root, "memory-note").text() == "Build with make");
     widget::<gtk::Entry>(&root, "memory-new").set_text("Ship on Fridays");
     widget::<gtk::Button>(&root, "memory-add").emit_clicked();
-    let notes = || asscode_store::memory::load(&store, &workspace).notes.iter().map(|note| (note.text.clone(), note.source.clone())).collect::<Vec<_>>();
-    assert_eq!(notes(), vec![("Build with make".to_string(), "model".to_string()), ("Ship on Fridays".to_string(), "owner".to_string())]);
+    let notes = || {
+        asscode_store::memory::load(&store, &workspace)
+            .notes
+            .iter()
+            .map(|note| (note.text.clone(), note.source.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        notes(),
+        vec![
+            ("Build with make".to_string(), "model".to_string()),
+            ("Ship on Fridays".to_string(), "owner".to_string())
+        ]
+    );
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_MEMORY") {
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
@@ -471,12 +548,17 @@ fn desktop_commits_real_operator_actions() {
     }
     // A model's question: the window shows it; picking an option and Answer hands that answer back.
     let options = vec![
-        asscode_store::questions::Choice { label: "Slots (Recommended)".into(), description: "Three manual save slots".into() },
+        asscode_store::questions::Choice {
+            label: "Slots (Recommended)".into(),
+            description: "Three manual save slots".into(),
+        },
         asscode_store::questions::Choice { label: "Autosave".into(), description: "Every five minutes".into() },
     ];
     let id = asscode_store::questions::ask(&store, "How should saving work?", options, false, &earlier_dir).unwrap();
     let question_window = || {
-        gtk::Window::list_toplevels().into_iter().filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
             .find(|candidate| candidate.widget_name() == "question-window" && candidate.is_visible())
     };
     wait_for(|| question_window().is_some());
@@ -490,8 +572,12 @@ fn desktop_commits_real_operator_actions() {
         next = node.first_child().or_else(|| {
             let mut climb = Some(node.clone());
             while let Some(up) = climb {
-                if up == asked { return None; }
-                if let Some(sibling) = up.next_sibling() { return Some(sibling); }
+                if up == asked {
+                    return None;
+                }
+                if let Some(sibling) = up.next_sibling() {
+                    return Some(sibling);
+                }
                 climb = up.parent();
             }
             None
@@ -531,8 +617,16 @@ fn desktop_commits_real_operator_actions() {
     });
     let read_only = widget::<gtk::CheckButton>(&root, &format!("folder-read-only-{last}"));
     read_only.set_active(true);
-    wait_for(|| crate::folders::list(&places).unwrap().iter().any(|folder| folder.read_only && folder.path == notes.canonicalize().unwrap()));
-    assert!(!widget::<gtk::ToggleButton>(&root, "nav-9").is_active() && widget::<gtk::ToggleButton>(&root, "nav-3").is_active());
+    wait_for(|| {
+        crate::folders::list(&places)
+            .unwrap()
+            .iter()
+            .any(|folder| folder.read_only && folder.path == notes.canonicalize().unwrap())
+    });
+    assert!(
+        !widget::<gtk::ToggleButton>(&root, "nav-9").is_active()
+            && widget::<gtk::ToggleButton>(&root, "nav-3").is_active()
+    );
     wait_for(|| widget::<gtk::Label>(&root, "page-summary").text().starts_with("The folders models may work in"));
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_FOLDERS") {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
@@ -540,35 +634,56 @@ fn desktop_commits_real_operator_actions() {
         wait_for(|| capture_view(&app_window, &app_window, &path).is_ok());
     }
     let (profile, _) = asscode_policy::profile::Profile::load(&places.policy).unwrap();
-    assert!(profile.folders.contains(&games.canonicalize().unwrap()) && profile.protected.contains(&notes.canonicalize().unwrap()));
+    assert!(
+        profile.folders.contains(&games.canonicalize().unwrap())
+            && profile.protected.contains(&notes.canonicalize().unwrap())
+    );
     widget::<gtk::Button>(&root, &format!("folder-remove-{last}")).emit_clicked();
     wait_for(|| crate::folders::list(&places).unwrap().len() == before + 1);
     wait_for(|| widget::<gtk::Label>(&root, "notice").text().contains("Removed"));
     // The rest of the app uses the managed policy (the policy it had moved over on start).
-    let settings: serde_json::Value = serde_json::from_slice(&fs::read(store.join("desktop-settings.json")).unwrap()).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.join("desktop-settings.json")).unwrap()).unwrap();
     assert_eq!(settings["policy"].as_str(), places.policy.to_str());
     // A click on a notification: the supervisor leaves a request in the store; the window goes there by itself.
     widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
     fs::write(store.join("open-request.json"), r#"{"page":2}"#).unwrap();
     wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-2").is_active() && !store.join("open-request.json").exists());
-    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": earlier.id})).unwrap()).unwrap();
+    fs::write(
+        store.join("open-request.json"),
+        serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": earlier.id})).unwrap(),
+    )
+    .unwrap();
     wait_for(|| {
         let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer();
         widget::<gtk::ToggleButton>(&root, "nav-8").is_active()
             && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("Earlier question about wombats")
     });
     // Tool calls: collapsed rows with an arrow, in place between the model's words, during and after the answer.
-    let tooled = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let tooled =
+        asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
     let turn = asscode_core::chat::send(&store, &tooled.id, "Check the build").unwrap();
     let turn_dir = store.join("chats").join(&tooled.id).join("turns").join(turn.to_string());
     fs::write(turn_dir.join("stream.txt"), "Let me look at the build first.\n[tool: bash {\"command\":\"cargo build 2>&1 | tail -3\"}]\nIt builds. Now the notes:\n[tool: read_file {\"path\":\".env\"}]\nThe build is fine; the .env file is hidden from me.").unwrap();
     fs::write(turn_dir.join("tools.jsonl"), "{\"tool\":\"bash\",\"args\":{\"command\":\"cargo build 2>&1 | tail -3\"},\"verdict\":\"ok\",\"detail\":\"exit status 0\"}\n{\"tool\":\"read_file\",\"args\":{\"path\":\".env\"},\"verdict\":\"refused\",\"detail\":\"no such file or folder in the workspace\"}\n").unwrap();
     let messages = store.join("chats").join(&tooled.id).join("messages.jsonl");
     let mut log = fs::read_to_string(&messages).unwrap();
-    log.push_str(&serde_json::to_string(&asscode_core::chat::Message { role: "model".into(), text: "The build is fine; the .env file is hidden from me.".into(), time: 1797070002, turn: Some(turn) }).unwrap());
+    log.push_str(
+        &serde_json::to_string(&asscode_core::chat::Message {
+            role: "model".into(),
+            text: "The build is fine; the .env file is hidden from me.".into(),
+            time: 1797070002,
+            turn: Some(turn),
+        })
+        .unwrap(),
+    );
     log.push('\n');
     fs::write(&messages, log).unwrap();
-    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": tooled.id})).unwrap()).unwrap();
+    fs::write(
+        store.join("open-request.json"),
+        serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": tooled.id})).unwrap(),
+    )
+    .unwrap();
     let expanders = || {
         let mut found = Vec::new();
         let mut pending = vec![widget::<gtk::TextView>(&root, "chat-view").upcast::<gtk::Widget>()];
@@ -586,7 +701,10 @@ fn desktop_commits_real_operator_actions() {
         found
     };
     wait_for(|| expanders().len() == 2);
-    let shown_text = { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    let shown_text = {
+        let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
+    };
     let titles: Vec<String> = expanders().iter().map(|expander| expander.label().unwrap().to_string()).collect();
     assert_eq!(titles, vec!["bash  cargo build 2>&1 | tail -3  ✓".to_string(), "read_file  .env  ✗".to_string()]);
     assert!(expanders().iter().all(|expander| !expander.is_expanded()), "tool calls start collapsed");
@@ -598,34 +716,60 @@ fn desktop_commits_real_operator_actions() {
     // Opened stays open when the view is rebuilt (a new message arrives).
     expanders()[0].set_expanded(true);
     asscode_core::chat::note(&store, &tooled.id, "A later note.").unwrap();
-    wait_for(|| { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("A later note.") });
+    wait_for(|| {
+        let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("A later note.")
+    });
     wait_for(|| expanders().len() == 2 && expanders()[0].is_expanded() && !expanders()[1].is_expanded());
     // While an answer streams, only new output is added: the tool call row stays the same widget (no redraw), its
     // mark changes in place, and the end of the turn redraws nothing either.
-    let live_chat = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
+    let live_chat =
+        asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();
     let live_turn = asscode_core::chat::send(&store, &live_chat.id, "Build it").unwrap();
     let live_dir = store.join("chats").join(&live_chat.id).join("turns").join(live_turn.to_string());
     fs::write(store.join("chats").join(&live_chat.id).join("running"), std::process::id().to_string()).unwrap();
     fs::write(live_dir.join("stream.txt"), "Working on it.\n[tool: bash {\"command\":\"make\"}]\n").unwrap();
-    fs::write(store.join("open-request.json"), serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": live_chat.id})).unwrap()).unwrap();
-    let view_text = || { let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer(); buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() };
+    fs::write(
+        store.join("open-request.json"),
+        serde_json::to_vec(&json!({"page": crate::backend::PAGE_CHAT, "chat": live_chat.id})).unwrap(),
+    )
+    .unwrap();
+    let view_text = || {
+        let buffer = widget::<gtk::TextView>(&root, "chat-view").buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
+    };
     wait_for(|| expanders().len() == 1 && view_text().contains("Working on it."));
     let row = expanders()[0].clone();
     assert_eq!(row.label().unwrap().as_str(), "bash  make  …");
-    fs::write(live_dir.join("tools.jsonl"), "{\"tool\":\"bash\",\"args\":{\"command\":\"make\"},\"verdict\":\"ok\",\"detail\":\"exit status 0\"}\n").unwrap();
-    fs::write(live_dir.join("stream.txt"), "Working on it.\n[tool: bash {\"command\":\"make\"}]\nIt builds. Done.").unwrap();
+    fs::write(
+        live_dir.join("tools.jsonl"),
+        "{\"tool\":\"bash\",\"args\":{\"command\":\"make\"},\"verdict\":\"ok\",\"detail\":\"exit status 0\"}\n",
+    )
+    .unwrap();
+    fs::write(live_dir.join("stream.txt"), "Working on it.\n[tool: bash {\"command\":\"make\"}]\nIt builds. Done.")
+        .unwrap();
     wait_for(|| view_text().contains("It builds. Done.") && row.label().unwrap().as_str() == "bash  make  ✓");
     assert!(expanders().len() == 1 && expanders()[0] == row, "the row was updated in place, not redrawn");
     fs::remove_file(store.join("chats").join(&live_chat.id).join("running")).unwrap();
     let messages = store.join("chats").join(&live_chat.id).join("messages.jsonl");
     let mut log = fs::read_to_string(&messages).unwrap();
-    log.push_str(&serde_json::to_string(&asscode_core::chat::Message { role: "model".into(), text: "It builds. Done.".into(), time: 1797070003, turn: Some(live_turn) }).unwrap());
+    log.push_str(
+        &serde_json::to_string(&asscode_core::chat::Message {
+            role: "model".into(),
+            text: "It builds. Done.".into(),
+            time: 1797070003,
+            turn: Some(live_turn),
+        })
+        .unwrap(),
+    );
     log.push('\n');
     fs::write(&messages, log).unwrap();
     wait_for(|| widget::<gtk::Label>(&root, "chat-hint").text().as_str() == "Ctrl+Enter sends.");
     for _ in 0..4 {
         let context = glib::MainContext::default();
-        while context.pending() { context.iteration(false); }
+        while context.pending() {
+            context.iteration(false);
+        }
         thread::sleep(Duration::from_millis(120));
     }
     assert!(expanders().len() == 1 && expanders()[0] == row, "the end of the turn redrew nothing");
@@ -665,8 +809,12 @@ fn desktop_commits_real_operator_actions() {
 #[test]
 #[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
 fn supervisor_state_reaches_the_window_on_every_page() {
-    let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
-        .find(|path| path.is_file()).expect("cargo build first");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join("debug/asscode-desktop"))
+        .find(|path| path.is_file())
+        .expect("cargo build first");
     let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
     let store = dir.path().join("store");
     fs::create_dir_all(&store).unwrap();
@@ -682,19 +830,27 @@ fn supervisor_state_reaches_the_window_on_every_page() {
     let mut offline_shown = false;
     while Instant::now() < shown && !offline_shown {
         if let Ok(update) = receive.recv_timeout(Duration::from_millis(200)) {
-            offline_shown = update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| !view.online);
+            offline_shown =
+                update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| !view.online);
         }
     }
     assert!(offline_shown);
     thread::sleep(Duration::from_millis(1500));
     while receive.try_recv().is_ok() {}
-    let mut supervisor = std::process::Command::new(&exe).arg("--supervise").arg(&store)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut supervisor = std::process::Command::new(&exe)
+        .arg("--supervise")
+        .arg(&store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let end = Instant::now() + Duration::from_secs(5);
     let mut seen_online = false;
     while Instant::now() < end && !seen_online {
         if let Ok(update) = receive.recv_timeout(Duration::from_millis(200)) {
-            seen_online = update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| view.online);
+            seen_online =
+                update.page == crate::backend::PAGE_CHAT && update.view.as_ref().is_some_and(|view| view.online);
         }
     }
     asscode_core::supervisor::request_stop(&store).unwrap();
@@ -712,8 +868,12 @@ fn supervisor_state_reaches_the_window_on_every_page() {
 #[test]
 #[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
 fn the_last_supervisor_message_is_online() {
-    let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
-        .find(|path| path.is_file()).expect("cargo build first");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join("debug/asscode-desktop"))
+        .find(|path| path.is_file())
+        .expect("cargo build first");
     unsafe { std::env::set_var("ASSCODE_SUPERVISOR_EXE", &exe) };
     let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
     let store = dir.path().join("store");
@@ -738,7 +898,9 @@ fn the_last_supervisor_message_is_online() {
     let _ = finished.recv_timeout(Duration::from_secs(10));
     let _ = worker_thread.join();
     for _ in 0..50 {
-        if !asscode_core::supervisor::online(&store).unwrap_or(false) { break; }
+        if !asscode_core::supervisor::online(&store).unwrap_or(false) {
+            break;
+        }
         let _ = asscode_core::supervisor::request_stop(&store);
         thread::sleep(Duration::from_millis(100));
     }

@@ -49,10 +49,7 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
     ensure!(
         request.program.is_absolute()
             && request.program.starts_with("/usr")
-            && request
-                .program
-                .components()
-                .all(|part| !matches!(part, Component::ParentDir)),
+            && request.program.components().all(|part| !matches!(part, Component::ParentDir)),
         "candidate executable must be an absolute path under /usr"
     );
     ensure!(
@@ -116,10 +113,7 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
         ensure!(seen.insert(name), "duplicate sandbox input");
         let (file, bytes) = snapshot(request.workspace, name, remaining)?;
         remaining -= bytes;
-        command
-            .arg("--ro-bind-data")
-            .arg(file.as_raw_fd().to_string())
-            .arg(Path::new("/workspace").join(name));
+        command.arg("--ro-bind-data").arg(file.as_raw_fd().to_string()).arg(Path::new("/workspace").join(name));
         files.push(file);
     }
     command
@@ -129,10 +123,7 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let fds: Vec<_> = std::iter::once(&filter)
-        .chain(&files)
-        .map(AsRawFd::as_raw_fd)
-        .collect();
+    let fds: Vec<_> = std::iter::once(&filter).chain(&files).map(AsRawFd::as_raw_fd).collect();
     // Forked child: only call async-signal-safe functions here. The parent keeps
     // descriptors CLOEXEC so other concurrently launched jobs never inherit them.
     unsafe {
@@ -165,12 +156,8 @@ pub fn run(request: &Request<'_>) -> Result<Output> {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let (stdout, out_truncated) = out
-        .join()
-        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
-    let (stderr, err_truncated) = err
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    let (stdout, out_truncated) = out.join().map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
+    let (stderr, err_truncated) = err.join().map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
     Ok(Output {
         code: status.code(),
         signal: status.signal(),
@@ -220,56 +207,128 @@ pub struct Overlay<'a> {
 /// torn down with it. The real workspace is never written: every change lands in `upper`.
 pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Result<Output> {
     ensure!(!overlay.layers.is_empty() && overlay.layers.len() <= 64, "between 1 and 64 folders");
-    ensure!(overlay.root.is_absolute() && overlay.root != Path::new("/"), "the folders' place must be an absolute folder");
+    ensure!(
+        overlay.root.is_absolute() && overlay.root != Path::new("/"),
+        "the folders' place must be an absolute folder"
+    );
     for system in ["/usr", "/etc", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sbin"] {
-        ensure!(!overlay.root.starts_with(system) && !Path::new(system).starts_with(overlay.root), "folders cannot live in {system}");
+        ensure!(
+            !overlay.root.starts_with(system) && !Path::new(system).starts_with(overlay.root),
+            "folders cannot live in {system}"
+        );
     }
     for layer in overlay.layers {
         for path in [layer.lower, layer.upper, layer.work] {
             ensure!(path.is_absolute() && path.is_dir(), "overlay folders must exist and be absolute");
         }
         ensure!(layer.at.components().all(|part| matches!(part, Component::Normal(_))), "bad folder location");
-        ensure!(!layer.at.as_os_str().is_empty() || overlay.layers.len() == 1, "only a single folder can be /workspace itself");
+        ensure!(
+            !layer.at.as_os_str().is_empty() || overlay.layers.len() == 1,
+            "only a single folder can be /workspace itself"
+        );
     }
     ensure!(script.len() <= 64 * 1024 && !script.contains('\0'), "command is too long or contains a NUL byte");
-    ensure!((Duration::from_millis(50)..=Duration::from_secs(6 * 3600)).contains(&timeout), "sandbox timeout out of range");
+    ensure!(
+        (Duration::from_millis(50)..=Duration::from_secs(6 * 3600)).contains(&timeout),
+        "sandbox timeout out of range"
+    );
     ensure!(overlay.hidden_dirs.len() + overlay.hidden_files.len() <= 4096, "too many hidden paths");
     let filter = if overlay.network { filter_allowing_network()? } else { filter()? };
     let mut command = Command::new("/usr/bin/bwrap");
-    command
-        .env_clear()
-        .args([
-            "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
-            "--cap-drop", "ALL", "--clearenv",
-            "--ro-bind", "/usr", "/usr",
-            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-            "--symlink", "usr/bin", "/sbin",
-            "--ro-bind-try", "/etc/ssl", "/etc/ssl",
-            "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
-            "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
-            "--proc", "/proc", "--dev", "/dev",
-            "--size", "268435456", "--tmpfs", "/tmp",
-        ]);
+    command.env_clear().args([
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/bin",
+        "/sbin",
+        "--ro-bind-try",
+        "/etc/ssl",
+        "/etc/ssl",
+        "--ro-bind-try",
+        "/etc/ca-certificates",
+        "/etc/ca-certificates",
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        "268435456",
+        "--tmpfs",
+        "/tmp",
+    ]);
     if overlay.network {
         command.args([
             "--share-net",
-            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
-            "--ro-bind-try", "/etc/hosts", "/etc/hosts",
-            "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf",
-            "--ro-bind-try", "/etc/gai.conf", "/etc/gai.conf",
+            "--ro-bind-try",
+            "/etc/resolv.conf",
+            "/etc/resolv.conf",
+            "--ro-bind-try",
+            "/etc/hosts",
+            "/etc/hosts",
+            "--ro-bind-try",
+            "/etc/nsswitch.conf",
+            "/etc/nsswitch.conf",
+            "--ro-bind-try",
+            "/etc/gai.conf",
+            "/etc/gai.conf",
         ]);
     }
     // A sandbox user in /etc/passwd and /etc/group (programs such as Blender look the current user up and crash when
     // it is missing); invented entries, nothing from the real files.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let passwd = memory_file(&format!("root:x:0:0:root:/root:/usr/bin/bash\nuser:x:{uid}:{gid}:AssCode sandbox:/tmp:/usr/bin/bash\n"))?;
+    let passwd = memory_file(&format!(
+        "root:x:0:0:root:/root:/usr/bin/bash\nuser:x:{uid}:{gid}:AssCode sandbox:/tmp:/usr/bin/bash\n"
+    ))?;
     let group = memory_file(&format!("root:x:0:\nuser:x:{gid}:\n"))?;
     command.arg("--ro-bind-data").arg(passwd.as_raw_fd().to_string()).arg("/etc/passwd");
     command.arg("--ro-bind-data").arg(group.as_raw_fd().to_string()).arg("/etc/group");
     // Always: the CPU layout (Blender and other hwloc/OpenMP programs crash without it) and a private runtime folder.
-    command.args(["--ro-bind-try", "/sys/devices/system/cpu", "/sys/devices/system/cpu", "--dir", "/tmp/runtime", "--chmod", "0700", "/tmp/runtime"]);
+    command.args([
+        "--ro-bind-try",
+        "/sys/devices/system/cpu",
+        "/sys/devices/system/cpu",
+        "--dir",
+        "/tmp/runtime",
+        "--chmod",
+        "0700",
+        "/tmp/runtime",
+    ]);
     if overlay.gpu {
-        command.args(["--dev-bind-try", "/dev/dri", "/dev/dri", "--dev-bind-try", "/dev/kfd", "/dev/kfd", "--ro-bind-try", "/sys", "/sys", "--ro-bind-try", "/opt/rocm", "/opt/rocm"]);
+        command.args([
+            "--dev-bind-try",
+            "/dev/dri",
+            "/dev/dri",
+            "--dev-bind-try",
+            "/dev/kfd",
+            "/dev/kfd",
+            "--ro-bind-try",
+            "/sys",
+            "/sys",
+            "--ro-bind-try",
+            "/opt/rocm",
+            "/opt/rocm",
+        ]);
     }
     for path in overlay.read_only {
         ensure!(path.is_absolute(), "read-only paths must be absolute");
@@ -285,10 +344,22 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
                 command.arg("--ro-bind").arg(layer.lower).arg(&at);
             }
             (true, Some(mask)) => {
-                command.arg("--overlay-src").arg(layer.lower).arg("--overlay-src").arg(mask).arg("--ro-overlay").arg(&at);
+                command
+                    .arg("--overlay-src")
+                    .arg(layer.lower)
+                    .arg("--overlay-src")
+                    .arg(mask)
+                    .arg("--ro-overlay")
+                    .arg(&at);
             }
             (false, None) => {
-                command.arg("--overlay-src").arg(layer.lower).arg("--overlay").arg(layer.upper).arg(layer.work).arg(&at);
+                command
+                    .arg("--overlay-src")
+                    .arg(layer.lower)
+                    .arg("--overlay")
+                    .arg(layer.upper)
+                    .arg(layer.work)
+                    .arg(&at);
             }
             (false, Some(mask)) => {
                 command
@@ -304,11 +375,17 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
         }
     }
     for dir in overlay.hidden_dirs {
-        ensure!(dir.is_relative() && dir.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
+        ensure!(
+            dir.is_relative() && dir.components().all(|part| matches!(part, Component::Normal(_))),
+            "bad hidden path"
+        );
         command.arg("--tmpfs").arg(overlay.root.join(dir));
     }
     for file in overlay.hidden_files {
-        ensure!(file.is_relative() && file.components().all(|part| matches!(part, Component::Normal(_))), "bad hidden path");
+        ensure!(
+            file.is_relative() && file.components().all(|part| matches!(part, Component::Normal(_))),
+            "bad hidden path"
+        );
         command.arg("--ro-bind").arg("/dev/null").arg(overlay.root.join(file));
     }
     if let Some(log) = overlay.log_dir {
@@ -319,12 +396,24 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     command.arg("--chdir").arg(overlay.root);
     command
         .args([
-            "--setenv", "HOME", "/tmp",
-            "--setenv", "XDG_RUNTIME_DIR", "/tmp/runtime",
-            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
-            "--setenv", "LANG", "C.UTF-8",
-            "--setenv", "TERM", "dumb",
-            "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            "/tmp/runtime",
+            "--setenv",
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "TERM",
+            "dumb",
+            "--setenv",
+            "GIT_CONFIG_NOSYSTEM",
+            "1",
             "--seccomp",
         ])
         .arg(filter.as_raw_fd().to_string())
@@ -365,7 +454,14 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     };
     let (stdout, out_truncated) = out.join().map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
     let (stderr, err_truncated) = err.join().map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
-    Ok(Output { code: status.code(), signal: status.signal(), timed_out, stdout, stderr, output_truncated: out_truncated || err_truncated })
+    Ok(Output {
+        code: status.code(),
+        signal: status.signal(),
+        timed_out,
+        stdout,
+        stderr,
+        output_truncated: out_truncated || err_truncated,
+    })
 }
 
 fn collect(mut reader: impl Read) -> std::io::Result<(String, bool)> {
@@ -411,10 +507,7 @@ fn snapshot(root: &Path, name: &Path, remaining: u64) -> Result<(File, u64)> {
     );
     let mut contents = Vec::new();
     source.take(remaining + 1).read_to_end(&mut contents)?;
-    ensure!(
-        contents.len() as u64 <= remaining,
-        "sandbox inputs exceed snapshot limit"
-    );
+    ensure!(contents.len() as u64 <= remaining, "sandbox inputs exceed snapshot limit");
     Ok((memfd("asscode-input", &contents)?, contents.len() as u64))
 }
 

@@ -46,15 +46,23 @@ enum Block {
     Name(String),
     Text(String),
     /// A tool call: collapsed by default (an arrow opens it).
-    Tool { key: String, title: String, detail: String },
+    Tool {
+        key: String,
+        title: String,
+        detail: String,
+    },
 }
 
 /// The short line a tool call is shown with: the tool and what it worked on.
 fn tool_title(name: &str, args: &serde_json::Value) -> String {
     let field = |key: &str| args[key].as_str().map(|value| value.lines().next().unwrap_or_default().to_owned());
     let what = match name {
-        "bash" => field("command").map(|command| if args["background"] == true { format!("{command}  (background)") } else { command }),
-        "search_files" => field("pattern").map(|pattern| match field("glob") { Some(glob) => format!("{pattern}  in {glob}"), None => pattern }),
+        "bash" => field("command")
+            .map(|command| if args["background"] == true { format!("{command}  (background)") } else { command }),
+        "search_files" => field("pattern").map(|pattern| match field("glob") {
+            Some(glob) => format!("{pattern}  in {glob}"),
+            None => pattern,
+        }),
         "find_files" => field("glob"),
         "web_search" => field("query"),
         "web_fetch" => field("url"),
@@ -65,7 +73,8 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
         _ => field("path"),
     }
     .unwrap_or_default();
-    let what: String = if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
+    let what: String =
+        if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
     format!("{name}  {what}")
 }
 
@@ -96,7 +105,10 @@ fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<
         let (name, args) = marker.split_once(' ').unwrap_or((marker, "{}"));
         let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
         // The next not yet matched outcome of the same tool.
-        let outcome = outcomes.iter_mut().find(|entry| entry.as_ref().is_some_and(|entry| entry["tool"] == name)).and_then(Option::take);
+        let outcome = outcomes
+            .iter_mut()
+            .find(|entry| entry.as_ref().is_some_and(|entry| entry["tool"] == name))
+            .and_then(Option::take);
         let (mark, result) = match &outcome {
             Some(entry) => {
                 let verdict = entry["verdict"].as_str().unwrap_or_default();
@@ -177,10 +189,14 @@ fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
         blocks.push(Block::Name(name.to_owned()));
         // A model's answer is shown as the turn happened (text and tool calls in order); the saved answer is the end
         // of that stream. Older turns without a stream show the answer alone.
-        let turn = message.turn.filter(|_| message.role == "model").and_then(|turn| turn_blocks(store, &chat.id, turn, false));
+        let turn =
+            message.turn.filter(|_| message.role == "model").and_then(|turn| turn_blocks(store, &chat.id, turn, false));
         match turn {
             Some(turn) => {
-                let streamed: String = turn.iter().filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None }).collect();
+                let streamed: String = turn
+                    .iter()
+                    .filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None })
+                    .collect();
                 let answer = message.text.trim();
                 let start: String = answer.chars().take(200).collect();
                 blocks.extend(turn);
@@ -194,7 +210,10 @@ fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
     // The answer being written looks exactly as it will when finished (the "answering" note is next to Send), so
     // nothing is redrawn when the turn ends.
     if chat::running(store, &chat.id).is_some() {
-        let live = chat::turns(store, &chat.id).pop().and_then(|(number, _)| turn_blocks(store, &chat.id, number, true)).unwrap_or_default();
+        let live = chat::turns(store, &chat.id)
+            .pop()
+            .and_then(|(number, _)| turn_blocks(store, &chat.id, number, true))
+            .unwrap_or_default();
         if !live.is_empty() {
             blocks.push(Block::Name(model.to_owned()));
             blocks.extend(live);
@@ -290,7 +309,9 @@ fn update_blocks(view: &gtk::TextView, blocks: &[Block], state: &Rc<RefCell<Stat
                 }
             }
             // The last text grew: only its new end is added.
-            (Block::Text(was_text), Block::Text(text)) if index == old.len() - 1 && text.starts_with(was_text.trim_end()) => {
+            (Block::Text(was_text), Block::Text(text))
+                if index == old.len() - 1 && text.starts_with(was_text.trim_end()) =>
+            {
                 let mut at = buffer.end_iter();
                 at.backward_char(); // before the closing newline
                 buffer.insert(&mut at, &text.trim_end()[was_text.trim_end().len()..]);
@@ -389,9 +410,16 @@ pub fn build(
     transcript.add_css_class("material-card");
     inner.append(&transcript);
 
-    let input = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).left_margin(8).right_margin(8).top_margin(6).bottom_margin(6).build();
+    let input = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .left_margin(8)
+        .right_margin(8)
+        .top_margin(6)
+        .bottom_margin(6)
+        .build();
     input.set_widget_name("chat-input");
-    let input_scroll = gtk::ScrolledWindow::builder().child(&input).min_content_height(70).max_content_height(180).build();
+    let input_scroll =
+        gtk::ScrolledWindow::builder().child(&input).min_content_height(70).max_content_height(180).build();
     input_scroll.set_propagate_natural_height(true);
     input_scroll.add_css_class("material-card");
     inner.append(&input_scroll);
@@ -406,7 +434,9 @@ pub fn build(
     changes.set_widget_name("chat-changes");
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("chat-evidence");
-    evidence.set_tooltip_text(Some("The whole chat with every tool call and file change as one HTML page, opened in your browser"));
+    evidence.set_tooltip_text(Some(
+        "The whole chat with every tool call and file change as one HTML page, opened in your browser",
+    ));
     let videos = gtk::Button::with_label("Open videos");
     videos.set_widget_name("chat-videos");
     videos.set_tooltip_text(Some("Play the videos this chat made in your system video player"));
@@ -416,7 +446,15 @@ pub fn build(
     let hint = label("Ctrl+Enter sends.", "muted");
     hint.set_widget_name("chat-hint");
     hint.set_hexpand(true);
-    for widget in [send.upcast_ref::<gtk::Widget>(), stop.upcast_ref(), changes.upcast_ref(), evidence.upcast_ref(), videos.upcast_ref(), undo.upcast_ref(), hint.upcast_ref()] {
+    for widget in [
+        send.upcast_ref::<gtk::Widget>(),
+        stop.upcast_ref(),
+        changes.upcast_ref(),
+        evidence.upcast_ref(),
+        videos.upcast_ref(),
+        undo.upcast_ref(),
+        hint.upcast_ref(),
+    ] {
         actions.append(widget);
     }
     inner.append(&actions);
@@ -501,14 +539,21 @@ pub fn build(
                 let state = state.borrow();
                 (state.tabs.clone(), state.active.clone())
             };
-            let ids: Vec<String> = tabs.iter().filter_map(|tab| if let Tab::Chat(id) = tab { Some(id.clone()) } else { None }).collect();
+            let ids: Vec<String> =
+                tabs.iter().filter_map(|tab| if let Tab::Chat(id) = tab { Some(id.clone()) } else { None }).collect();
             let _ = chat::save_tabs(&store, &ids);
             for tab in &tabs {
                 let title = match tab {
                     Tab::Draft => "New chat".to_owned(),
-                    Tab::Chat(id) => chat::load(&store, id).map(|chat| chat.title).unwrap_or_else(|_| "Missing chat".into()),
+                    Tab::Chat(id) => {
+                        chat::load(&store, id).map(|chat| chat.title).unwrap_or_else(|_| "Missing chat".into())
+                    }
                 };
-                let short: String = if title.chars().count() > 28 { format!("{}…", title.chars().take(27).collect::<String>()) } else { title.clone() };
+                let short: String = if title.chars().count() > 28 {
+                    format!("{}…", title.chars().take(27).collect::<String>())
+                } else {
+                    title.clone()
+                };
                 let button = gtk::ToggleButton::with_label(&short);
                 button.set_tooltip_text(Some(&title));
                 button.set_active(active.as_ref() == Some(tab));
@@ -538,7 +583,9 @@ pub fn build(
                         let index = state.tabs.iter().position(|tab| *tab == gone);
                         state.tabs.retain(|tab| *tab != gone);
                         if state.active.as_ref() == Some(&gone) {
-                            let next = index.and_then(|index| state.tabs.get(index.saturating_sub(1)).cloned()).or_else(|| state.tabs.first().cloned());
+                            let next = index
+                                .and_then(|index| state.tabs.get(index.saturating_sub(1)).cloned())
+                                .or_else(|| state.tabs.first().cloned());
                             state.active = next;
                         }
                         state.shown = None;
@@ -550,7 +597,11 @@ pub fn build(
             }
             let chats = chat::list(&store);
             let mut items = vec!["Open chat…".to_owned()];
-            items.extend(chats.iter().map(|chat| format!("{} — {} · {}", chat.title, provider_name(chat.provider), date(chat.updated))));
+            items.extend(
+                chats
+                    .iter()
+                    .map(|chat| format!("{} — {} · {}", chat.title, provider_name(chat.provider), date(chat.updated))),
+            );
             let items: Vec<&str> = items.iter().map(String::as_str).collect();
             past.splice(0, past.n_items(), &items);
             open_chat.set_selected(0);
@@ -684,7 +735,9 @@ pub fn build(
                 Some(Tab::Chat(id)) => id,
                 Some(Tab::Draft) => {
                     let providers = providers.borrow();
-                    let Some(status) = provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize)) else {
+                    let Some(status) =
+                        provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize))
+                    else {
                         notice.set_text("Choose who to talk to first.");
                         provider_pick.emit_by_name::<()>("activate", &[]);
                         return;
@@ -757,7 +810,9 @@ pub fn build(
     let keys = gtk::EventControllerKey::new();
     let sending = Rc::clone(&do_send);
     keys.connect_key_pressed(move |_, key, _, modifiers| {
-        if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+        if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+        {
             sending();
             return glib::Propagation::Stop;
         }
@@ -834,7 +889,9 @@ pub fn build(
         let notice = notice.clone();
         evidence.connect_clicked(move |_| {
             let Some(id) = active_chat() else { return };
-            notice.set_text(&match asscode_core::evidence::chat_page(&store, &id).and_then(|page| crate::ui::open_in_browser(&page)) {
+            notice.set_text(&match asscode_core::evidence::chat_page(&store, &id)
+                .and_then(|page| crate::ui::open_in_browser(&page))
+            {
                 Ok(text) => text,
                 Err(error) => format!("{error:#}"),
             });
@@ -895,7 +952,9 @@ pub fn build(
             evidence.set_visible(chat.is_some());
             // Counted only when the conversation changes (not on every refresh).
             if state.borrow().shown.is_none() || std::mem::take(&mut state.borrow_mut().recount_videos) {
-                videos.set_visible(chat.as_ref().is_some_and(|chat| !asscode_core::evidence::videos(&store, &chat.id).is_empty()));
+                videos.set_visible(
+                    chat.as_ref().is_some_and(|chat| !asscode_core::evidence::videos(&store, &chat.id).is_empty()),
+                );
             }
             hint.set_text(if busy { "Answering… (Stop ends it)" } else { "Ctrl+Enter sends." });
             undo.set_label(&format!("Undo file changes ({undoable})"));

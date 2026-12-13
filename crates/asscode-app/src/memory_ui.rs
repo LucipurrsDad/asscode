@@ -33,7 +33,9 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for set in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
+    for set in
+        [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end]
+    {
         set(&inner, 12);
     }
     inner.set_vexpand(true);
@@ -54,7 +56,8 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
     inner.append(&row);
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     list.set_widget_name("memory-notes");
-    let scroll = gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let scroll =
+        gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     scroll.add_css_class("material-card");
     inner.append(&scroll);
     let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -85,7 +88,10 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
                 list.remove(&child);
             }
             let Some(workspace) = current() else {
-                list.append(&label("No notes yet. Notes appear here once a model with tools saves one, or when you add one.", "muted"));
+                list.append(&label(
+                    "No notes yet. Notes appear here once a model with tools saves one, or when you add one.",
+                    "muted",
+                ));
                 return;
             };
             let notes = memory::load(&store, &workspace).notes;
@@ -112,8 +118,14 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
                 line.append(&buttons);
                 list.append(&line);
                 for (button, removing) in [(save, false), (delete, true)] {
-                    let (store, workspace, id, edit, notice, again) =
-                        (store.clone(), workspace.clone(), note.id.clone(), edit.clone(), notice.clone(), Rc::clone(&again));
+                    let (store, workspace, id, edit, notice, again) = (
+                        store.clone(),
+                        workspace.clone(),
+                        note.id.clone(),
+                        edit.clone(),
+                        notice.clone(),
+                        Rc::clone(&again),
+                    );
                     button.connect_clicked(move |_| {
                         let result = if removing {
                             memory::remove(&store, &workspace, &id).map(|()| "Note deleted.")
@@ -141,8 +153,11 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
         let show_notes = Rc::clone(&show_notes);
         Rc::new(move || {
             let previous = shown.borrow().get(pick.selected() as usize).cloned();
-            let mut paths: Vec<PathBuf> = memory::workspaces(&store).into_iter().map(|memory| memory.workspace).collect();
-            let open = policy().and_then(|path| asscode_policy::profile::Profile::load(&path).ok()).map(|(profile, _)| profile.workspace);
+            let mut paths: Vec<PathBuf> =
+                memory::workspaces(&store).into_iter().map(|memory| memory.workspace).collect();
+            let open = policy()
+                .and_then(|path| asscode_policy::profile::Profile::load(&path).ok())
+                .map(|(profile, _)| profile.workspace);
             if let Some(open) = &open
                 && !paths.contains(open)
             {

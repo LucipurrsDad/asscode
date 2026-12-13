@@ -54,7 +54,15 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Record a proposed rule change; returns its id. `before` is the file's current contents (None: a new file).
-pub fn propose(store: &Path, path: &Path, shown: &str, before: Option<&[u8]>, after: &[u8], undo: &Path, undo_relative: &Path) -> Result<String> {
+pub fn propose(
+    store: &Path,
+    path: &Path,
+    shown: &str,
+    before: Option<&[u8]>,
+    after: &[u8],
+    undo: &Path,
+    undo_relative: &Path,
+) -> Result<String> {
     ensure!(path.is_absolute(), "the rule file must be an absolute path");
     let after = std::str::from_utf8(after).context("rule files are text: the new contents are not UTF-8")?;
     let before_text = before.map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default();
@@ -82,7 +90,9 @@ pub fn pending(store: &Path) -> Vec<Proposal> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".done.json")))
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".done.json"))
+        })
         .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
         .collect();
     found.sort_by_key(|proposal| (proposal.time, proposal.id.clone()));
@@ -100,10 +110,17 @@ pub fn outcome(store: &Path, id: &str) -> Option<Outcome> {
 pub fn decide(store: &Path, id: &str, allow: bool) -> Result<Outcome> {
     ensure!(valid_id(id), "no such rule change");
     let path = dir(store).join(format!("{id}.json"));
-    let proposal: Proposal = serde_json::from_slice(&fs::read(&path).context("that rule change is no longer waiting")?)?;
+    let proposal: Proposal =
+        serde_json::from_slice(&fs::read(&path).context("that rule change is no longer waiting")?)?;
     let outcome = if allow {
         match apply(&proposal) {
-            Ok(()) => Outcome { applied: true, note: format!("{} changed as proposed (it can be undone with the job's or chat's changes)", proposal.shown) },
+            Ok(()) => Outcome {
+                applied: true,
+                note: format!(
+                    "{} changed as proposed (it can be undone with the job's or chat's changes)",
+                    proposal.shown
+                ),
+            },
             Err(error) => Outcome { applied: false, note: format!("not applied: {error:#}") },
         }
     } else {
@@ -129,12 +146,18 @@ fn apply(proposal: &Proposal) -> Result<()> {
     if before.as_ref().map(|(bytes, _)| changes::sha(bytes)) != proposal.before_sha {
         bail!("the file changed after the model proposed this, so it was not overwritten");
     }
-    changes::record(&proposal.undo, &proposal.undo_relative, before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)), proposal.after.as_bytes())
-        .context("could not save an undo checkpoint, so nothing was written")?;
+    changes::record(
+        &proposal.undo,
+        &proposal.undo_relative,
+        before.as_ref().map(|(bytes, mode)| (bytes.as_slice(), *mode)),
+        proposal.after.as_bytes(),
+    )
+    .context("could not save an undo checkpoint, so nothing was written")?;
     let mode = before.as_ref().map_or(0o644, |(_, mode)| mode & 0o777);
     let temporary = parent.join(format!(".asscode-rule-{}", std::process::id()));
     let _ = fs::remove_file(&temporary);
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&temporary)?;
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&temporary)?;
     file.write_all(proposal.after.as_bytes())?;
     file.sync_all()?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
@@ -154,19 +177,44 @@ mod tests {
         let rules = project.join("AGENTS.md");
         fs::write(&rules, "- Use 4 spaces.\n").unwrap();
         let before = fs::read(&rules).unwrap();
-        let id = propose(&store, &rules, "AGENTS.md", Some(&before), b"- Use tabs.\n", &undo, Path::new("AGENTS.md")).unwrap();
+        let id = propose(&store, &rules, "AGENTS.md", Some(&before), b"- Use tabs.\n", &undo, Path::new("AGENTS.md"))
+            .unwrap();
         assert_eq!(pending(&store).len(), 1);
-        assert!(pending(&store)[0].diff.contains("-- Use 4 spaces.") && pending(&store)[0].diff.contains("+- Use tabs."));
-        assert_eq!(fs::read_to_string(&rules).unwrap(), "- Use 4 spaces.\n", "nothing changes before the owner decides");
+        assert!(
+            pending(&store)[0].diff.contains("-- Use 4 spaces.") && pending(&store)[0].diff.contains("+- Use tabs.")
+        );
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            "- Use 4 spaces.\n",
+            "nothing changes before the owner decides"
+        );
         assert!(decide(&store, &id, true).unwrap().applied);
         assert_eq!(fs::read_to_string(&rules).unwrap(), "- Use tabs.\n");
         assert!(pending(&store).is_empty() && outcome(&store, &id).unwrap().applied);
         assert_eq!(changes::list(&undo).unwrap().len(), 1, "the applied change can be undone");
         assert!(decide(&store, &id, true).is_err(), "decided once");
-        let denied = propose(&store, &rules, "AGENTS.md", Some(b"- Use tabs.\n"), b"- Anything goes.\n", &undo, Path::new("AGENTS.md")).unwrap();
+        let denied = propose(
+            &store,
+            &rules,
+            "AGENTS.md",
+            Some(b"- Use tabs.\n"),
+            b"- Anything goes.\n",
+            &undo,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap();
         assert!(!decide(&store, &denied, false).unwrap().applied);
         assert_eq!(fs::read_to_string(&rules).unwrap(), "- Use tabs.\n");
-        let stale = propose(&store, &rules, "AGENTS.md", Some(b"- Use tabs.\n"), b"- Something.\n", &undo, Path::new("AGENTS.md")).unwrap();
+        let stale = propose(
+            &store,
+            &rules,
+            "AGENTS.md",
+            Some(b"- Use tabs.\n"),
+            b"- Something.\n",
+            &undo,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap();
         fs::write(&rules, "- The owner's own edit.\n").unwrap();
         let result = decide(&store, &stale, true).unwrap();
         assert!(!result.applied && result.note.contains("changed after"), "{result:?}");

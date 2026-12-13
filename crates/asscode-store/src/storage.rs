@@ -28,12 +28,7 @@ pub fn database(directory: &Path, name: &str, create: bool) -> Result<Connection
     private_dir(directory, create)?;
     let path = directory.join(name);
     let mode = if create {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error).context("cannot create database"),

@@ -38,9 +38,7 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for Capabilities {
         _: &QueueHandle<Self>,
     ) {
         if let manager::Event::Capabilities { flags } = event {
-            state.blur = flags
-                .into_result()
-                .is_ok_and(|flags| flags.contains(manager::Capability::Blur));
+            state.blur = flags.into_result().is_ok_and(|flags| flags.contains(manager::Capability::Blur));
         }
     }
 }

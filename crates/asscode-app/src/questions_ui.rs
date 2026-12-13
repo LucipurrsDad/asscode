@@ -33,7 +33,13 @@ fn origin_name(store: &Path, origin: &Path) -> String {
     "A model".into()
 }
 
-fn show(store: &Path, parent: &gtk::ApplicationWindow, question: &Question, open: Rc<RefCell<Option<(String, gtk::Window)>>>, pause: Rc<std::cell::Cell<u32>>) {
+fn show(
+    store: &Path,
+    parent: &gtk::ApplicationWindow,
+    question: &Question,
+    open: Rc<RefCell<Option<(String, gtk::Window)>>>,
+    pause: Rc<std::cell::Cell<u32>>,
+) {
     let window = gtk::Window::builder()
         .title("A model needs your decision")
         .transient_for(parent)
@@ -43,7 +49,12 @@ fn show(store: &Path, parent: &gtk::ApplicationWindow, question: &Question, open
     window.add_css_class("asscode");
     window.set_widget_name("question-window");
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for side in [gtk::Widget::set_margin_top, gtk::Widget::set_margin_bottom, gtk::Widget::set_margin_start, gtk::Widget::set_margin_end] {
+    for side in [
+        gtk::Widget::set_margin_top,
+        gtk::Widget::set_margin_bottom,
+        gtk::Widget::set_margin_start,
+        gtk::Widget::set_margin_end,
+    ] {
         side(body.upcast_ref(), 16);
     }
     body.add_css_class("material-card");
@@ -69,10 +80,13 @@ fn show(store: &Path, parent: &gtk::ApplicationWindow, question: &Question, open
         }
         buttons.push((button, option.label.clone()));
     }
-    let own = gtk::Entry::builder().placeholder_text("Or type your own answer (optional, also added to a chosen option)").build();
+    let own = gtk::Entry::builder()
+        .placeholder_text("Or type your own answer (optional, also added to a chosen option)")
+        .build();
     own.set_widget_name("question-text");
     body.append(&own);
-    let note = label(if question.multiple { "You can pick several." } else { "Pick one, or type your own answer." }, "muted");
+    let note =
+        label(if question.multiple { "You can pick several." } else { "Pick one, or type your own answer." }, "muted");
     body.append(&note);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::End);
@@ -106,7 +120,8 @@ fn show(store: &Path, parent: &gtk::ApplicationWindow, question: &Question, open
     {
         let own = own.clone();
         send.connect_clicked(move |_| {
-            let chosen = buttons.iter().filter(|(button, _)| button.is_active()).map(|(_, label)| label.clone()).collect();
+            let chosen =
+                buttons.iter().filter(|(button, _)| button.is_active()).map(|(_, label)| label.clone()).collect();
             finish(Answer { chosen, text: own.text().to_string(), skipped: false });
         });
     }

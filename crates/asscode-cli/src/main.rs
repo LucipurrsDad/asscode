@@ -133,34 +133,18 @@ fn run() -> Result<()> {
             handoff_command(text(operation)?, Path::new(directory), tail)?
         }
         [resource, operation, manifest, phase] if resource == "policy" && operation == "write" => {
-            policy::replace(
-                Path::new(manifest),
-                text(phase)?.parse()?,
-                io::stdin().lock(),
-            )?
+            policy::replace(Path::new(manifest), text(phase)?.parse()?, io::stdin().lock())?
         }
-        [resource, operation, rule, root @ ..]
-            if resource == "policy" && operation == "verify-evidence" =>
-        {
+        [resource, operation, rule, root @ ..] if resource == "policy" && operation == "verify-evidence" => {
             anyhow::ensure!(root.len() <= 1, "expected at most one evidence directory");
-            policy::verify(
-                serde_json::from_str(text(rule)?)?,
-                io::stdin().lock(),
-                root.first().map(Path::new),
-            )?
+            policy::verify(serde_json::from_str(text(rule)?)?, io::stdin().lock(), root.first().map(Path::new))?
         }
         [resource, operation] if resource == "policy" && operation == "lifecycle" => {
             serde_json::to_value(continuation::decide(io::stdin().lock())?)?
         }
-        [resource, operation, workspace]
-            if resource == "policy" && operation == "validate-cases" =>
-        {
-            let report =
-                asscode_core::validation::python_cases(Path::new(workspace), io::stdin().lock())?;
-            return print_and_exit(
-                &serde_json::to_value(&report)?,
-                i32::from(report.exit_status),
-            );
+        [resource, operation, workspace] if resource == "policy" && operation == "validate-cases" => {
+            let report = asscode_core::validation::python_cases(Path::new(workspace), io::stdin().lock())?;
+            return print_and_exit(&serde_json::to_value(&report)?, i32::from(report.exit_status));
         }
         [resource, operation, profile, store, name, approval @ ..] if resource == "sandbox" => {
             let (profile, fingerprint) = Profile::load(Path::new(profile))?;
@@ -169,27 +153,16 @@ fn run() -> Result<()> {
             let store = Path::new(store);
             match (text(operation)?, approval) {
                 ("propose", []) => {
-                    anyhow::ensure!(
-                        command.requires_approval(),
-                        "command does not require approval"
-                    );
+                    anyhow::ensure!(command.requires_approval(), "command does not require approval");
                     let exact = json!({"program": command.program, "args": command.args});
-                    let id = Approvals::open(store, true)?.add(
-                        &fingerprint,
-                        name,
-                        &exact.to_string(),
-                    )?;
+                    let id = Approvals::open(store, true)?.add(&fingerprint, name, &exact.to_string())?;
                     json!({"id": id, "name": name, "exact_command": exact, "state": "pending"})
                 }
                 ("run", []) if !command.requires_approval() => {
                     return sandbox(&profile, command);
                 }
                 ("run", [id]) if command.requires_approval() => {
-                    Approvals::open(store, true)?.consume(
-                        text(id)?.parse()?,
-                        &fingerprint,
-                        name,
-                    )?;
+                    Approvals::open(store, true)?.consume(text(id)?.parse()?, &fingerprint, name)?;
                     return sandbox(&profile, command);
                 }
                 _ => bail!("command not admitted; request a one-time approval if required"),
@@ -198,9 +171,7 @@ fn run() -> Result<()> {
         [resource, operation, store] if resource == "approvals" && operation == "list" => {
             json!(Approvals::open(Path::new(store), false)?.list()?)
         }
-        [resource, operation, store, id, decision, reason]
-            if resource == "approvals" && operation == "decide" =>
-        {
+        [resource, operation, store, id, decision, reason] if resource == "approvals" && operation == "decide" => {
             let allow = match text(decision)? {
                 "allow" => true,
                 "deny" => false,
@@ -233,10 +204,16 @@ fn qualify(tools_only: bool) -> Result<()> {
             // try again a little later, up to twice, before recording anything.
             let transient = |report: &anyhow::Result<asscode_mcp::qualify::CliReport>| {
                 let text = match report {
-                    Ok(report) => report.checks.iter().filter(|check| !check.passed).map(|check| check.detail.to_ascii_lowercase()).collect::<Vec<_>>().join(" "),
+                    Ok(report) => report
+                        .checks
+                        .iter()
+                        .filter(|check| !check.passed)
+                        .map(|check| check.detail.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     Err(error) => format!("{error:#}").to_ascii_lowercase(),
                 };
-["at capacity", "overloaded", "rate limit", "try again later", "temporarily unavailable", "529", "503"]
+                ["at capacity", "overloaded", "rate limit", "try again later", "temporarily unavailable", "529", "503"]
                     .iter()
                     .any(|marker| text.contains(marker))
                     // The model skipped writing its tool list (step 0 of the check prompt): not a verdict on the CLI.
@@ -252,7 +229,9 @@ fn qualify(tools_only: bool) -> Result<()> {
                 report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
             }
             let value = match &report {
-                Ok(report) => json!({"version": report.version, "passed": report.passed, "tools_through_mcp": report.tools_through_mcp}),
+                Ok(report) => {
+                    json!({"version": report.version, "passed": report.passed, "tools_through_mcp": report.tools_through_mcp})
+                }
                 Err(error) => json!({"error": format!("{error:#}")}),
             };
             clis.insert(provider.id().into(), value);
@@ -273,7 +252,9 @@ fn qualify(tools_only: bool) -> Result<()> {
     let failed: Vec<_> = record
         .tools
         .iter()
-        .flat_map(|(tool, report)| report.cases.iter().filter(|case| !case.passed).map(move |case| format!("{tool}: {}", case.name)))
+        .flat_map(|(tool, report)| {
+            report.cases.iter().filter(|case| !case.passed).map(move |case| format!("{tool}: {}", case.name))
+        })
         .chain(record.protocol.cases.iter().filter(|case| !case.passed).map(|case| format!("protocol: {}", case.name)))
         .collect();
     summary["failed_cases"] = json!(failed);
@@ -289,17 +270,8 @@ fn sandbox(profile: &Profile, command: &policy::profile::ApprovedCommand) -> Res
         args: &command.args,
         timeout: Duration::from_millis(command.timeout_ms),
     })?;
-    let code = if output.timed_out {
-        124
-    } else {
-        output
-            .code
-            .unwrap_or_else(|| 128 + output.signal.unwrap_or(1))
-    };
-    print_and_exit(
-        &json!({"success": output.success(), "process": output}),
-        code,
-    )
+    let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
+    print_and_exit(&json!({"success": output.success(), "process": output}), code)
 }
 
 fn print_and_exit(result: &Value, code: i32) -> Result<()> {
@@ -311,11 +283,7 @@ fn print_and_exit(result: &Value, code: i32) -> Result<()> {
     std::process::exit(code);
 }
 
-fn handoff_command(
-    operation: &str,
-    directory: &Path,
-    tail: &[std::ffi::OsString],
-) -> Result<Value> {
+fn handoff_command(operation: &str, directory: &Path, tail: &[std::ffi::OsString]) -> Result<Value> {
     use handoffs::Handoffs;
     match (operation, tail) {
         ("import", [root]) => Ok(json!({
@@ -329,9 +297,7 @@ fn handoff_command(
             let checkpoints = match checkpoints {
                 Ok(checkpoints) => checkpoints,
                 Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+                    if error.downcast_ref::<io::Error>().is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
                 {
                     json!([])
                 }
@@ -374,12 +340,8 @@ fn queue_command(operation: &str, directory: &Path, tail: &[std::ffi::OsString])
             let mut bytes = Vec::new();
             const LIMIT: u64 = 128 * 1024;
             io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= LIMIT,
-                "task definition exceeds 128 KiB"
-            );
-            let task: queue::TaskSpec =
-                serde_json::from_slice(&bytes).context("invalid task definition")?;
+            anyhow::ensure!(bytes.len() as u64 <= LIMIT, "task definition exceeds 128 KiB");
+            let task: queue::TaskSpec = serde_json::from_slice(&bytes).context("invalid task definition")?;
             let key = task.key.clone();
             let created = Queue::open(directory, true)?.add(task)?;
             Ok(json!({"key": key, "created": created}))
@@ -390,13 +352,8 @@ fn queue_command(operation: &str, directory: &Path, tail: &[std::ffi::OsString])
             Ok(json!({"supervisor_online": online, "tasks": queue.list(online)?}))
         }
         ("events", [] | [_]) => {
-            let after = tail
-                .first()
-                .map(|arg| -> Result<i64> { Ok(text(arg)?.parse()?) })
-                .transpose()?;
-            Ok(json!(
-                Queue::open(directory, false)?.events(after.unwrap_or(0))?
-            ))
+            let after = tail.first().map(|arg| -> Result<i64> { Ok(text(arg)?.parse()?) }).transpose()?;
+            Ok(json!(Queue::open(directory, false)?.events(after.unwrap_or(0))?))
         }
         ("receipts", [key]) => Ok(json!(Queue::open(directory, false)?.receipts(text(key)?)?)),
         ("gameplay-evidence", [key, report]) => {

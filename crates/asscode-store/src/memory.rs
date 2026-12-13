@@ -58,7 +58,10 @@ fn save(store: &Path, memory: &Memory) -> Result<()> {
 fn clean(text: &str) -> Result<String> {
     let text = text.trim();
     ensure!(!text.is_empty(), "the note is empty");
-    ensure!(text.chars().count() <= NOTE_LIMIT, "a note can be at most {NOTE_LIMIT} characters; keep it to one fact or decision");
+    ensure!(
+        text.chars().count() <= NOTE_LIMIT,
+        "a note can be at most {NOTE_LIMIT} characters; keep it to one fact or decision"
+    );
     ensure!(!text.contains('\0'), "the note contains a NUL byte");
     Ok(text.to_owned())
 }

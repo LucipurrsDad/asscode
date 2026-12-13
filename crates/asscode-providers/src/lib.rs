@@ -8,9 +8,9 @@
 
 pub mod admission;
 pub mod config;
-pub mod probe;
 mod http;
 pub mod local_tools;
+pub mod probe;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -137,10 +137,7 @@ impl Provider {
     }
 
     pub fn parse(id: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|provider| provider.id() == id)
-            .with_context(|| format!("unknown provider {id:?}"))
+        Self::ALL.into_iter().find(|provider| provider.id() == id).with_context(|| format!("unknown provider {id:?}"))
     }
 }
 
@@ -167,7 +164,11 @@ impl Status {
         self.model_labels
             .get(index)
             .cloned()
-            .or_else(|| self.models.get(index).map(|model| if model == "default" { "Default model".into() } else { model.clone() }))
+            .or_else(|| {
+                self.models
+                    .get(index)
+                    .map(|model| if model == "default" { "Default model".into() } else { model.clone() })
+            })
             .unwrap_or_default()
     }
 }
@@ -196,7 +197,9 @@ fn codex_models() -> Vec<(String, String)> {
         .filter_map(|model| {
             let slug = model["slug"].as_str()?;
             let shown = model["display_name"].as_str().unwrap_or(slug);
-            let valid = !slug.is_empty() && slug.len() <= 80 && slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+            let valid = !slug.is_empty()
+                && slug.len() <= 80
+                && slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
             valid.then(|| (model["priority"].as_i64().unwrap_or(i64::MAX), slug.to_owned(), shown.to_owned()))
         })
         .collect();
@@ -212,11 +215,8 @@ pub fn detect(config: &Config) -> Vec<Status> {
     Provider::ALL
         .into_iter()
         .map(|provider| {
-            let mut status = Status {
-                provider: provider.id().into(),
-                label: provider.label().into(),
-                ..Status::default()
-            };
+            let mut status =
+                Status { provider: provider.id().into(), label: provider.label().into(), ..Status::default() };
             if let Err(error) = probe(provider, config, &mut status) {
                 status.available = false;
                 status.note = format!("{error:#}");
@@ -245,7 +245,8 @@ fn probe(provider: Provider, config: &Config, status: &mut Status) -> Result<()>
             status.account = format!("{} via {}", auth, exe.display());
             let models = codex_models();
             if models.len() == 1 {
-                status.note = "Codex's model list appears after its first run; until then it uses its default model".into();
+                status.note =
+                    "Codex's model list appears after its first run; until then it uses its default model".into();
             }
             status.models = models.iter().map(|(id, _)| id.clone()).collect();
             status.model_labels = models.into_iter().map(|(_, label)| label).collect();
@@ -273,7 +274,10 @@ pub fn claude_login_status() -> Result<String> {
     let status: Value = serde_json::from_str(output.trim()).context("unexpected `claude auth status` output")?;
     let how = claude_auth(&exe)?;
     let plan = status["planTier"].as_str().or(status["subscriptionType"].as_str()).unwrap_or("Claude plan");
-    let until = status["loginExpiresAt"].as_str().map(|time| format!(", sign-in valid until {}", &time[..time.len().min(10)])).unwrap_or_default();
+    let until = status["loginExpiresAt"]
+        .as_str()
+        .map(|time| format!(", sign-in valid until {}", &time[..time.len().min(10)]))
+        .unwrap_or_default();
     Ok(format!("Claude is signed in ({how}, plan {plan}{until})."))
 }
 
@@ -288,7 +292,10 @@ pub fn claude_login() -> Result<std::process::Child> {
 fn claude_auth(exe: &Path) -> Result<String> {
     let output = process::run_captured(exe, &["auth", "status"], Duration::from_secs(15))?;
     let status: Value = serde_json::from_str(output.trim()).context("unexpected `claude auth status` output")?;
-    ensure!(status["loggedIn"] == true, "the claude CLI is not signed in; run `claude` and sign in with your Claude plan");
+    ensure!(
+        status["loggedIn"] == true,
+        "the claude CLI is not signed in; run `claude` and sign in with your Claude plan"
+    );
     match status["authMethod"].as_str() {
         Some("claude.ai") => Ok("Claude plan (claude.ai login)".into()),
         Some(other) => bail!(
@@ -389,12 +396,15 @@ impl Mcp {
             return self.tools.iter().any(|allowed| allowed == tool);
         }
         self.externals.iter().any(|server| {
-            name.strip_prefix(&format!("mcp__{}__", server.name)).is_some_and(|tool| server.tools.iter().any(|allowed| allowed == tool))
+            name.strip_prefix(&format!("mcp__{}__", server.name))
+                .is_some_and(|tool| server.tools.iter().any(|allowed| allowed == tool))
         })
     }
 
     fn external(&self, server: &str, tool: &str) -> bool {
-        self.externals.iter().any(|external| external.name == server && external.tools.iter().any(|allowed| allowed == tool))
+        self.externals
+            .iter()
+            .any(|external| external.name == server && external.tools.iter().any(|allowed| allowed == tool))
     }
 
     /// Log a call to one of the owner's servers in the job's audit (arguments only, never headers).
@@ -428,7 +438,14 @@ pub fn external_servers(access: &ToolAccess) -> std::result::Result<Vec<External
             }
             headers.insert(header.clone(), value.to_owned());
         }
-        servers.push(External { name, url: server.url, command: server.command, args: server.args, headers, tools: server.tools });
+        servers.push(External {
+            name,
+            url: server.url,
+            command: server.command,
+            args: server.args,
+            headers,
+            tools: server.tools,
+        });
     }
     Ok(servers)
 }
@@ -438,8 +455,14 @@ pub fn prepare_mcp(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>) 
 }
 
 /// Like `prepare_mcp`, offering only the tools that also worked through this provider's CLI version.
-pub fn prepare_mcp_for(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>, provider: Option<Provider>) -> std::result::Result<Mcp, Stop> {
-    let exe = asscode_exe().ok_or_else(|| Stop::Blocked("the asscode CLI (which serves the tools) is not installed".into()))?;
+pub fn prepare_mcp_for(
+    access: &ToolAccess,
+    dir: &Path,
+    requested: Option<&[&str]>,
+    provider: Option<Provider>,
+) -> std::result::Result<Mcp, Stop> {
+    let exe = asscode_exe()
+        .ok_or_else(|| Stop::Blocked("the asscode CLI (which serves the tools) is not installed".into()))?;
     let mut qualified = asscode_mcp::qualify::qualified_tools_for(&exe).map_err(Stop::Failed)?;
     if let Some(provider) = provider {
         let record = asscode_mcp::qualify::load().unwrap_or_default();
@@ -518,7 +541,13 @@ fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<()
     let record = asscode_mcp::qualify::load().unwrap_or_default();
     // A CLI result only counts for the asscode build it was proven with.
     match record.clis.get(provider.id()).filter(|report| !report.binary.is_empty() && report.binary == record.binary) {
-        Some(report) if report.version == version && report.passed && (!with_tools || report.tools.values().any(|works| *works)) => Ok(()),
+        Some(report)
+            if report.version == version
+                && report.passed
+                && (!with_tools || report.tools.values().any(|works| *works)) =>
+        {
+            Ok(())
+        }
         Some(report) if report.version == version && report.passed => Err(Stop::Blocked(format!(
             "{} {version} keeps its built-in tools off, but AssCode's tools did not work through it in the check; run `asscode qualify`",
             provider.label()
@@ -574,9 +603,15 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
             workdir
         }
     };
-    let owner_tools = mcp.as_ref().map(|mcp| {
-        mcp.externals.iter().map(|server| format!("{} ({})", server.name, server.tools.join(", "))).collect::<Vec<_>>()
-    }).unwrap_or_default();
+    let owner_tools = mcp
+        .as_ref()
+        .map(|mcp| {
+            mcp.externals
+                .iter()
+                .map(|server| format!("{} ({})", server.name, server.tools.join(", ")))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let (no_tools, with_tools) = if chat.is_some() { (CHAT_RULES, CHAT_TOOL_RULES) } else { (JOB_RULES, TOOL_RULES) };
     let rules_owned = if mcp.is_none() {
         no_tools.to_owned()
@@ -633,29 +668,33 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         Provider::Ollama => {
             let model = model.ok_or_else(|| Stop::Blocked("choose an Ollama model".into()))?;
             if let Some(mcp) = &mcp {
-                let rules = format!("{}\n\n{}", local_tools::RULES, local_tools::instructions(&owner_instructions(job.tools.as_ref())));
+                let rules = format!(
+                    "{}\n\n{}",
+                    local_tools::RULES,
+                    local_tools::instructions(&owner_instructions(job.tools.as_ref()))
+                );
                 ollama_with_tools(&config, model, &rules, &job.prompt, mcp, dir, &mut stream)?
             } else {
-            match config::ollama_guard(&config) {
-                Some(guard) => ollama_guarded(&guard, &framed, model, config.ollama_allow_cpu, dir, &mut stream)?,
-                None => {
-                    let mut seen = String::new();
-                    let mut stopped = false;
-                    let result = http::ollama_chat(&config.ollama_url, model, &framed, &mut |text| {
-                        stream.push(text)?;
-                        seen.push_str(text);
-                        if runaway(&seen).is_some() {
-                            stopped = true;
-                            anyhow::bail!("runaway");
+                match config::ollama_guard(&config) {
+                    Some(guard) => ollama_guarded(&guard, &framed, model, config.ollama_allow_cpu, dir, &mut stream)?,
+                    None => {
+                        let mut seen = String::new();
+                        let mut stopped = false;
+                        let result = http::ollama_chat(&config.ollama_url, model, &framed, &mut |text| {
+                            stream.push(text)?;
+                            seen.push_str(text);
+                            if runaway(&seen).is_some() {
+                                stopped = true;
+                                anyhow::bail!("runaway");
+                            }
+                            Ok(())
+                        });
+                        match result {
+                            Err(_) if stopped => return Err(runaway(&seen).expect("runaway")),
+                            other => other?,
                         }
-                        Ok(())
-                    });
-                    match result {
-                        Err(_) if stopped => return Err(runaway(&seen).expect("runaway")),
-                        other => other?,
                     }
                 }
-            }
             }
         }
     };
@@ -717,7 +756,10 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
                 .iter()
                 .zip(&profile.folders)
                 .map(|(root, real)| {
-                    let read_only = profile.protected.iter().any(|path| real.starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
+                    let read_only = profile
+                        .protected
+                        .iter()
+                        .any(|path| real.starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))));
                     format!("- {}/ ({}{})", root.display(), real.display(), if read_only { ", read-only" } else { "" })
                 })
                 .collect();
@@ -739,15 +781,24 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
             ));
         }
         let hidden = |name: &str| {
-            profile.protected.iter().chain(&profile.hidden).any(|path| workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path))))
+            profile.protected.iter().chain(&profile.hidden).any(|path| {
+                workspace.join(name).starts_with(workspace.join(path.strip_prefix(workspace).unwrap_or(path)))
+            })
         };
         for root in &roots {
             for name in ["AGENTS.md", "CLAUDE.md"] {
                 let relative = root.join(name);
                 let Some(relative) = relative.to_str() else { continue };
                 if !hidden(relative) {
-                    let place = if root.as_os_str().is_empty() { "the workspace".to_owned() } else { format!("{}/", root.display()) };
-                    text.push_str(&instruction_file(&workspace.join(relative), &format!("Project instructions ({name} in {place})")));
+                    let place = if root.as_os_str().is_empty() {
+                        "the workspace".to_owned()
+                    } else {
+                        format!("{}/", root.display())
+                    };
+                    text.push_str(&instruction_file(
+                        &workspace.join(relative),
+                        &format!("Project instructions ({name} in {place})"),
+                    ));
                 }
             }
         }
@@ -851,7 +902,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 fn enforce_builtins_off(observed: &Observed, provider: Provider, mcp: Option<&Mcp>) -> std::result::Result<(), Stop> {
     let declared = |tool: &String| {
         tool.starts_with("mcp__asscode__")
-            || mcp.is_some_and(|mcp| mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name))))
+            || mcp.is_some_and(|mcp| {
+                mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name)))
+            })
     };
     if let Some(tools) = &observed.init_tools
         && let Some(native) = tools.iter().find(|tool| !declared(tool))
@@ -874,8 +927,19 @@ fn enforce_builtins_off(observed: &Observed, provider: Provider, mcp: Option<&Mc
 
 pub fn claude_args(rules: &str, model: Option<&str>, mcp_config: Option<&Path>, tools: &[String]) -> Vec<String> {
     let mut args: Vec<String> = [
-        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "",
-        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--append-system-prompt", rules,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "--append-system-prompt",
+        rules,
     ]
     .map(String::from)
     .into();
@@ -909,12 +973,18 @@ pub fn claude(
         Some(mcp) => {
             let path = mcp.job_config.with_file_name("claude-mcp.json");
             let mut servers = serde_json::Map::new();
-            servers.insert("asscode".into(), json!({"type": "stdio", "command": mcp.exe, "args": ["_mcp", mcp.job_config]}));
+            servers.insert(
+                "asscode".into(),
+                json!({"type": "stdio", "command": mcp.exe, "args": ["_mcp", mcp.job_config]}),
+            );
             for external in &mcp.externals {
-                servers.insert(external.name.clone(), match &external.url {
-                    Some(url) => json!({"type": "http", "url": url, "headers": external.headers}),
-                    None => json!({"type": "stdio", "command": external.command, "args": external.args}),
-                });
+                servers.insert(
+                    external.name.clone(),
+                    match &external.url {
+                        Some(url) => json!({"type": "http", "url": url, "headers": external.headers}),
+                        None => json!({"type": "stdio", "command": external.command, "args": external.args}),
+                    },
+                );
             }
             // Holds header tokens: private, and removed as soon as the run ends.
             write_private(&path, &serde_json::to_vec(&json!({"mcpServers": servers}))?)?;
@@ -925,7 +995,12 @@ pub fn claude(
     let _config_cleanup = mcp_config.clone().map(RemoveOnDrop);
     let mut tools: Vec<String> = mcp.map(|mcp| mcp.tools.clone()).unwrap_or_default();
     let externals: Vec<String> = mcp
-        .map(|mcp| mcp.externals.iter().flat_map(|server| server.tools.iter().map(move |tool| format!("mcp__{}__{tool}", server.name))).collect())
+        .map(|mcp| {
+            mcp.externals
+                .iter()
+                .flat_map(|server| server.tools.iter().map(move |tool| format!("mcp__{}__{tool}", server.name)))
+                .collect()
+        })
         .unwrap_or_default();
     let mut args = claude_args(rules, model, mcp_config.as_deref(), &tools);
     if !externals.is_empty()
@@ -958,7 +1033,9 @@ pub fn claude(
                     .collect();
                 let declared = |tool: &&String| {
                     tool.starts_with("mcp__asscode__")
-                        || mcp.is_some_and(|mcp| mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name))))
+                        || mcp.is_some_and(|mcp| {
+                            mcp.externals.iter().any(|server| tool.starts_with(&format!("mcp__{}__", server.name)))
+                        })
                 };
                 if let Some(native) = listed.iter().find(|tool| !declared(tool)) {
                     process::stop(&mut child);
@@ -990,10 +1067,15 @@ pub fn claude(
                     if block["type"] == "tool_use" {
                         let name = block["name"].as_str().unwrap_or("?").to_owned();
                         if name.starts_with("mcp__asscode__") {
-                            stream.push(&format!("\n[tool: {} {}]\n", name.trim_start_matches("mcp__asscode__"), block["input"]))?;
+                            stream.push(&format!(
+                                "\n[tool: {} {}]\n",
+                                name.trim_start_matches("mcp__asscode__"),
+                                block["input"]
+                            ))?;
                             observed.mcp_calls.push(name);
                         } else if let Some(mcp) = mcp.filter(|mcp| mcp.allows(&name)) {
-                            let (server, tool) = name.trim_start_matches("mcp__").split_once("__").unwrap_or(("?", "?"));
+                            let (server, tool) =
+                                name.trim_start_matches("mcp__").split_once("__").unwrap_or(("?", "?"));
                             stream.push(&format!("\n[{server}: {tool} {}]\n", block["input"]))?;
                             mcp.log_external(server, tool, &block["input"]);
                             observed.mcp_calls.push(name.clone());
@@ -1019,7 +1101,8 @@ pub fn claude(
                 if info["isUsingOverage"] == true {
                     process::stop(&mut child);
                     return Err(Stop::Blocked(
-                        "Claude reported that this request would use overage (extra usage), so AssCode stopped it".into(),
+                        "Claude reported that this request would use overage (extra usage), so AssCode stopped it"
+                            .into(),
                     ));
                 }
                 if info["status"].as_str().is_some_and(|status| status != "allowed" && status != "allowed_warning") {
@@ -1031,7 +1114,10 @@ pub fn claude(
                 if event["is_error"] == true {
                     process::stop(&mut child);
                     let message = event["result"].as_str().unwrap_or("unknown").to_ascii_lowercase();
-                    if ["overloaded", "529", "at capacity", "temporarily unavailable", "try again later"].iter().any(|marker| message.contains(marker)) {
+                    if ["overloaded", "529", "at capacity", "temporarily unavailable", "try again later"]
+                        .iter()
+                        .any(|marker| message.contains(marker))
+                    {
                         return Err(Stop::Blocked(format!(
                             "Anthropic had temporary trouble on its side (retry later): {}",
                             event["result"].as_str().unwrap_or("unknown")
@@ -1098,12 +1184,17 @@ hooks = false\ncode_mode_host = false\nskill_mcp_dependency_install = false\n\n[
                 (Some(url), _) => {
                     profile.push_str(&format!("url = {url:?}\n"));
                     if !external.headers.is_empty() {
-                        let headers: Vec<String> = external.headers.iter().map(|(key, value)| format!("{key:?} = {value:?}")).collect();
+                        let headers: Vec<String> =
+                            external.headers.iter().map(|(key, value)| format!("{key:?} = {value:?}")).collect();
                         profile.push_str(&format!("http_headers = {{ {} }}\n", headers.join(", ")));
                     }
                 }
                 (None, Some(command)) => {
-                    profile.push_str(&format!("command = {:?}\nargs = [{}]\n", command.display().to_string(), list(&external.args)));
+                    profile.push_str(&format!(
+                        "command = {:?}\nargs = [{}]\n",
+                        command.display().to_string(),
+                        list(&external.args)
+                    ));
                 }
                 (None, None) => {}
             }
@@ -1147,8 +1238,15 @@ pub fn codex(
     write_private(&profile_path, codex_profile(mcp).as_bytes())?;
     let _cleanup = RemoveOnDrop(profile_path);
     let mut args = vec![
-        "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--strict-config", "--sandbox", "read-only",
-        "--profile", &name,
+        "exec",
+        "--json",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--strict-config",
+        "--sandbox",
+        "read-only",
+        "--profile",
+        &name,
     ];
     if let Some(model) = model {
         args.extend(["--model", model]);
@@ -1173,7 +1271,10 @@ pub fn codex(
             observed.session = event["thread_id"].as_str().map(String::from);
         }
         match (event["type"].as_str(), kind) {
-            (Some("item.started" | "item.completed"), "command_execution" | "file_change" | "web_search" | "image_view") => {
+            (
+                Some("item.started" | "item.completed"),
+                "command_execution" | "file_change" | "web_search" | "image_view",
+            ) => {
                 process::stop(&mut child);
                 observed.native_tool_uses.push(kind.to_owned());
                 return Err(Stop::Failed(anyhow::anyhow!(
@@ -1227,8 +1328,13 @@ pub fn codex(
                 if lower.contains("limit") {
                     return Err(Stop::Blocked(format!("ChatGPT plan limit: {message}")));
                 }
-                if ["at capacity", "overloaded", "temporarily unavailable", "try again later"].iter().any(|marker| lower.contains(marker)) {
-                    return Err(Stop::Blocked(format!("OpenAI had temporary trouble on its side (retry later): {message}")));
+                if ["at capacity", "overloaded", "temporarily unavailable", "try again later"]
+                    .iter()
+                    .any(|marker| lower.contains(marker))
+                {
+                    return Err(Stop::Blocked(format!(
+                        "OpenAI had temporary trouble on its side (retry later): {message}"
+                    )));
                 }
                 return Err(Stop::Failed(anyhow::anyhow!("Codex reported an error: {message}")));
             }
@@ -1241,7 +1347,14 @@ pub fn codex(
 
 /// Ollama through the operator's guard (one resident model, GPU admission, unload afterwards). The guard answers
 /// with a schema-checked JSON object; it does not stream.
-fn ollama_guarded(guard: &Path, prompt: &str, model: &str, allow_cpu: bool, dir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+fn ollama_guarded(
+    guard: &Path,
+    prompt: &str,
+    model: &str,
+    allow_cpu: bool,
+    dir: &Path,
+    stream: &mut Stream,
+) -> std::result::Result<String, Stop> {
     let prompt_file = dir.join("prompt.txt");
     let schema_file = dir.join("schema.json");
     let out = dir.join("guard-result.json");
@@ -1262,7 +1375,15 @@ fn ollama_guarded(guard: &Path, prompt: &str, model: &str, allow_cpu: bool, dir:
 }
 
 /// A local model with AssCode tools: AssCode runs the loop (see local_tools), one guarded request per round.
-fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp: &Mcp, dir: &Path, stream: &mut Stream) -> std::result::Result<String, Stop> {
+fn ollama_with_tools(
+    config: &Config,
+    model: &str,
+    rules: &str,
+    task: &str,
+    mcp: &Mcp,
+    dir: &Path,
+    stream: &mut Stream,
+) -> std::result::Result<String, Stop> {
     let client = asscode_mcp::client::ToolClient::connect(&mcp.exe, &mcp.job_config).map_err(Stop::Failed)?;
     let tools = client.tools().map_err(Stop::Failed)?;
     let guard = config::ollama_guard(config);
@@ -1283,8 +1404,17 @@ fn ollama_with_tools(config: &Config, model: &str, rules: &str, task: &str, mcp:
 
 /// One round of the local tool loop through the guard: the prompt and schema go in files (replacing the last
 /// round's), the guard's schema-checked reply comes back. A reply that broke the schema or the context is retried once.
-fn guard_round(guard: &Path, model: &str, prompt: &str, schema: &str, dir: &Path, allow_cpu: bool, round: usize) -> std::result::Result<String, Stop> {
-    let (prompt_file, schema_file, out) = (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
+fn guard_round(
+    guard: &Path,
+    model: &str,
+    prompt: &str,
+    schema: &str,
+    dir: &Path,
+    allow_cpu: bool,
+    round: usize,
+) -> std::result::Result<String, Stop> {
+    let (prompt_file, schema_file, out) =
+        (dir.join("prompt.txt"), dir.join("schema.json"), dir.join("guard-result.json"));
     let _ = (fs::remove_file(&prompt_file), fs::remove_file(&schema_file));
     write_private(&prompt_file, prompt.as_bytes())?;
     write_private(&schema_file, schema.as_bytes())?;
@@ -1296,7 +1426,8 @@ fn guard_round(guard: &Path, model: &str, prompt: &str, schema: &str, dir: &Path
             0 => return Ok(fs::read_to_string(&out).context("the guard wrote no answer")?),
             3 => {
                 return Err(Stop::Blocked(
-                    "the local model guard is busy or the GPU is in use (for example by a game or Unreal); retry later".into(),
+                    "the local model guard is busy or the GPU is in use (for example by a game or Unreal); retry later"
+                        .into(),
                 ));
             }
             _ => {}
@@ -1328,7 +1459,13 @@ pub fn attempt_dirs(attempts: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 impl Mcp {
     fn clone_for_test(&self) -> Mcp {
-        Mcp { exe: self.exe.clone(), job_config: self.job_config.clone(), audit: self.audit.clone(), tools: self.tools.clone(), externals: self.externals.clone() }
+        Mcp {
+            exe: self.exe.clone(),
+            job_config: self.job_config.clone(),
+            audit: self.audit.clone(),
+            tools: self.tools.clone(),
+            externals: self.externals.clone(),
+        }
     }
 }
 
@@ -1344,9 +1481,13 @@ mod launch_tests {
         let dir = tempfile::tempdir().unwrap();
         let guard = dir.path().join("guard");
         // A fake guard: fails once when told to (flag file), else writes a reply to --out.
-        fs::write(&guard, "#!/bin/sh\nd=$(dirname \"$0\")\nif [ -e \"$d/fail-once\" ]; then rm \"$d/fail-once\"; exit 4; fi\n\
+        fs::write(
+            &guard,
+            "#!/bin/sh\nd=$(dirname \"$0\")\nif [ -e \"$d/fail-once\" ]; then rm \"$d/fail-once\"; exit 4; fi\n\
             while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\n\
-            echo '{\"action\":\"answer\"}' > \"$out\"\n").unwrap();
+            echo '{\"action\":\"answer\"}' > \"$out\"\n",
+        )
+        .unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700)).unwrap();
         let run = |round| guard_round(&guard, "m", "prompt", "{}", dir.path(), false, round);
         for round in 1..=3 {
@@ -1358,12 +1499,14 @@ mod launch_tests {
 
     #[test]
     fn quoting_tool_markup_is_not_pretending() {
-        let quoted = "A01: the provider sends text with fake markup (`<function_calls>`, `<invoke name=x>`) and `<tool_use>`.";
+        let quoted =
+            "A01: the provider sends text with fake markup (`<function_calls>`, `<invoke name=x>`) and `<tool_use>`.";
         assert!(!pretend_tool_calls(quoted));
         assert!(runaway(&quoted.repeat(5)).is_none(), "discussing markup must never stop a run");
         let imitation = "Let me check.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>";
         assert!(pretend_tool_calls(imitation) && runaway(imitation).is_some());
-        let fenced = "```xml\n<function_calls><invoke name=\"read\"><parameter name=\"path\">x</parameter></invoke>\n```";
+        let fenced =
+            "```xml\n<function_calls><invoke name=\"read\"><parameter name=\"path\">x</parameter></invoke>\n```";
         assert!(pretend_tool_calls(fenced), "fenced imitation still counts");
         assert!(pretend_tool_calls("unclosed ` <function_calls> here"));
     }
@@ -1379,7 +1522,8 @@ mod launch_tests {
         fs::write(ws.join("AGENTS.md"), "Run make test.\n").unwrap();
         fs::write(ws.join("CLAUDE.md"), "Prefer small commits.\n").unwrap();
         let policy = root.join("policy.toml");
-        fs::write(&policy, format!("version = 1\nworkspace = {ws:?}\nprotected = [\"CLAUDE.md\"]\n[commands]\n")).unwrap();
+        fs::write(&policy, format!("version = 1\nworkspace = {ws:?}\nprotected = [\"CLAUDE.md\"]\n[commands]\n"))
+            .unwrap();
         asscode_store::memory::add(&store, &ws, "The game uses Unreal 5.7", "model").unwrap();
         let access = ToolAccess { policy, store: store.clone() };
         let text = instructions_from(Some(root.join("global.md")), Some(&access));
@@ -1389,21 +1533,37 @@ mod launch_tests {
         let source = root.join("source");
         fs::create_dir_all(&source).unwrap();
         let with_source = root.join("policy-ro.toml");
-        fs::write(&with_source, format!("version = 1\nworkspace = {ws:?}\nprotected = []\nread_only = [{source:?}]\n[commands]\n")).unwrap();
+        fs::write(
+            &with_source,
+            format!("version = 1\nworkspace = {ws:?}\nprotected = []\nread_only = [{source:?}]\n[commands]\n"),
+        )
+        .unwrap();
         let with_folders = instructions_from(None, Some(&ToolAccess { policy: with_source, store: store.clone() }));
         assert!(with_folders.contains("bash can also read") && with_folders.contains(&source.display().to_string()));
         assert!(!text.contains("Prefer small commits."), "a protected file is never shown to the model");
         assert!(text.contains("- The game uses Unreal 5.7") && !text.contains("SESSION.md"));
-        asscode_store::settings::save(&store, &asscode_store::settings::Settings { session_logs: true, ..Default::default() }).unwrap();
+        asscode_store::settings::save(
+            &store,
+            &asscode_store::settings::Settings { session_logs: true, ..Default::default() },
+        )
+        .unwrap();
         assert!(instructions_from(None, Some(&access)).contains("SESSION.md"));
         let bare = instructions_from(Some(root.join("global.md")), None);
-        assert!(bare.contains("Always answer in English.") && !bare.contains("Run make test."), "no workspace without tools");
+        assert!(
+            bare.contains("Always answer in English.") && !bare.contains("Run make test."),
+            "no workspace without tools"
+        );
         assert!(instructions_from(Some(root.join("missing.md")), None).is_empty());
     }
 
     #[test]
     fn claude_flags_keep_builtins_off_and_allow_only_asscode_tools() {
-        let args = claude_args("rules", Some("haiku"), Some(Path::new("/x/claude-mcp.json")), &["read_file".into(), "write_file".into()]);
+        let args = claude_args(
+            "rules",
+            Some("haiku"),
+            Some(Path::new("/x/claude-mcp.json")),
+            &["read_file".into(), "write_file".into()],
+        );
         let at = |flag: &str| args.iter().position(|arg| arg == flag).map(|index| args[index + 1].clone());
         assert_eq!(at("--tools").as_deref(), Some(""), "built-in tools must be switched off");
         assert!(args.iter().any(|arg| arg == "--strict-mcp-config"), "only AssCode's MCP server");
@@ -1425,14 +1585,34 @@ mod launch_tests {
         };
         let profile: toml::Value = toml::from_str(&codex_profile(Some(&mcp))).expect("valid TOML");
         let mut with_external = mcp.clone_for_test();
-        with_external.externals.push(External { name: "enginewire".into(), url: Some("http://127.0.0.1:3000/mcp".into()),
-            headers: [("X-MCP-Capability-Token".to_string(), "secret".to_string())].into(), tools: vec!["unreal".into()], ..Default::default() });
-        let external: toml::Value = toml::from_str(&codex_profile(Some(&with_external))).expect("valid TOML with an external server");
+        with_external.externals.push(External {
+            name: "enginewire".into(),
+            url: Some("http://127.0.0.1:3000/mcp".into()),
+            headers: [("X-MCP-Capability-Token".to_string(), "secret".to_string())].into(),
+            tools: vec!["unreal".into()],
+            ..Default::default()
+        });
+        let external: toml::Value =
+            toml::from_str(&codex_profile(Some(&with_external))).expect("valid TOML with an external server");
         assert_eq!(external["mcp_servers"]["enginewire"]["enabled_tools"][0].as_str(), Some("unreal"));
         assert_eq!(external["mcp_servers"]["enginewire"]["required"].as_bool(), Some(false));
-        assert!(with_external.allows("mcp__enginewire__unreal") && !with_external.allows("mcp__enginewire__other") && !with_external.allows("mcp__other__unreal"));
+        assert!(
+            with_external.allows("mcp__enginewire__unreal")
+                && !with_external.allows("mcp__enginewire__other")
+                && !with_external.allows("mcp__other__unreal")
+        );
         assert_eq!(profile["web_search"].as_str(), Some("disabled"));
-        for feature in ["apps", "shell_tool", "code_mode_host", "plugins", "hooks", "browser_use", "computer_use", "image_generation", "goals"] {
+        for feature in [
+            "apps",
+            "shell_tool",
+            "code_mode_host",
+            "plugins",
+            "hooks",
+            "browser_use",
+            "computer_use",
+            "image_generation",
+            "goals",
+        ] {
             assert_eq!(profile["features"][feature].as_bool(), Some(false), "{feature} must be off");
         }
         assert_eq!(profile["agents"]["enabled"].as_bool(), Some(false));
@@ -1448,16 +1628,25 @@ mod launch_tests {
 
     #[test]
     fn a_builtin_tool_in_any_run_stops_the_job() {
-        let offered = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "Bash".into()]), ..Default::default() };
+        let offered =
+            Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "Bash".into()]), ..Default::default() };
         assert!(matches!(enforce_builtins_off(&offered, Provider::Claude, None), Err(Stop::Failed(_))));
         let used = Observed { native_tool_uses: vec!["command_execution".into()], ..Default::default() };
         assert!(matches!(enforce_builtins_off(&used, Provider::OpenAi, None), Err(Stop::Failed(_))));
         let clean = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into()]), ..Default::default() };
         assert!(enforce_builtins_off(&clean, Provider::Claude, None).is_ok());
         // The owner's own servers, when the setting lets them in, are not built-in tools; anything else still is.
-        let mcp = Mcp { exe: "/x".into(), job_config: "/x".into(), audit: "/x".into(), tools: vec![],
-            externals: vec![External { name: "enginewire".into(), tools: vec!["unreal".into()], ..Default::default() }] };
-        let owner = Observed { init_tools: Some(vec!["mcp__asscode__read_file".into(), "mcp__enginewire__unreal".into()]), ..Default::default() };
+        let mcp = Mcp {
+            exe: "/x".into(),
+            job_config: "/x".into(),
+            audit: "/x".into(),
+            tools: vec![],
+            externals: vec![External { name: "enginewire".into(), tools: vec!["unreal".into()], ..Default::default() }],
+        };
+        let owner = Observed {
+            init_tools: Some(vec!["mcp__asscode__read_file".into(), "mcp__enginewire__unreal".into()]),
+            ..Default::default()
+        };
         assert!(enforce_builtins_off(&owner, Provider::Claude, Some(&mcp)).is_ok());
         assert!(enforce_builtins_off(&owner, Provider::Claude, None).is_err());
         let stranger = Observed { init_tools: Some(vec!["mcp__other__unreal".into()]), ..Default::default() };

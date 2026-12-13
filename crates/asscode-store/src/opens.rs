@@ -33,7 +33,10 @@ fn dir(store: &Path) -> PathBuf {
 }
 
 fn valid_id(id: &str) -> Result<()> {
-    ensure!(id.len() <= 40 && id.starts_with('o') && id[1..].bytes().all(|byte| byte.is_ascii_digit()), "bad request id");
+    ensure!(
+        id.len() <= 40 && id.starts_with('o') && id[1..].bytes().all(|byte| byte.is_ascii_digit()),
+        "bad request id"
+    );
     Ok(())
 }
 
@@ -63,7 +66,9 @@ pub fn pending(store: &Path) -> Vec<Request> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".done.json")))
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".done.json"))
+        })
         .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
         .collect();
     found.sort_by_key(|request| (request.time, request.id.clone()));

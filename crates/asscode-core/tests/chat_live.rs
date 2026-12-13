@@ -53,10 +53,17 @@ fn claude_chat_uses_tools_and_undo() {
     let policy = store.join("policy.toml");
     fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
     let made = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
-    let turn = chat::send(store, &made.id, "Use edit_file to change alpha to beta in notes.txt, then tell me the file's contents.").unwrap();
+    let turn = chat::send(
+        store,
+        &made.id,
+        "Use edit_file to change alpha to beta in notes.txt, then tell me the file's contents.",
+    )
+    .unwrap();
     assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
     assert_eq!(fs::read_to_string(workspace.join("notes.txt")).unwrap(), "beta\n");
-    let turn = chat::send(store, &made.id, "Now use bash to append the line gamma to notes.txt (echo gamma >> notes.txt).").unwrap();
+    let turn =
+        chat::send(store, &made.id, "Now use bash to append the line gamma to notes.txt (echo gamma >> notes.txt).")
+            .unwrap();
     assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
     assert_eq!(fs::read_to_string(workspace.join("notes.txt")).unwrap(), "beta\ngamma\n");
     assert_eq!(chat::undoable(store, &made.id), 2);
@@ -90,8 +97,14 @@ fn a_finished_job_continues_as_a_chat() {
     assert_eq!(shown[1].text, "Use slots with checksums.");
     // The first message carries the job, later ones do not.
     let turn = chat::send(store, &made.id, "Now add cloud saves.").unwrap();
-    let first = fs::read_to_string(store.join("chats").join(&made.id).join("turns").join(turn.to_string()).join("prompt.txt")).unwrap();
-    assert!(first.contains("Plan the save system.") && first.contains("Use slots with checksums.") && first.ends_with("Now add cloud saves."));
+    let first =
+        fs::read_to_string(store.join("chats").join(&made.id).join("turns").join(turn.to_string()).join("prompt.txt"))
+            .unwrap();
+    assert!(
+        first.contains("Plan the save system.")
+            && first.contains("Use slots with checksums.")
+            && first.ends_with("Now add cloud saves.")
+    );
     assert!(chat::from_task(store, "missing").is_err());
 }
 
@@ -113,15 +126,31 @@ fn instructions_and_memory_reach_every_chat() {
     let turn = chat::send(store, &first.id, "Say hello in three words.").unwrap();
     assert_eq!(chat::turn_worker(store, &first.id, turn), 0, "{:?}", last(store, &first.id));
     let reply = last(store, &first.id).text;
-    assert!(reply.trim_start().trim_start_matches(['*', '#', ' ']).starts_with("BANANA"), "project AGENTS.md was not followed: {reply}");
-    assert!(reply.trim_end().trim_end_matches(['.', '!', '*']).ends_with("MANGO"), "global instructions were not followed: {reply}");
-    let turn = chat::send(store, &first.id, "Use the remember tool to save this note exactly: The deploy target is staging-7.").unwrap();
+    assert!(
+        reply.trim_start().trim_start_matches(['*', '#', ' ']).starts_with("BANANA"),
+        "project AGENTS.md was not followed: {reply}"
+    );
+    assert!(
+        reply.trim_end().trim_end_matches(['.', '!', '*']).ends_with("MANGO"),
+        "global instructions were not followed: {reply}"
+    );
+    let turn = chat::send(
+        store,
+        &first.id,
+        "Use the remember tool to save this note exactly: The deploy target is staging-7.",
+    )
+    .unwrap();
     assert_eq!(chat::turn_worker(store, &first.id, turn), 0, "{:?}", last(store, &first.id));
     let notes = asscode_store::memory::load(store, &workspace.canonicalize().unwrap()).notes;
     assert!(notes.iter().any(|note| note.text.contains("staging-7")), "no memory note saved: {notes:?}");
     // A brand-new chat in the same workspace knows it.
     let second = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
-    let turn = chat::send(store, &second.id, "According to your memory notes for this workspace, what is the deploy target? Do not use any tools.").unwrap();
+    let turn = chat::send(
+        store,
+        &second.id,
+        "According to your memory notes for this workspace, what is the deploy target? Do not use any tools.",
+    )
+    .unwrap();
     assert_eq!(chat::turn_worker(store, &second.id, turn), 0, "{:?}", last(store, &second.id));
     let reply = last(store, &second.id).text;
     assert!(reply.contains("staging-7"), "the new chat did not get the memory note: {reply}");
@@ -144,8 +173,15 @@ fn a_chat_waits_for_the_owners_decision() {
             for _ in 0..1200 {
                 if let Some(question) = asscode_store::questions::pending(&store).into_iter().next() {
                     std::thread::sleep(std::time::Duration::from_secs(90));
-                    asscode_store::questions::answer(&store, &question.id, &asscode_store::questions::Answer {
-                        chosen: vec![question.options[1].label.clone()], ..Default::default() }).unwrap();
+                    asscode_store::questions::answer(
+                        &store,
+                        &question.id,
+                        &asscode_store::questions::Answer {
+                            chosen: vec![question.options[1].label.clone()],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
                     return Some(question);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -159,7 +195,10 @@ fn a_chat_waits_for_the_owners_decision() {
     let question = owner.join().unwrap().expect("the model asked");
     assert_eq!(question.options.len(), 2);
     let reply = last(store, &made.id).text;
-    assert!(reply.contains(&question.options[1].label.replace(" (Recommended)", "")), "the answer did not reach the model: {reply}");
+    assert!(
+        reply.contains(&question.options[1].label.replace(" (Recommended)", "")),
+        "the answer did not reach the model: {reply}"
+    );
 }
 
 #[test]
@@ -175,14 +214,20 @@ fn codex_makes_a_file_in_a_new_folder() {
     let turn = chat::send(store, &made.id, "test mcp by making a file says wiggly put it in documents").unwrap();
     assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
     let found: Vec<_> = ["Documents/wiggly.txt", "documents/wiggly.txt", "Documents/wiggly", "documents/wiggly"]
-        .iter().map(|path| workspace.join(path)).filter(|path| path.is_file()).collect();
+        .iter()
+        .map(|path| workspace.join(path))
+        .filter(|path| path.is_file())
+        .collect();
     let reply = last(store, &made.id).text;
     assert_eq!(found.len(), 1, "no wiggly file in a new documents folder; reply: {reply}");
     assert!(fs::read_to_string(&found[0]).unwrap().contains("wiggly"));
     assert!(!reply.contains("/chats/"), "the reply points at AssCode's private folder: {reply}");
     println!("REPLY: {reply}");
     chat::undo(store, &made.id).unwrap();
-    assert!(!workspace.join("Documents").exists() && !workspace.join("documents").exists(), "undo left the new folder behind");
+    assert!(
+        !workspace.join("Documents").exists() && !workspace.join("documents").exists(),
+        "undo left the new folder behind"
+    );
 }
 
 #[test]
@@ -195,8 +240,11 @@ fn a_chosen_model_is_used() {
         let turn = chat::send(store, &made.id, "Reply with the single word READY.").unwrap();
         assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{model}: {:?}", last(store, &made.id));
         assert!(last(store, &made.id).text.contains("READY"), "{model}");
-        let stream = fs::read_to_string(store.join("chats").join(&made.id).join("turns/1/stream.txt")).unwrap_or_default();
-        let result: serde_json::Value = serde_json::from_slice(&fs::read(store.join("chats").join(&made.id).join("turns/1/result.json")).unwrap()).unwrap();
+        let stream =
+            fs::read_to_string(store.join("chats").join(&made.id).join("turns/1/stream.txt")).unwrap_or_default();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.join("chats").join(&made.id).join("turns/1/result.json")).unwrap())
+                .unwrap();
         println!("{model}: ok ({} chars streamed), CLI used {}", stream.len(), result["model_used"]);
     }
 }
@@ -207,7 +255,12 @@ fn the_owners_rules_reach_the_model() {
     let dir = store();
     let store = dir.path();
     let made = chat::create(store, Provider::Claude, Some("haiku".into()), None).unwrap();
-    let turn = chat::send(store, &made.id, "Quote verbatim the first heading line of the owner's instructions you were given, nothing else.").unwrap();
+    let turn = chat::send(
+        store,
+        &made.id,
+        "Quote verbatim the first heading line of the owner's instructions you were given, nothing else.",
+    )
+    .unwrap();
     assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
     let reply = last(store, &made.id).text;
     assert!(reply.contains("Owner rules for AssCode sessions"), "{reply}");
@@ -225,7 +278,8 @@ fn a_chat_uses_the_web() {
     fs::create_dir(&workspace).unwrap();
     let policy = store.join("policy.toml");
     fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", workspace)).unwrap();
-    asscode_store::settings::save(store, &asscode_store::settings::Settings { web: true, ..Default::default() }).unwrap();
+    asscode_store::settings::save(store, &asscode_store::settings::Settings { web: true, ..Default::default() })
+        .unwrap();
     let made = chat::create(store, Provider::Claude, Some("haiku".into()), Some(policy)).unwrap();
     let turn = chat::send(store, &made.id, "Use web_search to find the official ripgrep repository, then web_fetch its GitHub page and tell me in one sentence what ripgrep is, with the address you read.").unwrap();
     assert_eq!(chat::turn_worker(store, &made.id, turn), 0, "{:?}", last(store, &made.id));
@@ -243,25 +297,41 @@ fn evidence_pages_show_the_work_and_never_run_model_text() {
     let made = chat::create(store, Provider::Claude, Some("haiku".into()), None).unwrap();
     let turn = chat::send(store, &made.id, "show me").unwrap();
     let turn_dir = store.join("chats").join(&made.id).join("turns").join(turn.to_string());
-    fs::write(turn_dir.join("tools.jsonl"), r#"{"time":1797070000,"tool":"web_search","args":{"query":"x"},"verdict":"ok","detail":"1 bytes"}
+    fs::write(
+        turn_dir.join("tools.jsonl"),
+        r#"{"time":1797070000,"tool":"web_search","args":{"query":"x"},"verdict":"ok","detail":"1 bytes"}
 {"time":1797070001,"tool":"read_file","args":{"path":".env"},"verdict":"refused","detail":"hidden"}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::write(turn_dir.join("result.json"), r#"{"answer":"x","model_used":"claude-haiku-5-5","tools":null}"#).unwrap();
     // A model answer that tries to inject markup.
     let messages = store.join("chats").join(&made.id).join("messages.jsonl");
     let mut text = fs::read_to_string(&messages).unwrap();
-    text.push_str(&serde_json::to_string(&chat::Message { role: "model".into(), text: "Done <script>alert(1)</script> **ok**".into(), time: 1797070002, turn: Some(turn) }).unwrap());
+    text.push_str(
+        &serde_json::to_string(&chat::Message {
+            role: "model".into(),
+            text: "Done <script>alert(1)</script> **ok**".into(),
+            time: 1797070002,
+            turn: Some(turn),
+        })
+        .unwrap(),
+    );
     text.push('\n');
     fs::write(&messages, text).unwrap();
     // A video the model wrote: listed on the page, never embedded; found for the system video player.
-    asscode_mcp::changes::record(&turn_dir.join("undo"), std::path::Path::new("clips/run.mp4"), None, &[0u8; 2048]).unwrap();
+    asscode_mcp::changes::record(&turn_dir.join("undo"), std::path::Path::new("clips/run.mp4"), None, &[0u8; 2048])
+        .unwrap();
     let page = fs::read_to_string(asscode_core::evidence::chat_page(store, &made.id).unwrap()).unwrap();
     assert!(page.contains("Content-Security-Policy") && page.contains("default-src 'none'"));
     assert!(!page.contains("<script"), "model text became markup");
     assert!(page.contains("&lt;script&gt;") && page.contains("<strong>ok</strong>"));
     assert!(page.contains("web_search") && page.contains("refused") && page.contains("claude-haiku-5-5"));
     assert!(page.contains("1 tool call(s) were refused") && page.contains("web content is untrusted"));
-    assert!(page.contains("clips/run.mp4") && page.contains("Open videos") && !page.contains("<video"), "video handling");
+    assert!(
+        page.contains("clips/run.mp4") && page.contains("Open videos") && !page.contains("<video"),
+        "video handling"
+    );
     let videos = asscode_core::evidence::videos(store, &made.id);
     assert_eq!(videos.len(), 1);
     assert_eq!(fs::read(&videos[0]).unwrap().len(), 2048);

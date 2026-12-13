@@ -48,7 +48,10 @@ fn dir(store: &Path) -> PathBuf {
 }
 
 fn valid_id(id: &str) -> Result<()> {
-    ensure!(!id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "bad question id");
+    ensure!(
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "bad question id"
+    );
     Ok(())
 }
 
@@ -69,7 +72,10 @@ pub fn ask(store: &Path, question: &str, options: Vec<Choice>, multiple: bool, o
     let mut labels = std::collections::HashSet::new();
     for option in &options {
         let label = option.label.trim();
-        ensure!(!label.is_empty() && label.chars().count() <= 120, "each option needs a label of at most 120 characters");
+        ensure!(
+            !label.is_empty() && label.chars().count() <= 120,
+            "each option needs a label of at most 120 characters"
+        );
         ensure!(option.description.chars().count() <= 600, "an option's description can be at most 600 characters");
         ensure!(labels.insert(label.to_owned()), "two options have the same label");
     }
@@ -98,7 +104,9 @@ pub fn pending(store: &Path) -> Vec<Question> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".answer.json")))
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| name.ends_with(".json") && !name.ends_with(".answer.json"))
+        })
         .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
         .collect();
     found.sort_by_key(|question| (question.time, question.id.clone()));
@@ -146,7 +154,10 @@ mod tests {
     use super::*;
 
     fn options() -> Vec<Choice> {
-        vec![Choice { label: "Slots (Recommended)".into(), description: "Three save slots".into() }, Choice { label: "Autosave".into(), description: String::new() }]
+        vec![
+            Choice { label: "Slots (Recommended)".into(), description: "Three save slots".into() },
+            Choice { label: "Autosave".into(), description: String::new() },
+        ]
     }
 
     #[test]
@@ -156,16 +167,31 @@ mod tests {
         let id = ask(store, "How should saving work?", options(), false, Path::new("/x")).unwrap();
         assert_eq!(pending(store).len(), 1);
         assert!(take_answer(store, &id).is_none());
-        assert!(answer(store, &id, &Answer { chosen: vec!["Nope".into()], ..Default::default() }).is_err(), "unknown option");
-        assert!(answer(store, &id, &Answer { chosen: vec!["Autosave".into(), "Slots (Recommended)".into()], ..Default::default() }).is_err(), "one option only");
+        assert!(
+            answer(store, &id, &Answer { chosen: vec!["Nope".into()], ..Default::default() }).is_err(),
+            "unknown option"
+        );
+        assert!(
+            answer(
+                store,
+                &id,
+                &Answer { chosen: vec!["Autosave".into(), "Slots (Recommended)".into()], ..Default::default() }
+            )
+            .is_err(),
+            "one option only"
+        );
         assert!(answer(store, &id, &Answer::default()).is_err(), "empty answer");
-        answer(store, &id, &Answer { chosen: vec!["Autosave".into()], text: "every 5 minutes".into(), skipped: false }).unwrap();
+        answer(store, &id, &Answer { chosen: vec!["Autosave".into()], text: "every 5 minutes".into(), skipped: false })
+            .unwrap();
         assert!(pending(store).is_empty());
         assert_eq!(take_answer(store, &id).unwrap().text, "every 5 minutes");
         assert!(take_answer(store, &id).is_none(), "taken once");
         assert!(ask(store, "?", vec![options()[0].clone()], false, Path::new("/x")).is_err(), "needs two options");
         let id = ask(store, "Again?", options(), false, Path::new("/x")).unwrap();
         assert!(withdraw(store, &id).is_none() && pending(store).is_empty());
-        assert!(answer(store, &id, &Answer { skipped: true, ..Default::default() }).is_err(), "withdrawn questions cannot be answered");
+        assert!(
+            answer(store, &id, &Answer { skipped: true, ..Default::default() }).is_err(),
+            "withdrawn questions cannot be answered"
+        );
     }
 }

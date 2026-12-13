@@ -27,7 +27,8 @@ fn request(url: &str, method: &str, path: &str, body: Option<&Value>) -> Result<
 /// A request with a body given as JSON text (kept exactly as written, key order included).
 fn request_bytes(url: &str, method: &str, path: &str, body: &[u8]) -> Result<BufReader<TcpStream>> {
     let (mut stream, host) = connect(url)?;
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n");
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n");
     if !body.is_empty() {
         head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
@@ -68,7 +69,12 @@ fn response_head(reader: &mut impl BufRead) -> Result<(bool, Option<usize>)> {
 }
 
 /// Calls `line` with every complete line of the body.
-fn body_lines(reader: &mut impl BufRead, chunked: bool, length: Option<usize>, line: &mut dyn FnMut(&str) -> Result<bool>) -> Result<()> {
+fn body_lines(
+    reader: &mut impl BufRead,
+    chunked: bool,
+    length: Option<usize>,
+    line: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<()> {
     fn feed(bytes: &[u8], pending: &mut Vec<u8>, line: &mut dyn FnMut(&str) -> Result<bool>) -> Result<bool> {
         pending.extend_from_slice(bytes);
         while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
@@ -84,7 +90,8 @@ fn body_lines(reader: &mut impl BufRead, chunked: bool, length: Option<usize>, l
         loop {
             let mut size = String::new();
             reader.read_line(&mut size)?;
-            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16).context("bad chunk size")?;
+            let size =
+                usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16).context("bad chunk size")?;
             if size == 0 {
                 break;
             }
@@ -131,7 +138,12 @@ pub fn ollama_models(url: &str) -> Result<Vec<String>> {
     Ok(models)
 }
 
-pub fn ollama_chat(url: &str, model: &str, prompt: &str, on_text: &mut dyn FnMut(&str) -> Result<()>) -> Result<String> {
+pub fn ollama_chat(
+    url: &str,
+    model: &str,
+    prompt: &str,
+    on_text: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<String> {
     let body = json!({"model": model, "stream": true, "messages": [{"role": "user", "content": prompt}]});
     let mut reader = request(url, "POST", "/api/chat", Some(&body))?;
     let (chunked, length) = response_head(&mut reader)?;
@@ -211,7 +223,10 @@ mod tests {
             let mut buffer = [0u8; 4096];
             let complete = |request: &str| {
                 let Some((head, body)) = request.split_once("\r\n\r\n") else { return false };
-                let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).and_then(|n| n.parse::<usize>().ok());
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .and_then(|n| n.parse::<usize>().ok());
                 length.is_some_and(|length| body.len() >= length)
             };
             while !complete(&request) {
@@ -219,13 +234,18 @@ mod tests {
                 assert!(read > 0, "request ended early: {request}");
                 request.push_str(&String::from_utf8_lossy(&buffer[..read]));
             }
-            let lines = ["{\"message\":{\"content\":\"po\"},\"done\":false}\n", "{\"message\":{\"content\":\"ng\"},\"done\":true}\n"];
+            let lines = [
+                "{\"message\":{\"content\":\"po\"},\"done\":false}\n",
+                "{\"message\":{\"content\":\"ng\"},\"done\":true}\n",
+            ];
             let mut body = String::new();
             for line in lines {
                 body.push_str(&format!("{:x}\r\n{line}\r\n", line.len()));
             }
             body.push_str("0\r\n\r\n");
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes()).unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes())
+                .unwrap();
             request
         });
         let mut pieces = Vec::new();

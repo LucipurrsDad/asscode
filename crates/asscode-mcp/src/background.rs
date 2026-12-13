@@ -60,7 +60,8 @@ pub fn runner(dir: &Path) -> Option<i32> {
     let pid: i32 = fs::read_to_string(dir.join("runner.pid")).ok()?.trim().parse().ok()?;
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let wanted = dir.as_os_str().as_encoded_bytes();
-    (cmdline.windows(9).any(|part| part == b"_bash-job") && cmdline.windows(wanted.len()).any(|part| part == wanted)).then_some(pid)
+    (cmdline.windows(9).any(|part| part == b"_bash-job") && cmdline.windows(wanted.len()).any(|part| part == wanted))
+        .then_some(pid)
 }
 
 /// Jobs still running (by id).
@@ -125,10 +126,13 @@ pub fn run_job(dir: &Path) -> anyhow::Result<()> {
     let spec: Spec = serde_json::from_slice(&fs::read(dir.join("spec.json"))?)?;
     // Everything the command prints goes to the log, so it can be read while it runs.
     let script = format!("exec > /asscode-log/output.log 2>&1\n{}", spec.command);
-    let outcome = spec.plan.run(&script, Duration::from_secs(spec.timeout_secs.clamp(1, MAX_SECONDS)), Some(&dir.join("log")));
+    let outcome =
+        spec.plan.run(&script, Duration::from_secs(spec.timeout_secs.clamp(1, MAX_SECONDS)), Some(&dir.join("log")));
     let ended = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let done = match outcome {
-        Ok(output) => Done { code: output.code, signal: output.signal, timed_out: output.timed_out, error: String::new(), ended },
+        Ok(output) => {
+            Done { code: output.code, signal: output.signal, timed_out: output.timed_out, error: String::new(), ended }
+        }
         Err(error) => Done { code: None, signal: None, timed_out: false, error: format!("{error:#}"), ended },
     };
     let temporary = dir.join("done.json.new");

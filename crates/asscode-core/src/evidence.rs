@@ -87,10 +87,16 @@ fn diff_html(diff: &str) -> String {
 
 fn image_type(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
-    [(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp")]
-        .iter()
-        .find(|(extension, _)| lower.ends_with(extension))
-        .map(|(_, kind)| *kind)
+    [
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".gif", "image/gif"),
+        (".webp", "image/webp"),
+    ]
+    .iter()
+    .find(|(extension, _)| lower.ends_with(extension))
+    .map(|(_, kind)| *kind)
 }
 
 fn is_video(path: &str) -> bool {
@@ -154,7 +160,8 @@ fn calls_html(calls: &[Value]) -> String {
     if calls.is_empty() {
         return "<p class=\"muted\">No tool calls.</p>".into();
     }
-    let mut out = String::from("<table><tr><th>Time</th><th>Tool</th><th>Result</th><th>Arguments</th><th>Detail</th></tr>");
+    let mut out =
+        String::from("<table><tr><th>Time</th><th>Tool</th><th>Result</th><th>Arguments</th><th>Detail</th></tr>");
     for call in calls {
         let verdict = call["verdict"].as_str().unwrap_or("?");
         let class = match verdict {
@@ -177,7 +184,8 @@ fn calls_html(calls: &[Value]) -> String {
 }
 
 fn changes_html(runs: &[&Run]) -> String {
-    let changes: Vec<(&Run, &asscode_mcp::changes::Change)> = runs.iter().flat_map(|run| run.changes.iter().map(move |change| (*run, change))).collect();
+    let changes: Vec<(&Run, &asscode_mcp::changes::Change)> =
+        runs.iter().flat_map(|run| run.changes.iter().map(move |change| (*run, change))).collect();
     if changes.is_empty() {
         return String::new();
     }
@@ -197,7 +205,11 @@ fn changes_html(runs: &[&Run]) -> String {
         if is_video(&checkpoint.path) && !checkpoint.deleted {
             // Videos are not played in the page: AssCode's Open videos button hands them to the system video player.
             let size = fs::metadata(run.undo.join(format!("{}.after", checkpoint.seq))).map_or(0, |meta| meta.len());
-            let place = run.workspace.as_ref().map(|workspace| workspace.join(&checkpoint.path).display().to_string()).unwrap_or_default();
+            let place = run
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.join(&checkpoint.path).display().to_string())
+                .unwrap_or_default();
             let _ = write!(
                 out,
                 "<p>Video, {:.1} MB{}. Open it with <b>Open videos</b> in AssCode (it plays in your system video player).</p>",
@@ -234,17 +246,30 @@ fn caveats(runs: &[&Run], tools_on: bool) -> Vec<String> {
             notes.push(format!("Stopped: {stopped}"));
         }
         // Judged again with the current detector (a stored flag may come from an older, stricter one).
-        if run.result.as_ref().and_then(|result| result["answer"].as_str()).is_some_and(asscode_providers::pretend_tool_calls) {
-            notes.push("The answer contains text that imitates tool calls; anything described there did not run.".into());
+        if run
+            .result
+            .as_ref()
+            .and_then(|result| result["answer"].as_str())
+            .is_some_and(asscode_providers::pretend_tool_calls)
+        {
+            notes.push(
+                "The answer contains text that imitates tool calls; anything described there did not run.".into(),
+            );
         }
     }
     let refused = runs.iter().flat_map(|run| &run.calls).filter(|call| call["verdict"] == "refused").count();
     if refused > 0 {
         notes.push(format!("{refused} tool call(s) were refused (see the table)."));
     }
-    let web = runs.iter().flat_map(|run| &run.calls).filter(|call| call["tool"].as_str().is_some_and(|tool| tool.starts_with("web_"))).count();
+    let web = runs
+        .iter()
+        .flat_map(|run| &run.calls)
+        .filter(|call| call["tool"].as_str().is_some_and(|tool| tool.starts_with("web_")))
+        .count();
     if web > 0 {
-        notes.push(format!("{web} web search or page read(s): web content is untrusted and was only used as information."));
+        notes.push(format!(
+            "{web} web search or page read(s): web content is untrusted and was only used as information."
+        ));
     }
     let undone = runs.iter().flat_map(|run| &run.changes).filter(|change| change.undone).count();
     if undone > 0 {
@@ -252,7 +277,9 @@ fn caveats(runs: &[&Run], tools_on: bool) -> Vec<String> {
     }
     let external = runs.iter().flat_map(|run| &run.calls).filter(|call| call["verdict"] == "external").count();
     if external > 0 {
-        notes.push(format!("{external} call(s) went to the owner's own MCP servers, outside AssCode's sandbox and undo."));
+        notes.push(format!(
+            "{external} call(s) went to the owner's own MCP servers, outside AssCode's sandbox and undo."
+        ));
     }
     notes.push("Tests or checks the model reports are only as good as the tool output on this page; nothing else was verified.".into());
     notes
@@ -272,7 +299,8 @@ fn page(title: &str, subtitle: &str, body: &str) -> String {
 fn write_page(store: &Path, name: &str, html: &str) -> Result<PathBuf> {
     let dir = store.join("evidence");
     fs::create_dir_all(&dir)?;
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(120).collect();
+    let safe: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(120).collect();
     let path = dir.join(format!("{safe}.html"));
     fs::write(&path, html)?;
     Ok(path)
@@ -297,7 +325,8 @@ fn videos_of(runs: &[Run]) -> Vec<PathBuf> {
             if change.undone || checkpoint.deleted || !is_video(&checkpoint.path) {
                 continue;
             }
-            let live = run.workspace.as_ref().map(|workspace| workspace.join(&checkpoint.path)).filter(|path| path.is_file());
+            let live =
+                run.workspace.as_ref().map(|workspace| workspace.join(&checkpoint.path)).filter(|path| path.is_file());
             let saved = run.undo.join(format!("{}.after", checkpoint.seq));
             // The saved copy has no extension, and desktops pick the player by name: give it its real name.
             let named = || -> Option<PathBuf> {
@@ -360,26 +389,52 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
     let mut body = facts(&[
         ("State", task.state.clone()),
         ("Provider", provider),
-        ("Model", match &used { Some(used) => format!("{chosen} (the CLI reported {used})"), None => chosen }),
-        ("AssCode tools", if tools_on { format!("on, in {}", workspace.unwrap_or_else(|| "?".into())) } else { "off".into() }),
+        (
+            "Model",
+            match &used {
+                Some(used) => format!("{chosen} (the CLI reported {used})"),
+                None => chosen,
+            },
+        ),
+        (
+            "AssCode tools",
+            if tools_on { format!("on, in {}", workspace.unwrap_or_else(|| "?".into())) } else { "off".into() },
+        ),
         ("Attempts", attempts.len().to_string()),
         ("Tool calls", runs.iter().map(|run| run.calls.len()).sum::<usize>().to_string()),
         ("Last update", date(task.updated_at)),
     ]);
     let notes = caveats(&runs, tools_on);
-    let _ = write!(body, "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
-        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>());
+    let _ = write!(
+        body,
+        "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
+        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>()
+    );
     if let Some(result) = &last {
-        let _ = write!(body, "<section class=\"card answer\"><h2>Answer</h2>{}</section>", markdown(result["answer"].as_str().unwrap_or("")));
+        let _ = write!(
+            body,
+            "<section class=\"card answer\"><h2>Answer</h2>{}</section>",
+            markdown(result["answer"].as_str().unwrap_or(""))
+        );
     }
-    let _ = write!(body, "<section class=\"card\"><h2>Tool calls</h2>{}</section>", calls_html(&runs.iter().flat_map(|run| run.calls.clone()).collect::<Vec<_>>()));
+    let _ = write!(
+        body,
+        "<section class=\"card\"><h2>Tool calls</h2>{}</section>",
+        calls_html(&runs.iter().flat_map(|run| run.calls.clone()).collect::<Vec<_>>())
+    );
     body.push_str(&changes_html(&runs));
-    if let Some(prompt) = spec.as_ref().and_then(|spec| spec.steps.iter().find_map(|step| match step {
-        crate::queue::Step::Provider { prompt, .. } => fs::read_to_string(prompt).ok(),
-        _ => None,
-    })) {
-        let _ = write!(body, "<section class=\"card\"><details><summary>The request ({} characters)</summary><pre>{}</pre></details></section>",
-            prompt.chars().count(), escape(&prompt));
+    if let Some(prompt) = spec.as_ref().and_then(|spec| {
+        spec.steps.iter().find_map(|step| match step {
+            crate::queue::Step::Provider { prompt, .. } => fs::read_to_string(prompt).ok(),
+            _ => None,
+        })
+    }) {
+        let _ = write!(
+            body,
+            "<section class=\"card\"><details><summary>The request ({} characters)</summary><pre>{}</pre></details></section>",
+            prompt.chars().count(),
+            escape(&prompt)
+        );
     }
     let mut timeline = String::new();
     let mut after = 0;
@@ -388,11 +443,20 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
         let Some(last_event) = events.last() else { break };
         after = last_event.sequence;
         for event in events.iter().filter(|event| event.key == key) {
-            let _ = write!(timeline, "<tr><td class=\"muted\">{}</td><td>{}</td><td>{}</td></tr>", escape(&date(event.time)), escape(&event.state), escape(&event.reason));
+            let _ = write!(
+                timeline,
+                "<tr><td class=\"muted\">{}</td><td>{}</td><td>{}</td></tr>",
+                escape(&date(event.time)),
+                escape(&event.state),
+                escape(&event.reason)
+            );
         }
     }
     if !timeline.is_empty() {
-        let _ = write!(body, "<section class=\"card\"><h2>Timeline</h2><table><tr><th>Time</th><th>State</th><th>Reason</th></tr>{timeline}</table></section>");
+        let _ = write!(
+            body,
+            "<section class=\"card\"><h2>Timeline</h2><table><tr><th>Time</th><th>State</th><th>Reason</th></tr>{timeline}</table></section>"
+        );
     }
     write_page(store, &format!("job-{key}"), &page(&task.title, "AssCode job evidence", &body))
 }
@@ -408,7 +472,8 @@ pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
         .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
         .collect();
     numbers.sort();
-    let turns: Vec<(u32, Run)> = numbers.iter().map(|number| (*number, read_run(&turns_dir.join(number.to_string())))).collect();
+    let turns: Vec<(u32, Run)> =
+        numbers.iter().map(|number| (*number, read_run(&turns_dir.join(number.to_string())))).collect();
     let runs: Vec<&Run> = turns.iter().map(|(_, run)| run).collect();
     let used = turns.iter().rev().find_map(|(_, run)| run.result.as_ref()?["model_used"].as_str().map(String::from));
     let workspace = chat
@@ -419,15 +484,30 @@ pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
     let model = chat.model.clone().unwrap_or_else(|| "default".into());
     let mut body = facts(&[
         ("Provider", format!("{:?}", chat.provider)),
-        ("Model", match &used { Some(used) => format!("{model} (the CLI reported {used})"), None => model }),
-        ("AssCode tools", match &workspace { Some(workspace) => format!("on, in {workspace}"), None => "off".into() }),
+        (
+            "Model",
+            match &used {
+                Some(used) => format!("{model} (the CLI reported {used})"),
+                None => model,
+            },
+        ),
+        (
+            "AssCode tools",
+            match &workspace {
+                Some(workspace) => format!("on, in {workspace}"),
+                None => "off".into(),
+            },
+        ),
         ("Messages", chat::messages(store, id).len().to_string()),
         ("Tool calls", runs.iter().map(|run| run.calls.len()).sum::<usize>().to_string()),
         ("Started", date(chat.created as i64)),
     ]);
     let notes = caveats(&runs, chat.policy.is_some());
-    let _ = write!(body, "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
-        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>());
+    let _ = write!(
+        body,
+        "<section class=\"card\"><h2>Not proven by this page</h2><ul>{}</ul></section>",
+        notes.iter().map(|note| format!("<li>{}</li>", escape(note))).collect::<String>()
+    );
     body.push_str("<section class=\"card answer\"><h2>Conversation</h2>");
     for message in chat::messages(store, id) {
         let who = match message.role.as_str() {
@@ -435,12 +515,22 @@ pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
             "model" => "Model",
             _ => "AssCode",
         };
-        let _ = write!(body, "<h3>{who} <span class=\"muted\">{}</span></h3>{}", escape(&date(message.time as i64)), markdown(&message.text));
+        let _ = write!(
+            body,
+            "<h3>{who} <span class=\"muted\">{}</span></h3>{}",
+            escape(&date(message.time as i64)),
+            markdown(&message.text)
+        );
         if message.role == "model"
             && let Some((_, run)) = turns.iter().find(|(number, _)| Some(*number) == message.turn)
             && !run.calls.is_empty()
         {
-            let _ = write!(body, "<details><summary>{} tool call(s) for this answer</summary>{}</details>", run.calls.len(), calls_html(&run.calls));
+            let _ = write!(
+                body,
+                "<details><summary>{} tool call(s) for this answer</summary>{}</details>",
+                run.calls.len(),
+                calls_html(&run.calls)
+            );
         }
     }
     body.push_str("</section>");
@@ -454,7 +544,8 @@ mod tests {
 
     #[test]
     fn model_text_can_never_become_markup() {
-        let hostile = "Hi <script>alert(1)</script> <img src=x onerror=alert(2)> [x](javascript:alert(3)) **bold** `code`";
+        let hostile =
+            "Hi <script>alert(1)</script> <img src=x onerror=alert(2)> [x](javascript:alert(3)) **bold** `code`";
         let html = markdown(hostile);
         assert!(!html.contains("<script") && !html.contains("<img") && !html.contains("javascript:"), "{html}");
         assert!(html.contains("<strong>bold</strong>") && html.contains("<code>code</code>"));

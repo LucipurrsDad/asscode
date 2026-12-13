@@ -34,7 +34,10 @@ impl Places {
             anyhow::bail!("tests never use the owner's real config (no private XDG_CONFIG_HOME under /tmp)");
         }
         let home = PathBuf::from(std::env::var_os("HOME").context("no home folder")?);
-        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config"));
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
         Ok(Self { policy: config.join("asscode/policies/folders.toml"), home })
     }
 
@@ -53,7 +56,14 @@ fn table(path: &Path) -> Result<toml::Table> {
 }
 
 fn paths(table: &toml::Table, key: &str) -> Vec<PathBuf> {
-    table.get(key).and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(PathBuf::from).collect()
+    table
+        .get(key)
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn set_paths(table: &mut toml::Table, key: &str, paths: &[PathBuf]) {
@@ -65,10 +75,7 @@ fn set_paths(table: &mut toml::Table, key: &str, paths: &[PathBuf]) {
 pub fn list(places: &Places) -> Result<Vec<Folder>> {
     let table = table(&places.policy)?;
     let protected = paths(&table, "protected");
-    Ok(paths(&table, "folders")
-        .into_iter()
-        .map(|path| Folder { read_only: protected.contains(&path), path })
-        .collect())
+    Ok(paths(&table, "folders").into_iter().map(|path| Folder { read_only: protected.contains(&path), path }).collect())
 }
 
 /// Write `table` and check it with the real loader; on refusal the previous file comes back and the loader's reason
@@ -109,7 +116,10 @@ fn check(folder: &Path, home: &Path) -> Result<PathBuf> {
         "choose a project folder, not your home folder or one that contains it (a model would see your keys and settings)"
     );
     for private in [".ssh", ".gnupg", ".config", ".local/share", ".claude", ".codex", ".mozilla", ".password-store"] {
-        ensure!(!folder.starts_with(home.join(private)), "that folder holds private settings or keys; choose a project folder");
+        ensure!(
+            !folder.starts_with(home.join(private)),
+            "that folder holds private settings or keys; choose a project folder"
+        );
     }
     Ok(folder)
 }
@@ -131,7 +141,8 @@ pub fn add(places: &Places, folder: &Path) -> Result<PathBuf> {
     folders.push(folder.clone());
     set_paths(&mut table, "folders", &folders);
     // Read-only extras for bash that are now inside a folder are covered by it.
-    let extras: Vec<PathBuf> = paths(&table, "read_only").into_iter().filter(|extra| !folders.iter().any(|f| extra.starts_with(f))).collect();
+    let extras: Vec<PathBuf> =
+        paths(&table, "read_only").into_iter().filter(|extra| !folders.iter().any(|f| extra.starts_with(f))).collect();
     set_paths(&mut table, "read_only", &extras);
     save(places, table)?.context("internal: no folders after adding one")
 }
@@ -152,7 +163,11 @@ pub fn remove(places: &Places, folder: &Path) -> Result<Option<PathBuf>> {
 /// Models may read a folder but never change anything in it (or the other way round).
 pub fn set_read_only(places: &Places, folder: &Path, read_only: bool) -> Result<PathBuf> {
     let mut table = table(&places.policy)?;
-    ensure!(paths(&table, "folders").iter().any(|listed| listed == folder), "{} is not one of your folders", folder.display());
+    ensure!(
+        paths(&table, "folders").iter().any(|listed| listed == folder),
+        "{} is not one of your folders",
+        folder.display()
+    );
     let mut protected: Vec<PathBuf> = paths(&table, "protected").into_iter().filter(|path| path != folder).collect();
     if read_only {
         protected.push(folder.to_path_buf());
@@ -204,7 +219,10 @@ mod tests {
         let places = Places::under(&home);
         let policy = add(&places, &games).unwrap();
         add(&places, &notes).unwrap();
-        assert_eq!(list(&places).unwrap().iter().map(|f| f.path.clone()).collect::<Vec<_>>(), vec![games.clone(), notes.clone()]);
+        assert_eq!(
+            list(&places).unwrap().iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+            vec![games.clone(), notes.clone()]
+        );
         let (profile, _) = asscode_policy::profile::Profile::load(&policy).unwrap();
         assert_eq!(profile.workspace, home.canonicalize().unwrap(), "two folders: their common parent");
         assert!(add(&places, &games).is_err(), "no duplicates");

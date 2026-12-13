@@ -25,10 +25,7 @@ enum State {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
     Idle,
-    ExecutionEnded {
-        exit_status: Option<i32>,
-        timed_out: bool,
-    },
+    ExecutionEnded { exit_status: Option<i32>, timed_out: bool },
 }
 
 #[derive(Serialize)]
@@ -56,15 +53,9 @@ pub fn decide(input: impl Read) -> Result<Decision> {
     const MAX_EVENT: u64 = 4096;
     let mut bytes = Vec::new();
     input.take(MAX_EVENT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_EVENT,
-        "lifecycle event exceeds byte limit"
-    );
+    ensure!(bytes.len() as u64 <= MAX_EVENT, "lifecycle event exceeds byte limit");
     let input: Lifecycle = serde_json::from_slice(&bytes)?;
-    ensure!(
-        (1..=100).contains(&input.max_idle),
-        "invalid idle continuation budget"
-    );
+    ensure!((1..=100).contains(&input.max_idle), "invalid idle continuation budget");
     if !matches!(input.state, State::Active) {
         return Ok(Decision::Stop);
     }
@@ -86,10 +77,7 @@ pub fn decide(input: impl Read) -> Result<Decision> {
                 }
             }
         }
-        Event::ExecutionEnded {
-            exit_status,
-            timed_out,
-        } => Decision::Block {
+        Event::ExecutionEnded { exit_status, timed_out } => Decision::Block {
             idle_count: input.idle_count,
             operation: "execution_ended",
             reason: "provider execution ended without verified completion",

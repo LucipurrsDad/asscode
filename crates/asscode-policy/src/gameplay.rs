@@ -102,8 +102,7 @@ struct Check {
 }
 
 pub fn verify(contract: &Contract, bytes: &[u8], directory: &Path) -> Result<Value> {
-    let report: Report =
-        serde_json::from_slice(bytes).context("gameplay evidence must contain all six receipts")?;
+    let report: Report = serde_json::from_slice(bytes).context("gameplay evidence must contain all six receipts")?;
     ensure!(
         present(&contract.feature)
             && report.feature == contract.feature
@@ -129,11 +128,7 @@ pub fn verify(contract: &Contract, bytes: &[u8], directory: &Path) -> Result<Val
     ensure!(
         !implementation.code.is_empty()
             && !implementation.assets.is_empty()
-            && implementation
-                .code
-                .iter()
-                .chain(&implementation.assets)
-                .all(Artifact::valid),
+            && implementation.code.iter().chain(&implementation.assets).all(Artifact::valid),
         "implementation requires code and asset evidence"
     );
     let compilation = &report.compilation;
@@ -143,8 +138,7 @@ pub fn verify(contract: &Contract, bytes: &[u8], directory: &Path) -> Result<Val
     );
     let integration = &report.integration;
     ensure!(
-        integration.build_id == compilation.build_id
-            && integration.production_map == contract.production_map,
+        integration.build_id == compilation.build_id && integration.production_map == contract.production_map,
         "integration is not from the verified build and production map"
     );
     ensure!(
@@ -153,65 +147,41 @@ pub fn verify(contract: &Contract, bytes: &[u8], directory: &Path) -> Result<Val
     );
     for actor in &contract.actors {
         ensure!(
-            integration
-                .references
-                .iter()
-                .any(|link| link.actor == *actor
-                    && implementation
-                        .code
-                        .iter()
-                        .chain(&implementation.assets)
-                        .any(|item| item.reference == link.implementation)),
+            integration.references.iter().any(|link| link.actor == *actor
+                && implementation
+                    .code
+                    .iter()
+                    .chain(&implementation.assets)
+                    .any(|item| item.reference == link.implementation)),
             "production actor `{actor}` has no reference to the implementation"
         );
     }
     let activation = &report.activation;
     ensure!(
-        activation.run.matches(contract, compilation)
-            && activation.observed_enabled
-            && activation.observation.valid(),
+        activation.run.matches(contract, compilation) && activation.observed_enabled && activation.observation.valid(),
         "activation must be observed in the production gameplay run"
     );
     ensure!(
         activation.run.run_id == report.runtime.run.run_id,
         "runtime verification must use the run where activation was observed"
     );
-    report.runtime.verify(
-        contract,
-        compilation,
-        &contract.runtime_checks,
-        "runtime verification",
-    )?;
-    report.regression.verify(
-        contract,
-        compilation,
-        &contract.regression_checks,
-        "regression",
-    )?;
+    report.runtime.verify(contract, compilation, &contract.runtime_checks, "runtime verification")?;
+    report.regression.verify(contract, compilation, &contract.regression_checks, "regression")?;
     for artifact in implementation
         .code
         .iter()
         .chain(&implementation.assets)
         .chain([&compilation.log, &activation.observation])
-        .chain(
-            report
-                .runtime
-                .checks
-                .iter()
-                .chain(&report.regression.checks)
-                .map(|check| &check.evidence),
-        )
+        .chain(report.runtime.checks.iter().chain(&report.regression.checks).map(|check| &check.evidence))
     {
         artifact.verify_file(directory)?;
     }
-    Ok(
-        json!({"feature": report.feature, "workspace_revision": report.workspace_revision,
+    Ok(json!({"feature": report.feature, "workspace_revision": report.workspace_revision,
         "production_map": contract.production_map, "build_id": compilation.build_id,
         "implementation": report.implementation.id, "compilation": report.compilation.id,
         "integration": report.integration.id, "activation": report.activation.id,
         "runtime": report.runtime.id, "regression": report.regression.id,
-        "runtime_passed": report.runtime.checks.len(), "regression_passed": report.regression.checks.len()}),
-    )
+        "runtime_passed": report.runtime.checks.len(), "regression_passed": report.regression.checks.len()}))
 }
 
 impl LiveRun {
@@ -224,17 +194,8 @@ impl LiveRun {
 }
 
 impl Observation {
-    fn verify(
-        &self,
-        contract: &Contract,
-        build: &Compilation,
-        names: &[String],
-        label: &str,
-    ) -> Result<()> {
-        ensure!(
-            self.run.matches(contract, build),
-            "{label} requires production gameplay on the verified build"
-        );
+    fn verify(&self, contract: &Contract, build: &Compilation, names: &[String], label: &str) -> Result<()> {
+        ensure!(self.run.matches(contract, build), "{label} requires production gameplay on the verified build");
         let required: HashSet<_> = names.iter().collect();
         let observed: HashSet<_> = self.checks.iter().map(|check| &check.name).collect();
         ensure!(
@@ -242,10 +203,7 @@ impl Observation {
                 && required.len() == names.len()
                 && observed.len() == self.checks.len()
                 && required.is_subset(&observed)
-                && self
-                    .checks
-                    .iter()
-                    .all(|check| present(&check.name) && check.passed && check.evidence.valid()),
+                && self.checks.iter().all(|check| present(&check.name) && check.passed && check.evidence.valid()),
             "{label} contains a failed, missing, duplicate, or unverified check"
         );
         Ok(())
@@ -262,8 +220,7 @@ impl Artifact {
         const MAX_FILE: u64 = 256 * 1024 * 1024;
         let path = Path::new(&self.reference);
         ensure!(
-            path.components()
-                .all(|part| matches!(part, Component::Normal(_))),
+            path.components().all(|part| matches!(part, Component::Normal(_))),
             "gameplay evidence reference is outside the trusted bundle"
         );
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -313,8 +270,5 @@ fn present(value: &str) -> bool {
 }
 
 fn hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }

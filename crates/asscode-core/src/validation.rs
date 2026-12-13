@@ -56,32 +56,20 @@ pub fn python_cases(workspace: &Path, input: impl Read) -> Result<TestReport> {
     const MAX_CONTRACT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
     input.take(MAX_CONTRACT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_CONTRACT,
-        "case contract exceeds byte limit"
-    );
+    ensure!(bytes.len() as u64 <= MAX_CONTRACT, "case contract exceeds byte limit");
     let contract: Contract = serde_json::from_slice(&bytes)?;
-    ensure!(
-        (1..=32).contains(&contract.cases.len()),
-        "test contract must contain 1–32 cases"
-    );
+    ensure!((1..=32).contains(&contract.cases.len()), "test contract must contain 1–32 cases");
     ensure!(
         contract.function.len() <= 128
             && !contract.function.is_empty()
-            && contract
-                .function
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            && contract.function.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
         "invalid candidate function"
     );
     let mut outcomes = Vec::new();
     for (index, case) in contract.cases.iter().enumerate() {
         let input = serde_json::to_string(&case.args)?;
         ensure!(input.len() <= 8192, "case arguments exceed byte limit");
-        let source = Path::new("/workspace")
-            .join(&contract.source)
-            .display()
-            .to_string();
+        let source = Path::new("/workspace").join(&contract.source).display().to_string();
         let args = [
             "-I".to_owned(),
             "-B".to_owned(),
@@ -120,12 +108,5 @@ pub fn python_cases(workspace: &Path, input: impl Read) -> Result<TestReport> {
     }
     let passed = outcomes.iter().filter(|item| item.passed).count();
     let failed = outcomes.len() - passed;
-    Ok(TestReport {
-        total: outcomes.len(),
-        passed,
-        failed,
-        skipped: 0,
-        exit_status: u8::from(failed != 0),
-        outcomes,
-    })
+    Ok(TestReport { total: outcomes.len(), passed, failed, skipped: 0, exit_status: u8::from(failed != 0), outcomes })
 }

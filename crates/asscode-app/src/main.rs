@@ -1,8 +1,8 @@
 mod backend;
 mod chat_ui;
-mod glass;
 mod folders;
 mod folders_ui;
+mod glass;
 mod memory_ui;
 mod notify;
 mod questions_ui;
@@ -36,15 +36,16 @@ fn run() -> Result<()> {
         if argument == "--chat-turn" {
             let store = PathBuf::from(args.next().context("expected a store after --chat-turn")?);
             let id = args.next().and_then(|id| id.into_string().ok()).context("expected a chat id")?;
-            let turn: u32 = args.next().and_then(|turn| turn.into_string().ok()).and_then(|turn| turn.parse().ok()).context("expected a turn number")?;
+            let turn: u32 = args
+                .next()
+                .and_then(|turn| turn.into_string().ok())
+                .and_then(|turn| turn.parse().ok())
+                .context("expected a turn number")?;
             std::process::exit(asscode_core::chat::turn_worker(&store, &id, turn));
         }
         if argument == "--supervise" {
             let path = PathBuf::from(args.next().context("expected a store after --supervise")?);
-            ensure!(
-                args.next().is_none(),
-                "unexpected arguments after --supervise"
-            );
+            ensure!(args.next().is_none(), "unexpected arguments after --supervise");
             // Desktop notifications for this store (only the owner's own store), alongside the supervisor.
             let watched = path.clone();
             std::thread::spawn(move || notify::watch(watched));
@@ -66,11 +67,7 @@ fn run() -> Result<()> {
         Some(store) => store,
         None => glib::user_data_dir().join("asscode"),
     };
-    let flags = if testing {
-        gio::ApplicationFlags::NON_UNIQUE
-    } else {
-        gio::ApplicationFlags::empty()
-    };
+    let flags = if testing { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let application = gtk::Application::new(Some(APP_ID), flags);
     let startup_error = Rc::new(RefCell::new(None));
     let error_slot = Rc::clone(&startup_error);
@@ -88,10 +85,6 @@ fn run() -> Result<()> {
     if let Some(error) = startup_error.borrow_mut().take() {
         return Err(error);
     }
-    ensure!(
-        result == glib::ExitCode::SUCCESS,
-        "GTK exited with status {}",
-        result.get()
-    );
+    ensure!(result == glib::ExitCode::SUCCESS, "GTK exited with status {}", result.get());
     Ok(())
 }

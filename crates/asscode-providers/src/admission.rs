@@ -35,7 +35,13 @@ pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result
 }
 
 /// The admission verdict for one Usage Meter reading.
-fn admit_reading(state: &Value, now: f64, min_remaining_percent: f64, provider: Provider, model: Option<&str>) -> Result<()> {
+fn admit_reading(
+    state: &Value,
+    now: f64,
+    min_remaining_percent: f64,
+    provider: Provider,
+    model: Option<&str>,
+) -> Result<()> {
     let tools = state["ai"]["limits"]["tools"].as_array().context("the Usage Meter has no plan-limit readings")?;
     let key = match provider {
         Provider::Claude => "claude",
@@ -50,7 +56,9 @@ fn admit_reading(state: &Value, now: f64, min_remaining_percent: f64, provider: 
     if provider == Provider::Claude {
         match entry["credits_enabled"].as_bool() {
             Some(false) => {}
-            Some(true) => bail!("usage credits / extra usage are switched on for this Claude account, so a job could be billed; turn them off first"),
+            Some(true) => bail!(
+                "usage credits / extra usage are switched on for this Claude account, so a job could be billed; turn them off first"
+            ),
             None => bail!("the Usage Meter does not say whether extra usage is off for Claude; nothing was sent"),
         }
         // A model with a limit of its own (e.g. "Claude Fable"): its window must have room as well.
@@ -98,7 +106,9 @@ mod tests {
 
     #[test]
     fn pretend_tool_calls_are_recognised() {
-        assert!(crate::pretend_tool_calls("I'll look.\n<invoke name=\"Bash\">\n<parameter name=\"command\">ls</parameter>"));
+        assert!(crate::pretend_tool_calls(
+            "I'll look.\n<invoke name=\"Bash\">\n<parameter name=\"command\">ls</parameter>"
+        ));
         assert!(!crate::pretend_tool_calls("Summary\n- plan the suite\n- run step 0 first"));
     }
 
@@ -122,7 +132,10 @@ mod tests {
     fn live_verdicts() {
         for model in [None, Some("fable"), Some("opus"), Some("sonnet"), Some("haiku")] {
             let verdict = admit(&Config::load().unwrap(), Provider::Claude, model);
-            eprintln!("LIVE {model:?}: {}", verdict.map(|()| "admitted".to_owned()).unwrap_or_else(|error| format!("{error:#}")));
+            eprintln!(
+                "LIVE {model:?}: {}",
+                verdict.map(|()| "admitted".to_owned()).unwrap_or_else(|error| format!("{error:#}"))
+            );
         }
     }
 

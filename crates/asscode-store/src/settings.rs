@@ -75,8 +75,14 @@ pub fn request(store: &Path, setting: &str, reason: &str) -> Result<String> {
         return Ok(existing.id);
     }
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
-    let request = Request { id: format!("{setting}-{time}"), setting: setting.into(), reason: reason.chars().take(500).collect(), time: (time / 1_000_000_000) as u64 };
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(format!("{}.json", request.id)))?;
+    let request = Request {
+        id: format!("{setting}-{time}"),
+        setting: setting.into(),
+        reason: reason.chars().take(500).collect(),
+        time: (time / 1_000_000_000) as u64,
+    };
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(format!("{}.json", request.id)))?;
     file.write_all(&serde_json::to_vec(&request)?)?;
     Ok(request.id)
 }
@@ -99,7 +105,10 @@ pub fn pending(store: &Path) -> Vec<Request> {
 
 /// The owner answered: drop the request (the setting itself is changed with `save`).
 pub fn answer(store: &Path, id: &str) -> Result<()> {
-    anyhow::ensure!(id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'), "bad request id");
+    anyhow::ensure!(
+        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        "bad request id"
+    );
     match fs::remove_file(requests(store).join(format!("{id}.json"))) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

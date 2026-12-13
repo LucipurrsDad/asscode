@@ -93,7 +93,8 @@ pub fn save(store: &Path, chat: &Chat) -> Result<()> {
 }
 
 pub fn load(store: &Path, id: &str) -> Result<Chat> {
-    serde_json::from_slice(&fs::read(dir(store, id)?.join("chat.json")).context("no such chat")?).context("damaged chat")
+    serde_json::from_slice(&fs::read(dir(store, id)?.join("chat.json")).context("no such chat")?)
+        .context("damaged chat")
 }
 
 /// Every chat, most recently used first.
@@ -111,7 +112,11 @@ pub fn list(store: &Path) -> Vec<Chat> {
 pub fn messages(store: &Path, id: &str) -> Vec<Message> {
     let Ok(dir) = dir(store, id) else { return vec![] };
     let Ok(file) = File::open(dir.join("messages.jsonl")) else { return vec![] };
-    BufReader::new(file).lines().map_while(|line| line.ok()).filter_map(|line| serde_json::from_str(&line).ok()).collect()
+    BufReader::new(file)
+        .lines()
+        .map_while(|line| line.ok())
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect()
 }
 
 /// A note from AssCode itself in the conversation (for example "stopped by you").
@@ -136,7 +141,8 @@ pub fn save_tabs(store: &Path, ids: &[String]) -> Result<()> {
 }
 
 fn append(store: &Path, id: &str, message: &Message) -> Result<()> {
-    let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(dir(store, id)?.join("messages.jsonl"))?;
+    let mut file =
+        OpenOptions::new().append(true).create(true).mode(0o600).open(dir(store, id)?.join("messages.jsonl"))?;
     writeln!(file, "{}", serde_json::to_string(message)?)?;
     Ok(())
 }
@@ -189,7 +195,11 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
     append(store, id, &Message { role: "you".into(), text: text.into(), time: now(), turn: Some(number) })?;
     if chat.title == "New chat" {
         let line = text.lines().next().unwrap_or(text);
-        chat.title = if line.chars().count() > 60 { format!("{}…", line.chars().take(59).collect::<String>()) } else { line.to_owned() };
+        chat.title = if line.chars().count() > 60 {
+            format!("{}…", line.chars().take(59).collect::<String>())
+        } else {
+            line.to_owned()
+        };
     }
     chat.updated = now();
     save(store, &chat)?;
@@ -210,7 +220,8 @@ pub fn from_task(store: &Path, key: &str) -> Result<Chat> {
         .iter()
         .rev()
         .find_map(|attempt| {
-            let result: serde_json::Value = serde_json::from_slice(&fs::read(attempt.join("result.json")).ok()?).ok()?;
+            let result: serde_json::Value =
+                serde_json::from_slice(&fs::read(attempt.join("result.json")).ok()?).ok()?;
             result["answer"].as_str().map(String::from)
         })
         .context("this job has no answer to continue from")?;
@@ -242,7 +253,8 @@ pub fn turn_worker(store: &Path, id: &str, number: u32) -> i32 {
     let outcome = (|| -> Result<std::result::Result<String, Stop>> {
         let chat_dir = dir(store, id)?;
         let turn = chat_dir.join("turns").join(number.to_string());
-        let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(chat_dir.join("lock"))?;
+        let lock =
+            OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(chat_dir.join("lock"))?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             bail!("another turn of this chat is running");
         }
@@ -269,9 +281,15 @@ pub fn turn_worker(store: &Path, id: &str, number: u32) -> i32 {
     })();
     let (code, message) = match outcome {
         Ok(Ok(answer)) => (0, Message { role: "model".into(), text: answer, time: now(), turn: Some(number) }),
-        Ok(Err(Stop::Blocked(reason))) => (3, Message { role: "error".into(), text: format!("Not sent: {reason}"), time: now(), turn: Some(number) }),
-        Ok(Err(Stop::Failed(error))) => (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) }),
-        Err(error) => (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) }),
+        Ok(Err(Stop::Blocked(reason))) => {
+            (3, Message { role: "error".into(), text: format!("Not sent: {reason}"), time: now(), turn: Some(number) })
+        }
+        Ok(Err(Stop::Failed(error))) => {
+            (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) })
+        }
+        Err(error) => {
+            (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) })
+        }
     };
     let _ = append(store, id, &message);
     code
@@ -282,7 +300,8 @@ pub fn undoable(store: &Path, id: &str) -> usize {
     turns(store, id)
         .iter()
         .map(|(_, turn)| {
-            asscode_mcp::changes::changes(&turn.join("undo")).map_or(0, |changes| changes.iter().filter(|change| !change.undone).count())
+            asscode_mcp::changes::changes(&turn.join("undo"))
+                .map_or(0, |changes| changes.iter().filter(|change| !change.undone).count())
         })
         .sum()
 }

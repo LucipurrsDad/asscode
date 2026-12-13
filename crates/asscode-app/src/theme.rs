@@ -17,118 +17,22 @@ pub struct Material {
 }
 
 pub const MATERIALS: &[Material] = &[
-    Material {
-        name: "Black OpalGL",
-        tint: "#202340",
-        accent: "#87b6f8",
-        highlight: "#ad87ec",
-        light: false,
-    },
-    Material {
-        name: "Classic Glass",
-        tint: "#283748",
-        accent: "#9abbec",
-        highlight: "#c7ddf0",
-        light: false,
-    },
-    Material {
-        name: "LiquidGL",
-        tint: "#203b50",
-        accent: "#83d0ed",
-        highlight: "#9fe4dd",
-        light: false,
-    },
-    Material {
-        name: "Milky OpalGL",
-        tint: "#e3e4ee",
-        accent: "#375481",
-        highlight: "#b992d4",
-        light: true,
-    },
-    Material {
-        name: "JadeGL",
-        tint: "#b9d7cb",
-        accent: "#245943",
-        highlight: "#6cb99b",
-        light: true,
-    },
-    Material {
-        name: "PatinaGL",
-        tint: "#264038",
-        accent: "#84d4bc",
-        highlight: "#cd8d63",
-        light: false,
-    },
-    Material {
-        name: "SapphireGL",
-        tint: "#18294c",
-        accent: "#97b5ff",
-        highlight: "#8376e1",
-        light: false,
-    },
-    Material {
-        name: "RubyGL",
-        tint: "#452232",
-        accent: "#ffc2d4",
-        highlight: "#e16c9a",
-        light: false,
-    },
-    Material {
-        name: "AmberGL",
-        tint: "#503723",
-        accent: "#ffcf8d",
-        highlight: "#d88f42",
-        light: false,
-    },
-    Material {
-        name: "LabradoriteGL",
-        tint: "#273a46",
-        accent: "#90d5ea",
-        highlight: "#89a4ed",
-        light: false,
-    },
-    Material {
-        name: "ObsidianGL",
-        tint: "#201e2a",
-        accent: "#bcb0df",
-        highlight: "#7f71a3",
-        light: false,
-    },
-    Material {
-        name: "FluoriteGL",
-        tint: "#d2cfeb",
-        accent: "#52397c",
-        highlight: "#aa92d0",
-        light: true,
-    },
-    Material {
-        name: "AgateGL",
-        tint: "#e0cdb3",
-        accent: "#6c4420",
-        highlight: "#ca9b62",
-        light: true,
-    },
-    Material {
-        name: "SlimeGL",
-        tint: "#203b28",
-        accent: "#b9ec8c",
-        highlight: "#58bf75",
-        light: false,
-    },
-    Material {
-        name: "RiptideGL",
-        tint: "#17394a",
-        accent: "#85dfdb",
-        highlight: "#52aacf",
-        light: false,
-    },
-    Material {
-        name: "RetroGL",
-        tint: "#252d30",
-        accent: "#acf0a0",
-        highlight: "#6bbc7b",
-        light: false,
-    },
+    Material { name: "Black OpalGL", tint: "#202340", accent: "#87b6f8", highlight: "#ad87ec", light: false },
+    Material { name: "Classic Glass", tint: "#283748", accent: "#9abbec", highlight: "#c7ddf0", light: false },
+    Material { name: "LiquidGL", tint: "#203b50", accent: "#83d0ed", highlight: "#9fe4dd", light: false },
+    Material { name: "Milky OpalGL", tint: "#e3e4ee", accent: "#375481", highlight: "#b992d4", light: true },
+    Material { name: "JadeGL", tint: "#b9d7cb", accent: "#245943", highlight: "#6cb99b", light: true },
+    Material { name: "PatinaGL", tint: "#264038", accent: "#84d4bc", highlight: "#cd8d63", light: false },
+    Material { name: "SapphireGL", tint: "#18294c", accent: "#97b5ff", highlight: "#8376e1", light: false },
+    Material { name: "RubyGL", tint: "#452232", accent: "#ffc2d4", highlight: "#e16c9a", light: false },
+    Material { name: "AmberGL", tint: "#503723", accent: "#ffcf8d", highlight: "#d88f42", light: false },
+    Material { name: "LabradoriteGL", tint: "#273a46", accent: "#90d5ea", highlight: "#89a4ed", light: false },
+    Material { name: "ObsidianGL", tint: "#201e2a", accent: "#bcb0df", highlight: "#7f71a3", light: false },
+    Material { name: "FluoriteGL", tint: "#d2cfeb", accent: "#52397c", highlight: "#aa92d0", light: true },
+    Material { name: "AgateGL", tint: "#e0cdb3", accent: "#6c4420", highlight: "#ca9b62", light: true },
+    Material { name: "SlimeGL", tint: "#203b28", accent: "#b9ec8c", highlight: "#58bf75", light: false },
+    Material { name: "RiptideGL", tint: "#17394a", accent: "#85dfdb", highlight: "#52aacf", light: false },
+    Material { name: "RetroGL", tint: "#252d30", accent: "#acf0a0", highlight: "#6bbc7b", light: false },
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -144,13 +48,7 @@ pub struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self {
-            material: 0,
-            opacity: 72.0,
-            contrast: 0,
-            glass: true,
-            side_panel_hidden: false,
-        }
+        Self { material: 0, opacity: 72.0, contrast: 0, glass: true, side_panel_hidden: false }
     }
 }
 
@@ -172,11 +70,7 @@ impl Appearance {
     pub fn save(&self, root: &Path) -> Result<()> {
         let path = root.join("desktop-appearance.json");
         let temp = root.join(format!(".desktop-appearance-{}.json", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         let result = (|| -> Result<()> {
             file.write_all(&serde_json::to_vec_pretty(self)?)?;
             file.sync_all()?;
@@ -218,11 +112,7 @@ fn install_fallback_icons(display: &gdk::Display) {
 pub fn install(display: &gdk::Display) -> gtk::CssProvider {
     install_fallback_icons(display);
     let provider = gtk::CssProvider::new();
-    gtk::style_context_add_provider_for_display(
-        display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    gtk::style_context_add_provider_for_display(display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     provider
 }
 
@@ -238,11 +128,7 @@ pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance, composited: b
     } else {
         ("#f3f7ff", "#c1cde1", "#141a27", "#1b263b", "#99aacc")
     };
-    let tint = if light == material.light {
-        material.tint
-    } else {
-        neutral
-    };
+    let tint = if light == material.light { material.tint } else { neutral };
     let accent = if light == material.light {
         material.accent
     } else if light {
@@ -250,20 +136,12 @@ pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance, composited: b
     } else {
         "#a2c7ff"
     };
-    let alpha = if composited && appearance.glass {
-        appearance.opacity / 100.0
-    } else {
-        1.0
-    };
+    let alpha = if composited && appearance.glass { appearance.opacity / 100.0 } else { 1.0 };
     let sheen = format!(
         "linear-gradient(140deg, alpha({}, 0.20), alpha({}, 0.06) 52%, transparent 76%)",
         material.highlight, accent
     );
-    let blur = if composited && appearance.glass {
-        "backdrop-filter: blur(16px);"
-    } else {
-        ""
-    };
+    let blur = if composited && appearance.glass { "backdrop-filter: blur(16px);" } else { "" };
     provider.load_from_data(&format!(r#"
 window.asscode, window.asscode decoration {{ background-color: transparent; color: {ink}; }}
 window.asscode {{

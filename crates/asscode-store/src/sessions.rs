@@ -40,10 +40,7 @@ pub struct Checkpoint<'a> {
 pub fn read_export(reader: impl Read) -> Result<Value> {
     let mut bytes = Vec::new();
     reader.take(MAX_EXPORT_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_EXPORT_BYTES,
-        "session export exceeds 32 MiB"
-    );
+    ensure!(bytes.len() as u64 <= MAX_EXPORT_BYTES, "session export exceeds 32 MiB");
     serde_json::from_slice(&bytes).context("invalid session export JSON")
 }
 
@@ -51,8 +48,7 @@ impl Store {
     pub fn open(directory: &Path, create: bool) -> Result<Self> {
         let mut connection = crate::storage::database(directory, "sessions.sqlite3", create)?;
         if create {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             match version(&transaction)? {
                 0 => transaction.execute_batch(SCHEMA)?,
                 1 => {}
@@ -60,48 +56,31 @@ impl Store {
             }
             transaction.commit()?;
         } else {
-            ensure!(
-                version(&connection)? == 1,
-                "unsupported checkpoint database schema"
-            );
+            ensure!(version(&connection)? == 1, "unsupported checkpoint database schema");
         }
         Ok(Self(connection))
     }
 
     pub fn capture<'a>(&mut self, handoff_key: &'a str, export: Value) -> Result<Receipt<'a>> {
         ensure!(
-            !handoff_key.trim().is_empty()
-                && handoff_key.len() <= 4096
-                && !handoff_key.chars().any(char::is_control),
+            !handoff_key.trim().is_empty() && handoff_key.len() <= 4096 && !handoff_key.chars().any(char::is_control),
             "invalid handoff key"
         );
-        let info = export
-            .get("info")
-            .and_then(Value::as_object)
-            .context("missing session info")?;
+        let info = export.get("info").and_then(Value::as_object).context("missing session info")?;
         let source_id = info
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| id.starts_with("ses_") && id.len() > 4)
             .context("invalid OpenCode session ID")?;
-        let messages = export
-            .get("messages")
-            .and_then(Value::as_array)
-            .context("missing message array")?;
+        let messages = export.get("messages").and_then(Value::as_array).context("missing message array")?;
         let message_count = i64::try_from(messages.len())?;
         let mut ids = HashSet::new();
         for message in messages {
-            let id = message
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .context("missing message ID")?;
+            let id =
+                message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).context("missing message ID")?;
             ensure!(ids.insert(id), "duplicate message ID in export");
             ensure!(
-                message
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.is_empty()),
+                message.get("type").and_then(Value::as_str).is_some_and(|kind| !kind.is_empty()),
                 "missing message type"
             );
         }
@@ -109,9 +88,7 @@ impl Store {
         // Imported content is opaque. It never grants AgentForge tools, access or execution.
         let bytes = serde_json::to_vec(&export)?;
         let digest = Sha256::digest(&bytes);
-        let transaction = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created = transaction.execute(
             "INSERT INTO session_checkpoint (handoff_key, source_session_id, message_count, digest, export_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -157,16 +134,11 @@ impl Store {
     pub fn restore(&self, id: i64) -> Result<Value> {
         let (bytes, digest): (Vec<u8>, Vec<u8>) = self
             .0
-            .query_row(
-                "SELECT export_json, digest FROM session_checkpoint WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row("SELECT export_json, digest FROM session_checkpoint WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .context("cannot read checkpoint")?;
-        ensure!(
-            Sha256::digest(&bytes).as_slice() == digest,
-            "checkpoint digest mismatch"
-        );
+        ensure!(Sha256::digest(&bytes).as_slice() == digest, "checkpoint digest mismatch");
         serde_json::from_slice(&bytes).context("invalid stored session export")
     }
 }

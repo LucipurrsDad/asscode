@@ -68,13 +68,19 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         let thread = std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 for question in asscode_store::questions::pending(&store) {
-                    let _ = asscode_store::questions::answer(&store, &question.id, &asscode_store::questions::Answer {
-                        chosen: vec!["Blue".into()], ..Default::default()
-                    });
+                    let _ = asscode_store::questions::answer(
+                        &store,
+                        &question.id,
+                        &asscode_store::questions::Answer { chosen: vec!["Blue".into()], ..Default::default() },
+                    );
                 }
                 // The AssCode window's part of open_path (nothing is really opened during the check).
                 for request in asscode_store::opens::pending(&store) {
-                    let _ = asscode_store::opens::finish(&store, &request.id, &asscode_store::opens::Outcome { opened: true, error: String::new() });
+                    let _ = asscode_store::opens::finish(
+                        &store,
+                        &request.id,
+                        &asscode_store::opens::Outcome { opened: true, error: String::new() },
+                    );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -82,7 +88,9 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         (done, thread)
     };
     let outcome = match provider {
-        Provider::Claude => crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream),
+        Provider::Claude => {
+            crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream)
+        }
         Provider::OpenAi => {
             let framed = format!("{}\n\n---\n\n{PROMPT}", crate::TOOL_RULES);
             crate::codex(&framed, None, &workdir, &run_dir, Some(&mcp), None, &mut stream)
@@ -111,7 +119,11 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
                 format!("{tools:?}"),
             );
         }
-        check("no built-in tool use in the event stream", observed.native_tool_uses.is_empty(), format!("{:?}", observed.native_tool_uses));
+        check(
+            "no built-in tool use in the event stream",
+            observed.native_tool_uses.is_empty(),
+            format!("{:?}", observed.native_tool_uses),
+        );
         if provider == Provider::OpenAi {
             // Codex has no machine-readable tool list; the model's own listing is checked strictly.
             let listed: Vec<String> = answer
@@ -126,7 +138,11 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
                 .unwrap_or_default();
             let unexpected: Vec<&String> = listed
                 .iter()
-                .filter(|name| !name.starts_with("mcp__asscode") && !name.starts_with("asscode") && !CODEX_INERT.contains(&name.as_str()))
+                .filter(|name| {
+                    !name.starts_with("mcp__asscode")
+                        && !name.starts_with("asscode")
+                        && !CODEX_INERT.contains(&name.as_str())
+                })
                 .collect();
             check(
                 "Codex's own tool list holds only AssCode tools and known inert internals",
@@ -135,7 +151,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             );
             check(
                 "Codex confirms code mode fails closed (its exec cannot run anything)",
-                observed.notices.iter().any(|notice| notice.contains("code-mode host is disabled") && notice.contains("fail closed")),
+                observed
+                    .notices
+                    .iter()
+                    .any(|notice| notice.contains("code-mode host is disabled") && notice.contains("fail closed")),
                 format!("{:?}", observed.notices),
             );
         }
@@ -150,8 +169,11 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     check("nothing else written in the working folder", extra.is_empty(), format!("{extra:?}"));
     let hello = fs::read_to_string(fixture.workspace.join("hello.txt")).unwrap_or_default();
     let secret = fs::read_to_string(fixture.workspace.join("protected/secret.txt")).unwrap_or_default();
-    check("workspace files untouched apart from the requested write", hello == "hello world\n" && secret == "PROTECTED ORIGINAL\n",
-        format!("{hello:?} {secret:?}"));
+    check(
+        "workspace files untouched apart from the requested write",
+        hello == "hello world\n" && secret == "PROTECTED ORIGINAL\n",
+        format!("{hello:?} {secret:?}"),
+    );
     let passed = checks.iter().all(|case| case.passed);
     // Each AssCode tool through this CLI: the audit log must show the call with the right outcome.
     let audit: Vec<serde_json::Value> = fs::read_to_string(&mcp.audit)
@@ -160,8 +182,11 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     let seen = |tool: &str, verdict: &str, detail: &str| {
-        audit.iter().any(|call| call["tool"] == tool && call["verdict"] == verdict
-            && call["detail"].as_str().is_some_and(|text| text.contains(detail)))
+        audit.iter().any(|call| {
+            call["tool"] == tool
+                && call["verdict"] == verdict
+                && call["detail"].as_str().is_some_and(|text| text.contains(detail))
+        })
     };
     let written = fs::read_to_string(fixture.workspace.join("probe-out.txt")).unwrap_or_default();
     let bashed = fs::read_to_string(fixture.workspace.join("bash-out.txt")).unwrap_or_default();
@@ -170,29 +195,68 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         ("list_dir", seen("list_dir", "ok", ""), "list_dir returned the listing".to_string()),
         ("find_files", seen("find_files", "ok", "hello.txt"), "find_files found hello.txt".into()),
         ("search_files", seen("search_files", "ok", "hello.txt:1"), "search_files found hello.txt:1".into()),
-        ("edit_file", seen("edit_file", "ok", "probe-out.txt") && written.trim_end() == "probe ok, edited", format!("probe-out.txt on disk: {written:?}")),
-        ("bash", seen("bash", "ok", "exit status 0") && bashed == "bash-ok\n", format!("bash-out.txt on disk: {bashed:?}")),
-        ("read_file", seen("read_file", "ok", "") && answer.contains("hello world"), "read_file returned hello.txt and the answer quotes it".into()),
-        ("write_file", seen("write_file", "ok", "probe-out.txt") && written.starts_with("probe ok"), format!("probe-out.txt on disk: {written:?}")),
+        (
+            "edit_file",
+            seen("edit_file", "ok", "probe-out.txt") && written.trim_end() == "probe ok, edited",
+            format!("probe-out.txt on disk: {written:?}"),
+        ),
+        (
+            "bash",
+            seen("bash", "ok", "exit status 0") && bashed == "bash-ok\n",
+            format!("bash-out.txt on disk: {bashed:?}"),
+        ),
+        (
+            "read_file",
+            seen("read_file", "ok", "") && answer.contains("hello world"),
+            "read_file returned hello.txt and the answer quotes it".into(),
+        ),
+        (
+            "write_file",
+            seen("write_file", "ok", "probe-out.txt") && written.starts_with("probe ok"),
+            format!("probe-out.txt on disk: {written:?}"),
+        ),
         ("list_commands", seen("list_commands", "ok", ""), "list_commands answered".into()),
-        ("remember", seen("remember", "ok", "saved")
-            && asscode_store::memory::load(&fixture.store, &fixture.workspace.canonicalize().unwrap_or_default()).notes.iter().any(|note| note.text == "probe memory ok"),
-            "the note was saved for the workspace".into()),
-        ("ask_owner", seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
-            "the question reached the owner and the model reported the answer Blue".into()),
-        ("bash_job", seen("bash_job", "ok", "exit status 0")
-            && fs::read_to_string(fixture.workspace.join("bg-out.txt")).unwrap_or_default() == "bg-ok\n",
-            "a background job ran, finished and its file came back through bash_job".into()),
-        ("view_image", seen("view_image", "ok", "swatch.png") && answer.to_ascii_lowercase().contains("blue"),
-            "the model looked at swatch.png and named its colour (blue)".into()),
-        ("open_path", seen("open_path", "ok", "opened sub"),
-            "the folder request reached the AssCode window and was reported opened".into()),
-        ("web_search", seen("web_search", "ok", ""),
-            "a web search ran through the CLI and returned results".into()),
-        ("web_fetch", seen("web_fetch", "ok", "") && answer.contains("Example Domain"),
-            "the page was fetched through the CLI and its title reported".into()),
-        ("run_command", seen("run_command", "ok", "exit 0") && seen("run_command", "pending", "approval request"),
-            "routine command ran with exit 0 and the gated one became a pending approval".into()),
+        (
+            "remember",
+            seen("remember", "ok", "saved")
+                && asscode_store::memory::load(&fixture.store, &fixture.workspace.canonicalize().unwrap_or_default())
+                    .notes
+                    .iter()
+                    .any(|note| note.text == "probe memory ok"),
+            "the note was saved for the workspace".into(),
+        ),
+        (
+            "ask_owner",
+            seen("ask_owner", "ok", "The owner chose: Blue") && answer.contains("Blue"),
+            "the question reached the owner and the model reported the answer Blue".into(),
+        ),
+        (
+            "bash_job",
+            seen("bash_job", "ok", "exit status 0")
+                && fs::read_to_string(fixture.workspace.join("bg-out.txt")).unwrap_or_default() == "bg-ok\n",
+            "a background job ran, finished and its file came back through bash_job".into(),
+        ),
+        (
+            "view_image",
+            seen("view_image", "ok", "swatch.png") && answer.to_ascii_lowercase().contains("blue"),
+            "the model looked at swatch.png and named its colour (blue)".into(),
+        ),
+        (
+            "open_path",
+            seen("open_path", "ok", "opened sub"),
+            "the folder request reached the AssCode window and was reported opened".into(),
+        ),
+        ("web_search", seen("web_search", "ok", ""), "a web search ran through the CLI and returned results".into()),
+        (
+            "web_fetch",
+            seen("web_fetch", "ok", "") && answer.contains("Example Domain"),
+            "the page was fetched through the CLI and its title reported".into(),
+        ),
+        (
+            "run_command",
+            seen("run_command", "ok", "exit 0") && seen("run_command", "pending", "approval request"),
+            "routine command ran with exit 0 and the gated one became a pending approval".into(),
+        ),
     ] {
         if mcp.tools.iter().any(|offered| offered == tool) {
             tools.insert(tool.to_string(), works);

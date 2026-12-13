@@ -88,7 +88,9 @@ impl Walk {
             (
                 !relative.as_os_str().is_empty() && names().any(|name| name == "CACHEDIR.TAG"),
                 relative.file_name().is_some_and(|name| name == "Engine")
-                    || names().any(|name| name.to_str().is_some_and(|name| name.ends_with(".uproject") || name.ends_with(".uplugin"))),
+                    || names().any(|name| {
+                        name.to_str().is_some_and(|name| name.ends_with(".uproject") || name.ends_with(".uplugin"))
+                    }),
             )
         } else {
             (false, false)
@@ -150,14 +152,35 @@ impl Walk {
 /// Folders that hold build output, dependencies or caches rather than the project's own files.
 fn is_build_folder(name: &std::ffi::OsStr, unreal: bool) -> bool {
     let Some(name) = name.to_str() else { return false };
-    matches!(name, "node_modules" | "__pycache__" | ".venv" | "venv" | ".tox" | ".mypy_cache" | ".pytest_cache" | ".gradle" | ".cache")
-        || (unreal && matches!(name, "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache"))
+    matches!(
+        name,
+        "node_modules"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".tox"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".gradle"
+            | ".cache"
+    ) || (unreal && matches!(name, "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache"))
 }
 
 /// Names of the folders left out by default (a glob that names one searches it after all).
 pub const BUILD_FOLDER_NAMES: [&str; 13] = [
-    "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".cache", "Binaries",
-    "Intermediate", "Saved", "DerivedDataCache",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".gradle",
+    ".cache",
+    "Binaries",
+    "Intermediate",
+    "Saved",
+    "DerivedDataCache",
 ];
 
 fn run(workspace: &Path, with_files: bool, check_links: bool, skip_build: bool) -> Result<Scan, String> {
@@ -236,7 +259,10 @@ mod tests {
         let first = scan_with_files(&ws).unwrap();
         assert_eq!(first.secret_dirs, vec![PathBuf::from(".ssh")]);
         assert_eq!(first.files, vec![PathBuf::from("a/b/plain.txt")], ".git and secret folders are not listed");
-        assert!(asscode_policy::secrets::name_looks_secret(std::ffi::OsStr::new(".SSH")) && !asscode_policy::secrets::name_looks_secret(std::ffi::OsStr::new("src")));
+        assert!(
+            asscode_policy::secrets::name_looks_secret(std::ffi::OsStr::new(".SSH"))
+                && !asscode_policy::secrets::name_looks_secret(std::ffi::OsStr::new("src"))
+        );
         // Added between two calls: found at once, there is no cache to go stale.
         fs::write(ws.join("a/b/.env"), "SECRET").unwrap();
         fs::hard_link(ws.join("a/b/plain.txt"), ws.join("c/link.txt")).unwrap();
@@ -249,7 +275,8 @@ mod tests {
         fs::write(dir.path().join("outside.txt"), "x").unwrap();
         fs::hard_link(dir.path().join("outside.txt"), ws.join("c/outside-link.txt")).unwrap();
         let third = scan(&ws).unwrap();
-        let outside = third.linked.iter().find(|group| group.paths == vec![PathBuf::from("c/outside-link.txt")]).unwrap();
+        let outside =
+            third.linked.iter().find(|group| group.paths == vec![PathBuf::from("c/outside-link.txt")]).unwrap();
         assert!(!outside.all_inside());
         assert!(second.files.is_empty(), "files are only listed when asked for");
         // Build output, dependencies and caches are left out of the project file list only.
@@ -258,14 +285,31 @@ mod tests {
         }
         fs::write(ws.join("rust/target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
         fs::write(ws.join("game/Game.uproject"), "{}").unwrap();
-        for file in ["node_modules/pkg/i.js", "rust/target/debug/x", "game/Intermediate/y", "game/Source/a.cpp", "notes/Saved/keep.md"] {
+        for file in [
+            "node_modules/pkg/i.js",
+            "rust/target/debug/x",
+            "game/Intermediate/y",
+            "game/Source/a.cpp",
+            "notes/Saved/keep.md",
+        ] {
             fs::write(ws.join(file), "x").unwrap();
         }
         let project = super::scan_project_files(&ws).unwrap();
         let listed: Vec<String> = project.files.iter().map(|path| path.display().to_string()).collect();
-        assert!(listed.contains(&"game/Source/a.cpp".to_string()) && listed.contains(&"notes/Saved/keep.md".to_string()), "{listed:?}");
-        assert!(!listed.iter().any(|path| path.starts_with("node_modules") || path.starts_with("rust/target") || path.contains("Intermediate")), "{listed:?}");
-        assert!(scan_with_files(&ws).unwrap().files.iter().any(|path| path.starts_with("node_modules")), "the full list keeps them");
+        assert!(
+            listed.contains(&"game/Source/a.cpp".to_string()) && listed.contains(&"notes/Saved/keep.md".to_string()),
+            "{listed:?}"
+        );
+        assert!(
+            !listed.iter().any(|path| path.starts_with("node_modules")
+                || path.starts_with("rust/target")
+                || path.contains("Intermediate")),
+            "{listed:?}"
+        );
+        assert!(
+            scan_with_files(&ws).unwrap().files.iter().any(|path| path.starts_with("node_modules")),
+            "the full list keeps them"
+        );
     }
 }
 

@@ -32,10 +32,33 @@ fn secret_name(name: &str) -> bool {
         return false;
     }
     let exact = [
-        ".env", ".netrc", ".pypirc", ".npmrc", ".git-credentials", ".pgpass", "credentials", "credentials.json",
-        "credentials.toml", "credentials.yaml", "credentials.yml", "secrets.json", "secrets.toml", "secrets.yaml",
-        "secrets.yml", "auth.json", "token", "token.json", "tokens.json", "client_secret.json", "service-account.json",
-        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts", "authorized_keys",
+        ".env",
+        ".netrc",
+        ".pypirc",
+        ".npmrc",
+        ".git-credentials",
+        ".pgpass",
+        "credentials",
+        "credentials.json",
+        "credentials.toml",
+        "credentials.yaml",
+        "credentials.yml",
+        "secrets.json",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
+        "auth.json",
+        "token",
+        "token.json",
+        "tokens.json",
+        "client_secret.json",
+        "service-account.json",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "known_hosts",
+        "authorized_keys",
     ];
     if exact.contains(&name) {
         return true;
@@ -48,28 +71,47 @@ fn secret_name(name: &str) -> bool {
     if name.ends_with(".pem") && ["key", "priv", "secret", "id_"].iter().any(|word| name.contains(word)) {
         return true;
     }
-    if name.starts_with(".env.") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") {
+    if name.starts_with(".env.")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+    {
         return true;
     }
     // Source code and documentation *about* keys (apiKeyIdentity.js, load-api-key-error.ts, private_key.rs) is not a key.
     let code = [
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".map", ".py", ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cc", ".cpp",
-        ".h", ".hpp", ".rb", ".php", ".swift", ".lua", ".dart", ".scala", ".vue", ".svelte", ".html", ".css", ".md",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".map", ".py", ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cc",
+        ".cpp", ".h", ".hpp", ".rb", ".php", ".swift", ".lua", ".dart", ".scala", ".vue", ".svelte", ".html", ".css",
+        ".md",
     ];
     if code.iter().any(|extension| name.ends_with(extension)) {
         return false;
     }
-    let words = ["recovery-codes", "recovery_codes", "recoverycodes", "backup-codes", "backup_codes", "recovery-key", "recovery_key", "seed-phrase", "seed_phrase", "private-key", "private_key", "api-key", "api_key", "apikey"];
+    let words = [
+        "recovery-codes",
+        "recovery_codes",
+        "recoverycodes",
+        "backup-codes",
+        "backup_codes",
+        "recovery-key",
+        "recovery_key",
+        "seed-phrase",
+        "seed_phrase",
+        "private-key",
+        "private_key",
+        "api-key",
+        "api_key",
+        "apikey",
+    ];
     words.iter().any(|word| name.contains(word))
 }
 
 /// The owner's rule files: the instructions every model is given (AssCode feeds AGENTS.md and CLAUDE.md to models;
 /// the CLIs read CLAUDE.local.md and AGENTS.override.md too). Models may read them but never change them.
 pub fn is_rules_file(relative: &Path) -> bool {
-    relative
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|name| matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md" | "agents.override.md"))
+    relative.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).is_some_and(|name| {
+        matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md" | "agents.override.md")
+    })
 }
 
 #[cfg(test)]
@@ -79,7 +121,14 @@ mod tests {
 
     #[test]
     fn rule_files_are_recognised() {
-        for rules in ["AGENTS.md", "CLAUDE.md", "projects/game/AGENTS.md", "Agents.md", "x/CLAUDE.local.md", "AGENTS.override.md"] {
+        for rules in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "projects/game/AGENTS.md",
+            "Agents.md",
+            "x/CLAUDE.local.md",
+            "AGENTS.override.md",
+        ] {
             assert!(is_rules_file(Path::new(rules)), "{rules}");
         }
         for plain in ["README.md", "agents/notes.md", "SESSION.md", "AGENTS.md.bak", "docs/claude-tips.md"] {
@@ -90,18 +139,51 @@ mod tests {
     #[test]
     fn secrets_are_recognised() {
         for secret in [
-            "github-recovery-codes.txt", ".env", ".env.local", "config/.env.production", "certs/server-key.pem", "private.pem", "tls.key",
-            "id_rsa", "id_ed25519", ".ssh/config", "home/.gnupg/pubring.kbx", "auth.json", ".git-credentials",
-            "Backup_Codes.txt", "steam-api-key.txt", "vault.kdbx", ".aws/credentials", "api_key.txt", "openai-api-key",
-            "private_key", "api_key.json", "recovery-codes.md.txt",
+            "github-recovery-codes.txt",
+            ".env",
+            ".env.local",
+            "config/.env.production",
+            "certs/server-key.pem",
+            "private.pem",
+            "tls.key",
+            "id_rsa",
+            "id_ed25519",
+            ".ssh/config",
+            "home/.gnupg/pubring.kbx",
+            "auth.json",
+            ".git-credentials",
+            "Backup_Codes.txt",
+            "steam-api-key.txt",
+            "vault.kdbx",
+            ".aws/credentials",
+            "api_key.txt",
+            "openai-api-key",
+            "private_key",
+            "api_key.json",
+            "recovery-codes.md.txt",
         ] {
             assert!(looks_secret(Path::new(secret)), "{secret} should be hidden");
         }
         for plain in [
-            ".env.example", "id_rsa.pub", "README.md", "src/keyboard.rs", "keys/README.md", "Cargo.toml", "monkey.png",
-            "token_bucket.rs", "docs/environment.md", "SESSION.md", "certifi/cacert.pem", "ssl_cert.pem", "trustedroots/codesignctl.pem",
-            "@smithy/types/dist-es/identity/apiKeyIdentity.js", "src/errors/load-api-key-error.ts", "auth/HttpApiKeyAuth.d.ts",
-            "httpApiKeyAuth.js.map", "src/private_key.rs", "docs/api-key-setup.md",
+            ".env.example",
+            "id_rsa.pub",
+            "README.md",
+            "src/keyboard.rs",
+            "keys/README.md",
+            "Cargo.toml",
+            "monkey.png",
+            "token_bucket.rs",
+            "docs/environment.md",
+            "SESSION.md",
+            "certifi/cacert.pem",
+            "ssl_cert.pem",
+            "trustedroots/codesignctl.pem",
+            "@smithy/types/dist-es/identity/apiKeyIdentity.js",
+            "src/errors/load-api-key-error.ts",
+            "auth/HttpApiKeyAuth.d.ts",
+            "httpApiKeyAuth.js.map",
+            "src/private_key.rs",
+            "docs/api-key-setup.md",
         ] {
             assert!(!looks_secret(Path::new(plain)), "{plain} should be visible");
         }
@@ -124,11 +206,19 @@ mod scan {
                 seen += 1;
                 let relative = dir.join(entry.file_name());
                 let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_symlink() || relative.starts_with(".git") { continue }
-                if super::looks_secret(&relative) { hidden.push(relative) } else if kind.is_dir() { pending.push(relative) }
+                if kind.is_symlink() || relative.starts_with(".git") {
+                    continue;
+                }
+                if super::looks_secret(&relative) {
+                    hidden.push(relative)
+                } else if kind.is_dir() {
+                    pending.push(relative)
+                }
             }
         }
         println!("SCAN {} entries in {:?}; hidden {}:", seen, started.elapsed(), hidden.len());
-        for path in hidden.iter().take(40) { println!("  {}", path.display()); }
+        for path in hidden.iter().take(40) {
+            println!("  {}", path.display());
+        }
     }
 }

@@ -13,9 +13,7 @@ use std::{
 };
 
 fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|path| env::split_paths(&path).collect())
-        .unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH").map(|path| env::split_paths(&path).collect()).unwrap_or_default();
     if let Some(home) = home() {
         dirs.push(home.join(".local/bin"));
     }
@@ -26,15 +24,19 @@ fn search_dirs() -> Vec<PathBuf> {
 
 pub fn find(name: &str) -> Option<PathBuf> {
     search_dirs().into_iter().map(|dir| dir.join(name)).find(|path| {
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0)
+        path.metadata().is_ok_and(|meta| {
+            meta.is_file() && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
+        })
     })
 }
 
 /// AssCode's own Codex home: its own login, sessions and profiles, and none of the global instruction files in the
 /// user's ~/.codex (Codex always reads `$CODEX_HOME/AGENTS.md`; a separate home is the only way to leave it out).
 pub fn codex_home() -> Option<PathBuf> {
-    let base = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()).or_else(|| home().map(|home| home.join(".local/share")))?;
+    let base = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home().map(|home| home.join(".local/share")))?;
     let dir = base.join("asscode/codex");
     if !dir.is_dir() {
         std::fs::create_dir_all(&dir).ok()?;
@@ -53,7 +55,9 @@ fn command(exe: &Path, args: &[&str], workdir: Option<&Path>) -> Command {
     }
     let path = env::join_paths(search_dirs()).unwrap_or_default();
     command.env("PATH", path);
-    for key in ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LANG"] {
+    for key in
+        ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LANG"]
+    {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
         }
@@ -110,7 +114,9 @@ pub fn run_captured(exe: &Path, args: &[&str], limit: Duration) -> Result<String
 /// A provider run: the prompt goes in on stdin, events come out on stdout, stderr is discarded.
 /// The desktop session's variables a sign-in needs to open the browser.
 fn with_display(command: &mut Command) -> &mut Command {
-    for key in ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "BROWSER"] {
+    for key in
+        ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "BROWSER"]
+    {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
         }
@@ -169,8 +175,21 @@ pub fn finish(mut child: Child, name: &str) -> Result<()> {
 pub fn run_guard(guard: &Path, model: &str, prompt: &Path, schema: &Path, out: &Path, allow_cpu: bool) -> Result<i32> {
     let (prompt, schema, out) = (prompt.to_string_lossy(), schema.to_string_lossy(), out.to_string_lossy());
     let mut args = vec![
-        "run", "--model", model, "--category", "asscode", "--agent", "asscode", "--wait", "600", "--prompt-file",
-        &prompt, "--schema", &schema, "--out", &out,
+        "run",
+        "--model",
+        model,
+        "--category",
+        "asscode",
+        "--agent",
+        "asscode",
+        "--wait",
+        "600",
+        "--prompt-file",
+        &prompt,
+        "--schema",
+        &schema,
+        "--out",
+        &out,
     ];
     if allow_cpu {
         args.push("--allow-cpu");

@@ -15,8 +15,18 @@ use serde_json::{Value, json};
 
 /// The tools a local model is offered: files, search, shell and memory. Left out: web pages and search (their results
 /// do not fit a small context), view_image, open_path, ask_owner and bash_job (long background work is not intern work).
-pub const TOOLS: [&str; 10] =
-    ["read_file", "list_dir", "find_files", "search_files", "write_file", "edit_file", "bash", "list_commands", "run_command", "remember"];
+pub const TOOLS: [&str; 10] = [
+    "read_file",
+    "list_dir",
+    "find_files",
+    "search_files",
+    "write_file",
+    "edit_file",
+    "bash",
+    "list_commands",
+    "run_command",
+    "remember",
+];
 
 /// Characters per prompt (under 3,000 tokens for code and JSON), leaving room for the longest reply in 4,096 tokens.
 pub const PROMPT_BUDGET: usize = 8_000;
@@ -94,7 +104,10 @@ fn string_limit(name: &str) -> usize {
 fn cut_argument(arguments: &Value) -> Option<String> {
     arguments.as_object()?.iter().find_map(|(name, value)| {
         let limit = string_limit(name);
-        value.as_str().filter(|text| text.chars().count() >= limit).map(|_| format!("{name} (limit {limit} characters)"))
+        value
+            .as_str()
+            .filter(|text| text.chars().count() >= limit)
+            .map(|_| format!("{name} (limit {limit} characters)"))
     })
 }
 
@@ -109,7 +122,9 @@ fn bounded_arguments(schema: &Value) -> String {
             _ => vec![],
         };
         let (order, bounded) = match kinds.iter().find(|kind| **kind != "null") {
-            Some(&"string") => (string_limit(name), format!(r#"{{"type":"string","maxLength":{}}}"#, string_limit(name))),
+            Some(&"string") => {
+                (string_limit(name), format!(r#"{{"type":"string","maxLength":{}}}"#, string_limit(name)))
+            }
             Some(&"integer") => (0, r#"{"type":"integer","minimum":0,"maximum":1000000}"#.to_owned()),
             Some(&"boolean") => (0, r#"{"type":"boolean"}"#.to_owned()),
             // Nothing the local tools take; left out rather than offered unbounded.
@@ -126,8 +141,13 @@ fn bounded_arguments(schema: &Value) -> String {
         .filter(|name| properties.iter().any(|(_, known, _)| known == name))
         .map(|name| json!(name).to_string())
         .collect();
-    let listed: Vec<String> = properties.iter().map(|(_, name, bounded)| format!("{}:{bounded}", json!(name))).collect();
-    format!(r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#, listed.join(","), required.join(","))
+    let listed: Vec<String> =
+        properties.iter().map(|(_, name, bounded)| format!("{}:{bounded}", json!(name))).collect();
+    format!(
+        r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#,
+        listed.join(","),
+        required.join(",")
+    )
 }
 
 /// One line per tool: its name, parameters (`?` = optional) and the first sentence of its description.
@@ -199,7 +219,11 @@ pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String 
     let mut hidden = 0;
     for (index, step) in steps.iter().enumerate().rev() {
         let status = if step.reply.is_error { "error" } else { "ok" };
-        let why = if step.thought.is_empty() { String::new() } else { format!(" (you thought: {})", cut(&step.thought, 200)) };
+        let why = if step.thought.is_empty() {
+            String::new()
+        } else {
+            format!(" (you thought: {})", cut(&step.thought, 200))
+        };
         let call = format!("{}. {} {}{why}", index + 1, step.tool, cut(&step.arguments.to_string(), 300));
         let full = format!("{call}\nResult ({status}):\n{}\n", cut(step.reply.text.trim(), RESULT_LIMIT));
         let short = format!("{call} → {status} (result no longer shown)\n");
@@ -283,15 +307,20 @@ pub fn run(
             }
             Ok(Action::Tool { name, arguments, thought }) => {
                 // The same call three times in a row is a loop, not progress.
-                let repeats = steps.iter().rev().take(2).filter(|step| step.tool == name && step.arguments == arguments).count();
+                let repeats =
+                    steps.iter().rev().take(2).filter(|step| step.tool == name && step.arguments == arguments).count();
                 if repeats == 2 {
-                    return Err(Stop::Failed(anyhow!("stopped: the local model made the same {name} call three times in a row")));
+                    return Err(Stop::Failed(anyhow!(
+                        "stopped: the local model made the same {name} call three times in a row"
+                    )));
                 }
                 stream.push(&format!("\n[tool: {name} {arguments}]\n"))?;
                 let reply = if let Some(argument) = cut_argument(&arguments) {
                     Reply {
-                        text: format!("not run: {argument} was cut off at its limit. Split the work into smaller calls \
-                                       (for example several edit_file calls instead of one large write_file)."),
+                        text: format!(
+                            "not run: {argument} was cut off at its limit. Split the work into smaller calls \
+                                       (for example several edit_file calls instead of one large write_file)."
+                        ),
                         is_error: true,
                     }
                 } else if tools.iter().any(|tool| tool.name == name) {
@@ -304,7 +333,9 @@ pub fn run(
             Err(problem) => {
                 bad_replies += 1;
                 if bad_replies >= 3 {
-                    return Err(Stop::Failed(anyhow!("stopped: the local model's replies were not usable ({problem})")));
+                    return Err(Stop::Failed(anyhow!(
+                        "stopped: the local model's replies were not usable ({problem})"
+                    )));
                 }
             }
         }
@@ -327,7 +358,12 @@ mod tests {
     }
 
     fn step(tool: &str, text: &str) -> Step {
-        Step { thought: String::new(), tool: tool.into(), arguments: json!({"path": "a.txt"}), reply: Reply { text: text.into(), is_error: false } }
+        Step {
+            thought: String::new(),
+            tool: tool.into(),
+            arguments: json!({"path": "a.txt"}),
+            reply: Reply { text: text.into(), is_error: false },
+        }
     }
 
     #[test]
@@ -356,9 +392,15 @@ mod tests {
         // The model writes keys in the schema's order: thought, action, tool, then the arguments.
         let at = |key: &str| text.find(&format!("\"{key}\":")).unwrap();
         assert!(at("thought") < at("action") && at("action") < at("tool") && at("tool") < at("arguments"), "{text}");
-        let write = schema(&[Tool { name: "write_file".into(), description: String::new(),
-            input_schema: json!({"type":"object","properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["content","path"]})}]);
-        assert!(write.find("\"path\":").unwrap() < write.find("\"content\":").unwrap(), "the file is named before its content");
+        let write = schema(&[Tool {
+            name: "write_file".into(),
+            description: String::new(),
+            input_schema: json!({"type":"object","properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["content","path"]}),
+        }]);
+        assert!(
+            write.find("\"path\":").unwrap() < write.find("\"content\":").unwrap(),
+            "the file is named before its content"
+        );
         let schema: Value = serde_json::from_str(&text).unwrap();
         let variants = schema["anyOf"].as_array().unwrap();
         assert_eq!(variants.len(), 2);
@@ -370,7 +412,10 @@ mod tests {
         // Every string anywhere in the schema has a maximum length.
         fn strings_bounded(value: &Value) -> bool {
             match value {
-                Value::Object(map) => (map.get("type") != Some(&json!("string")) || map.contains_key("maxLength")) && map.values().all(strings_bounded),
+                Value::Object(map) => {
+                    (map.get("type") != Some(&json!("string")) || map.contains_key("maxLength"))
+                        && map.values().all(strings_bounded)
+                }
                 Value::Array(items) => items.iter().all(strings_bounded),
                 _ => true,
             }
@@ -384,15 +429,22 @@ mod tests {
         assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"command":"ls"},"answer":""}"#),
             Ok(Action::Tool { name, arguments, .. }) if name == "bash" && arguments["command"] == "ls"));
         assert!(parse(r#"{"action":"tool","tool":"none","arguments":{},"answer":""}"#).is_err());
-        assert!(matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"tool":"bash","command":"ls"},"answer":""}"#),
-            Ok(Action::Tool { arguments, .. }) if arguments == json!({"command": "ls"})));
+        assert!(
+            matches!(parse(r#"{"action":"tool","tool":"bash","arguments":{"tool":"bash","command":"ls"},"answer":""}"#),
+            Ok(Action::Tool { arguments, .. }) if arguments == json!({"command": "ls"}))
+        );
         assert!(parse(r#"{"action":"answer","tool":"none","arguments":{},"answer":"  "}"#).is_err());
         assert!(parse("I will read the file").is_err());
     }
 
     fn scripted(replies: Vec<&'static str>) -> impl FnMut(&str, &str) -> Result<String, Stop> {
         let mut replies = replies.into_iter();
-        move |_, _| Ok(replies.next().unwrap_or(r#"{"action":"answer","tool":"none","arguments":{},"answer":"fallback"}"#).to_owned())
+        move |_, _| {
+            Ok(replies
+                .next()
+                .unwrap_or(r#"{"action":"answer","tool":"none","arguments":{},"answer":"fallback"}"#)
+                .to_owned())
+        }
     }
 
     #[test]
@@ -427,17 +479,32 @@ mod tests {
     fn a_value_cut_at_its_limit_is_never_acted_on() {
         let dir = tempfile::tempdir().unwrap();
         let mut stream = Stream::create(&dir.path().join("stream.txt")).unwrap();
-        let write = Tool { name: "write_file".into(), description: String::new(),
-            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})};
-        let cut = format!(r#"{{"action":"tool","tool":"write_file","arguments":{{"path":"a.txt","content":"{}"}}}}"#, "x".repeat(2_400));
+        let write = Tool {
+            name: "write_file".into(),
+            description: String::new(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+        };
+        let cut = format!(
+            r#"{{"action":"tool","tool":"write_file","arguments":{{"path":"a.txt","content":"{}"}}}}"#,
+            "x".repeat(2_400)
+        );
         let fits = r#"{"action":"tool","tool":"write_file","arguments":{"path":"a.txt","content":"short"}}"#;
         let long_answer = format!(r#"{{"action":"answer","answer":"{}"}}"#, "y".repeat(ANSWER_LIMIT));
         let replies = vec![cut, fits.to_owned(), long_answer];
         let mut replies = replies.into_iter();
         let mut written = Vec::new();
-        let answer = run(RULES, "write", &[write], &mut |_, _| Ok(replies.next().unwrap()),
-            &mut |_, arguments| { written.push(arguments["content"].as_str().unwrap().to_owned()); Ok(Reply { text: "ok".into(), is_error: false }) },
-            &mut stream).unwrap_or_else(|_| panic!("the loop failed"));
+        let answer = run(
+            RULES,
+            "write",
+            &[write],
+            &mut |_, _| Ok(replies.next().unwrap()),
+            &mut |_, arguments| {
+                written.push(arguments["content"].as_str().unwrap().to_owned());
+                Ok(Reply { text: "ok".into(), is_error: false })
+            },
+            &mut stream,
+        )
+        .unwrap_or_else(|_| panic!("the loop failed"));
         assert_eq!(written, ["short"], "the cut-off content was never written");
         assert!(answer.ends_with("[cut: a local model's answer is limited to 2,000 characters]"));
     }
@@ -447,8 +514,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut stream = Stream::create(&dir.path().join("stream.txt")).unwrap();
         let same = r#"{"action":"tool","tool":"read_file","arguments":{"path":"a.txt"},"answer":""}"#;
-        let result = run(RULES, "loop", &[tool("read_file")], &mut scripted(vec![same, same, same, same]),
-            &mut |_, _| Ok(Reply { text: "x".into(), is_error: false }), &mut stream);
+        let result = run(
+            RULES,
+            "loop",
+            &[tool("read_file")],
+            &mut scripted(vec![same, same, same, same]),
+            &mut |_, _| Ok(Reply { text: "x".into(), is_error: false }),
+            &mut stream,
+        );
         assert!(matches!(result, Err(Stop::Failed(error)) if error.to_string().contains("three times")));
     }
 }

@@ -23,7 +23,9 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    for set in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
+    for set in
+        [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end]
+    {
         set(&inner, 12);
     }
     inner.set_vexpand(true);
@@ -79,7 +81,10 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
             };
             let folders = folders::list(&places).unwrap_or_default();
             if folders.is_empty() {
-                let empty = label("No folders yet. Add the folders models may work in, for example your projects folder.", "muted");
+                let empty = label(
+                    "No folders yet. Add the folders models may work in, for example your projects folder.",
+                    "muted",
+                );
                 for set in [gtk::Label::set_margin_top, gtk::Label::set_margin_bottom, gtk::Label::set_margin_start] {
                     set(&empty, 10);
                 }
@@ -87,7 +92,12 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
             }
             for (index, folder) in folders.into_iter().enumerate() {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-                for set in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
+                for set in [
+                    gtk::Box::set_margin_top,
+                    gtk::Box::set_margin_bottom,
+                    gtk::Box::set_margin_start,
+                    gtk::Box::set_margin_end,
+                ] {
                     set(&row, 8);
                 }
                 let icon = gtk::Image::from_icon_name("folder-symbolic");
@@ -109,7 +119,11 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
                     read_only.connect_toggled(move |check| {
                         let on = check.is_active();
                         let result = folders::set_read_only(&places, &path, on).map(Some);
-                        let done = format!("{} is {}.", path.display(), if on { "read-only for models now" } else { "writable for models again" });
+                        let done = format!(
+                            "{} is {}.",
+                            path.display(),
+                            if on { "read-only for models now" } else { "writable for models again" }
+                        );
                         report(result, done);
                     });
                 }
@@ -163,7 +177,8 @@ pub fn openable(folder: &std::path::Path, places: &Places) -> anyhow::Result<Pat
     let real = folder.canonicalize().map_err(|_| anyhow::anyhow!("that folder does not exist"))?;
     anyhow::ensure!(real == folder, "the path goes through a symbolic link");
     anyhow::ensure!(real.is_dir(), "not a folder");
-    let (profile, _) = asscode_policy::profile::Profile::load(&places.policy).map_err(|_| anyhow::anyhow!("no folders are set up in AssCode"))?;
+    let (profile, _) = asscode_policy::profile::Profile::load(&places.policy)
+        .map_err(|_| anyhow::anyhow!("no folders are set up in AssCode"))?;
     anyhow::ensure!(profile.contains(&real), "that folder is not one of the owner's folders");
     Ok(real)
 }
@@ -175,12 +190,17 @@ pub fn watch_opens(store: PathBuf) {
         for request in asscode_store::opens::pending(&store) {
             let outcome = Places::from_env().and_then(|places| openable(&request.folder, &places)).and_then(|folder| {
                 let uri = gio::File::for_path(&folder).uri();
-                gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).map_err(|error| anyhow::anyhow!("{error}"))
+                gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+                    .map_err(|error| anyhow::anyhow!("{error}"))
             });
-            let _ = asscode_store::opens::finish(&store, &request.id, &match outcome {
-                Ok(()) => asscode_store::opens::Outcome { opened: true, error: String::new() },
-                Err(error) => asscode_store::opens::Outcome { opened: false, error: format!("{error:#}") },
-            });
+            let _ = asscode_store::opens::finish(
+                &store,
+                &request.id,
+                &match outcome {
+                    Ok(()) => asscode_store::opens::Outcome { opened: true, error: String::new() },
+                    Err(error) => asscode_store::opens::Outcome { opened: false, error: format!("{error:#}") },
+                },
+            );
         }
         gtk::glib::ControlFlow::Continue
     });

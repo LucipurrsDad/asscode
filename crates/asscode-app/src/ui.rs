@@ -1,6 +1,9 @@
 use crate::{
     APP_ID,
-    backend::{Action, Backend, PAGE_HISTORY, PAGE_QUEUE, PAGE_CHAT, PAGE_MEMORY, PAGE_REVIEW, PAGE_SETTINGS, Row, View, is_task_page},
+    backend::{
+        Action, Backend, PAGE_CHAT, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, Row, View,
+        is_task_page,
+    },
     glass,
     theme::{self, Appearance, MATERIALS},
 };
@@ -186,10 +189,7 @@ fn margins(widget: &impl IsA<gtk::Widget>, amount: i32) {
 }
 
 fn entry(hint: &str) -> gtk::Entry {
-    gtk::Entry::builder()
-        .hexpand(true)
-        .placeholder_text(hint)
-        .build()
+    gtk::Entry::builder().hexpand(true).placeholder_text(hint).build()
 }
 
 fn editor(read_only: bool) -> (gtk::ScrolledWindow, gtk::TextView) {
@@ -213,9 +213,7 @@ fn editor(read_only: bool) -> (gtk::ScrolledWindow, gtk::TextView) {
 
 fn edit_text(view: &gtk::TextView) -> String {
     let buffer = view.buffer();
-    buffer
-        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-        .to_string()
+    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
 }
 
 fn show_notice(label: &gtk::Label, result: Result<String>) {
@@ -230,22 +228,14 @@ fn show_notice(label: &gtk::Label, result: Result<String>) {
     });
 }
 
-fn enqueue(
-    send: &Sender<Request>,
-    control: &RefCell<Controls>,
-    notice: &gtk::Label,
-    action: Action,
-) {
+fn enqueue(send: &Sender<Request>, control: &RefCell<Controls>, notice: &gtk::Label, action: Action) {
     if control.borrow().loading {
         return;
     }
     if send.send(Request::Act(action)).is_ok() {
         control.borrow_mut().loading = true;
     } else {
-        show_notice(
-            notice,
-            Err(anyhow::anyhow!("The desktop worker is unavailable.")),
-        );
+        show_notice(notice, Err(anyhow::anyhow!("The desktop worker is unavailable.")));
     }
 }
 
@@ -256,12 +246,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let closer = send.clone();
     let (updates, receive) = mpsc::channel();
     thread::spawn(move || worker(backend, requests, updates));
-    let controls = Rc::new(RefCell::new(Controls {
-        view: View::default(),
-        page: 0,
-        loading: false,
-        render_selection: false,
-    }));
+    let controls =
+        Rc::new(RefCell::new(Controls { view: View::default(), page: 0, loading: false, render_selection: false }));
 
     let win = gtk::ApplicationWindow::builder()
         .application(app)
@@ -341,8 +327,16 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let side_toggle = side_toggle.clone();
             move |hidden: bool| {
                 sidebar.set_visible(!hidden);
-                side_toggle.set_tooltip_text(Some(if hidden { "Show the side panel (F9)" } else { "Hide the side panel for more room (F9)" }));
-                side_toggle.update_property(&[gtk::accessible::Property::Label(if hidden { "Show the side panel" } else { "Hide the side panel" })]);
+                side_toggle.set_tooltip_text(Some(if hidden {
+                    "Show the side panel (F9)"
+                } else {
+                    "Hide the side panel for more room (F9)"
+                }));
+                side_toggle.update_property(&[gtk::accessible::Property::Label(if hidden {
+                    "Show the side panel"
+                } else {
+                    "Hide the side panel"
+                })]);
             }
         };
         show(appearance.borrow().side_panel_hidden);
@@ -403,9 +397,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
 
     let work = horizontal(10);
     stack.add_named(&work, Some("browser"));
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::Single)
-        .build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).build();
     list.set_widget_name("records");
     let scroll = gtk::ScrolledWindow::builder()
         .width_request(246)
@@ -474,7 +466,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let cancel = gtk::Button::with_label("Cancel task");
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("open-evidence");
-    evidence.set_tooltip_text(Some("A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser"));
+    evidence.set_tooltip_text(Some(
+        "A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser",
+    ));
     let review = gtk::Button::with_label("Open review page");
     review.set_widget_name("open-review");
     review.set_tooltip_text(Some("The brief's review page (from the handoff ledger), opened in your browser"));
@@ -483,14 +477,28 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     videos.set_tooltip_text(Some("Play the videos this job made in your system video player"));
     let continue_chat = gtk::Button::with_label("Continue in chat");
     continue_chat.set_widget_name("continue-chat");
-    continue_chat.set_tooltip_text(Some("Open a chat with the same model that already knows this job's request and answer"));
+    continue_chat
+        .set_tooltip_text(Some("Open a chat with the same model that already knows this job's request and answer"));
     let undo = gtk::Button::with_label("Undo file changes");
     undo.set_widget_name("undo-changes");
     undo.add_css_class("destructive-action");
     let allow = gtk::Button::with_label("Allow once");
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
-    for button in [&approve, &revise, &archive, &retry, &cancel, &evidence, &review, &videos, &continue_chat, &undo, &allow, &deny] {
+    for button in [
+        &approve,
+        &revise,
+        &archive,
+        &retry,
+        &cancel,
+        &evidence,
+        &review,
+        &videos,
+        &continue_chat,
+        &undo,
+        &allow,
+        &deny,
+    ] {
         decisions.append(button);
     }
 
@@ -505,7 +513,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let brief_row = horizontal(7);
     let open_brief = gtk::Button::with_label("Open a handoff…");
     open_brief.set_widget_name("open-brief");
-    let linked = label("Or start from an existing brief: its text becomes the prompt and the task is linked to it.", "muted");
+    let linked =
+        label("Or start from an existing brief: its text becomes the prompt and the task is linked to it.", "muted");
     linked.set_widget_name("linked-brief");
     linked.set_hexpand(true);
     brief_row.append(&open_brief);
@@ -520,8 +529,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let model_names = gtk::StringList::new(&[]);
     let model = gtk::DropDown::builder().model(&model_names).build();
     model.set_widget_name("model");
-    let priority =
-        gtk::DropDown::from_strings(&["High priority", "Normal priority", "Low priority"]);
+    let priority = gtk::DropDown::from_strings(&["High priority", "Normal priority", "Low priority"]);
     priority.set_selected(1);
     // Each choice is labelled; nothing is picked for you: queueing waits until a provider is chosen.
     for (caption, widget) in [
@@ -565,7 +573,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 let found: Vec<String> = providers.iter().map(|status| status.label.clone()).collect();
                 let missing = missing.borrow();
                 let mut hint = if found.is_empty() {
-                    "AssCode found no provider it can use yet. See the README (What you need) and press Refresh.".to_owned()
+                    "AssCode found no provider it can use yet. See the README (What you need) and press Refresh."
+                        .to_owned()
                 } else {
                     format!("Pick who should do this job. Found on this computer: {}.", found.join(", "))
                 };
@@ -642,9 +651,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     opacity.set_draw_value(true);
     opacity.set_hexpand(true);
     labelled(&appearance_view, "Window tint opacity (%)", &opacity);
-    let enabled = gtk::Switch::builder()
-        .active(appearance.borrow().glass)
-        .build();
+    let enabled = gtk::Switch::builder().active(appearance.borrow().glass).build();
     labelled(&appearance_view, "Compositor glass", &enabled);
     let appearance_state = label("Checking compositor support…", "muted");
     appearance_state.set_widget_name("compositor-state");
@@ -674,16 +681,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         }
     });
     let apply_appearance = appearance_signal.clone();
-    contrast.connect_selected_notify(move |widget| {
-        apply_appearance(&|state| state.contrast = widget.selected().min(2))
-    });
+    contrast
+        .connect_selected_notify(move |widget| apply_appearance(&|state| state.contrast = widget.selected().min(2)));
     let apply_appearance = appearance_signal.clone();
-    opacity.connect_value_changed(move |widget| {
-        apply_appearance(&|state| state.opacity = widget.value())
-    });
-    enabled.connect_active_notify(move |widget| {
-        appearance_signal(&|state| state.glass = widget.is_active())
-    });
+    opacity.connect_value_changed(move |widget| apply_appearance(&|state| state.opacity = widget.value()));
+    enabled.connect_active_notify(move |widget| appearance_signal(&|state| state.glass = widget.is_active()));
     let preview_notice = notice.clone();
     desktop_effects.connect_clicked(move |_| {
         let result = std::process::Command::new("/usr/bin/systemsettings")
@@ -706,7 +708,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         .build();
     stack.add_named(&settings_scroll, Some("settings"));
     settings_view.append(&label("Settings", "detail-title"));
-    settings_view.append(&label("Everything here starts switched off. A change applies to the next tool call, also in running jobs.", "muted"));
+    settings_view.append(&label(
+        "Everything here starts switched off. A change applies to the next tool call, also in running jobs.",
+        "muted",
+    ));
     let toggles: Vec<(gtk::CheckButton, &str)> = [
         ("network", "Network for bash commands",
          "Lets a model's bash commands reach the internet, for example to download packages (cargo fetch, pip, npm, git clone). \
@@ -824,7 +829,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 let temporary = path.with_extension("md.new");
                 std::fs::write(&temporary, text.as_bytes())?;
                 std::fs::rename(&temporary, &path)?;
-                Ok(if text.trim().is_empty() { "Instructions cleared.".into() } else { "Instructions saved; they apply from the next message.".into() })
+                Ok(if text.trim().is_empty() {
+                    "Instructions cleared.".into()
+                } else {
+                    "Instructions saved; they apply from the next message.".into()
+                })
             })();
             show_notice(&notice, result);
         });
@@ -840,7 +849,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let web_setup = gtk::Button::with_label("Set up web search");
     web_setup.set_widget_name("web-search-setup");
     web_setup.set_halign(gtk::Align::Start);
-    web_setup.set_tooltip_text(Some("Installs SearXNG for this user (about 150 MB, no server, no open port) and checks the web tools"));
+    web_setup.set_tooltip_text(Some(
+        "Installs SearXNG for this user (about 150 MB, no server, no open port) and checks the web tools",
+    ));
     settings_view.append(&web_setup);
     let show_web_state: Rc<dyn Fn()> = {
         let web_state = web_state.clone();
@@ -874,16 +885,25 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     Ok(output) if output.status.success() => {
                         // Prove the web tools with this build before they are offered.
                         let _ = send.send(Ok("Installed. Checking the web tools…".into()));
-                        match asscode_providers::asscode_exe().map(|exe| std::process::Command::new(exe).arg("qualify").output()) {
+                        match asscode_providers::asscode_exe()
+                            .map(|exe| std::process::Command::new(exe).arg("qualify").output())
+                        {
                             Some(Ok(checked)) => {
-                                let summary: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap_or_default();
+                                let summary: serde_json::Value =
+                                    serde_json::from_slice(&checked.stdout).unwrap_or_default();
                                 if summary["tools"]["web_search"] == true && summary["tools"]["web_fetch"] == true {
                                     Ok("Web search is set up and checked.".to_owned())
                                 } else {
-                                    Err(format!("SearXNG is installed, but the web tools did not pass AssCode's check: {}", summary["failed_cases"]))
+                                    Err(format!(
+                                        "SearXNG is installed, but the web tools did not pass AssCode's check: {}",
+                                        summary["failed_cases"]
+                                    ))
                                 }
                             }
-                            _ => Err("SearXNG is installed, but the check could not run (is the asscode command installed?)".into()),
+                            _ => Err(
+                                "SearXNG is installed, but the check could not run (is the asscode command installed?)"
+                                    .into(),
+                            ),
                         }
                     }
                     Ok(output) => Err(format!(
@@ -894,7 +914,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 };
                 let _ = send.send(result.map(|text| format!("done:{text}")));
             });
-            let (web_state, button, show_web_state, refresh) = (web_state.clone(), button.clone(), Rc::clone(&show_web_state), refresh.clone());
+            let (web_state, button, show_web_state, refresh) =
+                (web_state.clone(), button.clone(), Rc::clone(&show_web_state), refresh.clone());
             glib::timeout_add_local(Duration::from_millis(300), move || {
                 for message in receive.try_iter() {
                     match message {
@@ -926,7 +947,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let claude_row = horizontal(6);
     let claude_login = gtk::Button::with_label("Log in to Claude");
     claude_login.set_widget_name("claude-login");
-    claude_login.set_tooltip_text(Some("Sign in to Claude Code with your Claude plan (Pro or Max). An API-key (Console) login is not used."));
+    claude_login.set_tooltip_text(Some(
+        "Sign in to Claude Code with your Claude plan (Pro or Max). An API-key (Console) login is not used.",
+    ));
     let claude_link = gtk::LinkButton::with_label("https://claude.ai", "Open the sign-in page");
     claude_link.set_visible(false);
     let claude_code = entry("Paste the code from the sign-in page here");
@@ -935,7 +958,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     claude_code.set_visible(false);
     let claude_send = gtk::Button::with_label("Send code");
     claude_send.set_visible(false);
-    for widget in [claude_login.upcast_ref::<gtk::Widget>(), claude_link.upcast_ref(), claude_code.upcast_ref(), claude_send.upcast_ref()] {
+    for widget in [
+        claude_login.upcast_ref::<gtk::Widget>(),
+        claude_link.upcast_ref(),
+        claude_code.upcast_ref(),
+        claude_send.upcast_ref(),
+    ] {
         claude_row.append(widget);
     }
     settings_view.append(&claude_row);
@@ -975,7 +1003,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             if let Some(input) = claude_input.borrow_mut().as_mut() {
                 use std::io::Write;
                 let written = writeln!(input, "{code}").and_then(|()| input.flush());
-                claude_state.set_text(if written.is_ok() { "Code sent; finishing the sign-in…" } else { "Could not send the code; start again." });
+                claude_state.set_text(if written.is_ok() {
+                    "Code sent; finishing the sign-in…"
+                } else {
+                    "Could not send the code; start again."
+                });
                 claude_code.set_text("");
             }
         };
@@ -984,7 +1016,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         claude_code.connect_activate(move |_| send_code());
     }
     {
-        let (claude_state, claude_link, claude_code, claude_send) = (claude_state.clone(), claude_link.clone(), claude_code.clone(), claude_send.clone());
+        let (claude_state, claude_link, claude_code, claude_send) =
+            (claude_state.clone(), claude_link.clone(), claude_code.clone(), claude_send.clone());
         let check_claude = Rc::clone(&check_claude);
         let claude_input = Rc::clone(&claude_input);
         let refresh = refresh.clone();
@@ -1241,7 +1274,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
                 if choice == Ok(1) {
                     let mut current = asscode_store::settings::load(&store);
-                    if web { current.web = true } else { current.network = true }
+                    if web {
+                        current.web = true
+                    } else {
+                        current.network = true
+                    }
                     let _ = asscode_store::settings::save(&store, &current);
                     show_settings();
                 }
@@ -1287,7 +1324,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let notice = notice.clone();
         evidence.connect_clicked(move |_| {
             let key = state.borrow().view.selection.clone();
-            show_notice(&notice, asscode_core::evidence::task_page(&store, &key).and_then(|page| open_in_browser(&page)));
+            show_notice(
+                &notice,
+                asscode_core::evidence::task_page(&store, &key).and_then(|page| open_in_browser(&page)),
+            );
         });
     }
     {
@@ -1446,23 +1486,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let online = state.borrow().view.online;
         send_action(Action::Service(!online));
     });
-    for (button, decision) in [
-        (&approve, "approve"),
-        (&revise, "revise"),
-        (&archive, "archive"),
-        (&retry, "resume"),
-        (&cancel, "cancel"),
-    ] {
+    for (button, decision) in
+        [(&approve, "approve"), (&revise, "revise"), (&archive, "archive"), (&retry, "resume"), (&cancel, "cancel")]
+    {
         let send_action = dispatch.clone();
         let reason = reason.clone();
         let state = Rc::clone(&controls);
         button.connect_clicked(move |_| {
             let key = state.borrow().view.selection.clone();
-            send_action(Action::TaskDecision {
-                key,
-                decision: decision.into(),
-                reason: reason.text().to_string(),
-            })
+            send_action(Action::TaskDecision { key, decision: decision.into(), reason: reason.text().to_string() })
         });
     }
     let send_action = dispatch.clone();
@@ -1495,11 +1527,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let state = Rc::clone(&controls);
         button.connect_clicked(move |_| {
             let key = state.borrow().view.selection.clone();
-            send_action(Action::Approval {
-                key,
-                allow: allowed,
-                reason: reason.text().to_string(),
-            })
+            send_action(Action::Approval { key, allow: allowed, reason: reason.text().to_string() })
         });
     }
     let send_action = dispatch.clone();
@@ -1516,10 +1544,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let parent = win.clone();
     import.connect_clicked(move |_| {
         let send_action = send_action.clone();
-        let dialog = gtk::FileDialog::builder()
-            .title("Choose a folder of briefs")
-            .modal(true)
-            .build();
+        let dialog = gtk::FileDialog::builder().title("Choose a folder of briefs").modal(true).build();
         dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
             if let Ok(folder) = result
                 && let Some(path) = folder.path()
@@ -1572,16 +1597,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let linked = linked.clone();
         button.connect_clicked(move |_| {
             *brief_path.borrow_mut() = None;
-            linked.set_text("Or start from an existing brief: its text becomes the prompt and the task is linked to it.");
+            linked
+                .set_text("Or start from an existing brief: its text becomes the prompt and the task is linked to it.");
             brief_row.set_visible(!json);
             if flags.replace(json) != json {
                 input.buffer().set_text("");
             }
-            make_title.set_text(if json {
-                "Paste a task JSON definition"
-            } else {
-                "New job"
-            });
+            make_title.set_text(if json { "Paste a task JSON definition" } else { "New job" });
             title.set_visible(!json);
             choices.set_visible(!json);
             stack.set_visible_child_name("compose");
@@ -1654,7 +1676,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
         if !composing_json.get() && submit_provider.selected() == 0 {
-            show_notice(&submit_notice, Err(anyhow::anyhow!("Choose a provider (Claude, OpenAI or Ollama) before queueing.")));
+            show_notice(
+                &submit_notice,
+                Err(anyhow::anyhow!("Choose a provider (Claude, OpenAI or Ollama) before queueing.")),
+            );
             // The button says "Choose a provider first": clicking it opens the provider list right away.
             if submit_provider.model().is_some_and(|model| model.n_items() > 1) {
                 submit_provider.emit_by_name::<()>("activate", &[]);
@@ -1773,7 +1798,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             }
             if update.close_composer {
                 // A queued job is active work: show it in the Work queue.
-                if let Some(queue) = nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_QUEUE).map(|(item, _)| item) {
+                if let Some(queue) =
+                    nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_QUEUE).map(|(item, _)| item)
+                {
                     queue.set_active(true);
                 }
                 widgets.stack.set_visible_child_name("browser");
@@ -1793,7 +1820,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 use_tools.set_label(Some(&if view.policy_path.is_empty() {
                     "Let it use AssCode tools (first add a folder on the Folders page)".to_owned()
                 } else {
-                    format!("Let it use AssCode tools in {}", if view.workspace.is_empty() { &view.policy_path } else { &view.workspace })
+                    format!(
+                        "Let it use AssCode tools in {}",
+                        if view.workspace.is_empty() { &view.policy_path } else { &view.workspace }
+                    )
                 }));
                 // The owner's last choice, as long as a policy is open (applied when it changes, so a view that
                 // was on its way while the owner clicked does not flip the box back).
@@ -1808,18 +1838,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 widgets.update(&controls, view, starting);
             }
         }
-        widgets
-            .service
-            .set_sensitive(!starting && !controls.borrow().loading);
+        widgets.service.set_sensitive(!starting && !controls.borrow().loading);
         widgets.submit.set_sensitive(!controls.borrow().loading);
         let appearance = appearance.borrow();
-        let key = (
-            appearance.material,
-            appearance.opacity,
-            appearance.contrast,
-            appearance.glass,
-            supported,
-        );
+        let key = (appearance.material, appearance.opacity, appearance.contrast, appearance.glass, supported);
         if theme_key != Some(key) {
             theme::apply(&provider, &appearance, supported);
             appearance_state.set_text(if supported && appearance.glass {
@@ -1885,21 +1907,14 @@ fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
     parent.append(&row);
 }
 
-fn capture_view(
-    window: &impl IsA<gtk::Native>,
-    shell: &impl IsA<gtk::Widget>,
-    path: &std::path::Path,
-) -> Result<()> {
+fn capture_view(window: &impl IsA<gtk::Native>, shell: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<()> {
     let paint = gtk::WidgetPaintable::new(Some(shell));
     let snapshot = gtk::Snapshot::new();
     let (width, height) = (shell.width() as f32, shell.height() as f32);
     paint.snapshot(&snapshot, width.into(), height.into());
-    let node = snapshot
-        .to_node()
-        .context("GTK has not rendered the preview")?;
+    let node = snapshot.to_node().context("GTK has not rendered the preview")?;
     let renderer = window.renderer().context("GTK has no active renderer")?;
-    let texture =
-        renderer.render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, width, height)));
+    let texture = renderer.render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, width, height)));
     texture.save_to_png(path)?;
     println!("GTK preview saved: {} ({width}×{height})", path.display());
     Ok(())
@@ -1956,8 +1971,7 @@ impl Widgets {
         self.local.set_visible(queue || page == 1);
         self.task_json.set_visible(page == PAGE_QUEUE);
         self.queue_brief.set_visible(page == 1 && view.selection.starts_with("file:"));
-        self.files
-            .set_visible(page == 1 || page == 3 || queue && view.can_attach);
+        self.files.set_visible(page == 1 || page == 3 || queue && view.can_attach);
         self.import.set_visible(page == 1);
         self.sessions.set_visible(page == 1);
         self.attach.set_visible(queue && view.can_attach);
@@ -1980,8 +1994,7 @@ impl Widgets {
             (queue && (view.can_review || view.can_archive || view.can_resume || view.can_cancel))
                 || page == 2 && view.can_decide,
         );
-        self.progress
-            .set_visible(queue && !view.selection.is_empty());
+        self.progress.set_visible(queue && !view.selection.is_empty());
     }
 
     fn update(&self, controller: &RefCell<Controls>, view: View, starting: bool) {
@@ -2021,11 +2034,7 @@ impl Widgets {
             buffer.set_text(&view.detail);
             colour_diff(&buffer);
         }
-        self.service.set_label(if view.online {
-            "Stop supervisor"
-        } else {
-            "Start supervisor"
-        });
+        self.service.set_label(if view.online { "Stop supervisor" } else { "Start supervisor" });
         self.service_state.set_text(if view.online {
             "Supervisor online"
         } else if starting {
@@ -2034,10 +2043,9 @@ impl Widgets {
             "Supervisor stopped"
         });
         let heading = match control.page {
-            PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => format!(
-                "{} running  •  {} queued  •  {} need you in Review",
-                view.running, view.queued, view.review
-            ),
+            PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => {
+                format!("{} running  •  {} queued  •  {} need you in Review", view.running, view.queued, view.review)
+            }
             1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
             2 => "Allow or deny the exact sandbox command.".into(),
             3 => "The folders models may work in. Nothing else on your computer is visible to them.".into(),
@@ -2052,16 +2060,10 @@ impl Widgets {
         {
             if row.state == "running" || row.state == "starting" {
                 self.progress.pulse();
-            } else if let Some((done, total)) = row
-                .subtitle
-                .split(' ')
-                .next()
-                .and_then(|steps| steps.split_once('/'))
-            {
+            } else if let Some((done, total)) = row.subtitle.split(' ').next().and_then(|steps| steps.split_once('/')) {
                 let done = done.parse::<f64>().unwrap_or_default();
                 let total = total.parse::<f64>().unwrap_or(1.0);
-                self.progress
-                    .set_fraction((done / total.max(1.0)).clamp(0.0, 1.0));
+                self.progress.set_fraction((done / total.max(1.0)).clamp(0.0, 1.0));
             }
             self.progress.set_text(Some(&row.subtitle));
         }
@@ -2073,7 +2075,8 @@ impl Widgets {
 /// Open a local page in the owner's default browser (whatever is set for web pages, e.g. Brave or Firefox).
 pub(crate) fn open_in_browser(page: &std::path::Path) -> Result<String> {
     let uri = gio::File::for_path(page).uri();
-    gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).context("could not open your web browser")?;
+    gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+        .context("could not open your web browser")?;
     Ok(format!("Opened {} in your browser.", page.display()))
 }
 
@@ -2082,7 +2085,8 @@ pub(crate) fn open_videos(videos: &[std::path::PathBuf]) -> Result<String> {
     anyhow::ensure!(!videos.is_empty(), "no videos here");
     for video in videos {
         let uri = gio::File::for_path(video).uri();
-        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).context("could not open your video player")?;
+        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+            .context("could not open your video player")?;
     }
     Ok(format!("Opened {} video(s) in your video player.", videos.len()))
 }
@@ -2127,10 +2131,7 @@ fn list_item(row: &Row) -> gtk::ListBoxRow {
     item.set_widget_name(&row.key);
     let info = vertical(3);
     info.append(&label(&row.title, "detail-title"));
-    info.append(&label(
-        &format!("{} · {}", row.state, row.subtitle),
-        "muted",
-    ));
+    info.append(&label(&format!("{} · {}", row.state, row.subtitle), "muted"));
     item.set_child(Some(&info));
     item
 }

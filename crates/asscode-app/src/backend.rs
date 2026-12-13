@@ -281,10 +281,8 @@ impl Backend {
     fn open_policy(&mut self, path: String) -> Result<()> {
         self.policy = None;
         let (profile, digest) = asscode_policy::profile::Profile::load(Path::new(&path))?;
-        let content = pretty(
-            &json!({"workspace": profile.workspace, "protected": profile.protected,
-                                     "exact_commands": profile.commands, "revision": digest}),
-        )?;
+        let content = pretty(&json!({"workspace": profile.workspace, "protected": profile.protected,
+                                     "exact_commands": profile.commands, "revision": digest}))?;
         self.policy = Some((path, content));
         Ok(())
     }
@@ -314,9 +312,8 @@ impl Backend {
         let store = optional_store(|| Handoffs::open(&self.store, false)).ok()??;
         let entries = serde_json::to_value(store.list().ok()?).ok()?;
         entries.as_array()?.iter().find_map(|entry| {
-            (entry["source_root"].as_str() == root.to_str() && entry["file"].as_str() == Some(&relative)).then(|| {
-                (string(entry, "key"), string(entry, "title"), string(entry, "status"))
-            })
+            (entry["source_root"].as_str() == root.to_str() && entry["file"].as_str() == Some(&relative))
+                .then(|| (string(entry, "key"), string(entry, "title"), string(entry, "status")))
         })
     }
 
@@ -346,7 +343,9 @@ impl Backend {
                     "supervisor is already online or starting"
                 );
                 // Tests run from the test harness, so they name the desktop binary that serves as supervisor.
-                let exe = std::env::var_os("ASSCODE_SUPERVISOR_EXE").map(PathBuf::from).map_or_else(std::env::current_exe, Ok)?;
+                let exe = std::env::var_os("ASSCODE_SUPERVISOR_EXE")
+                    .map(PathBuf::from)
+                    .map_or_else(std::env::current_exe, Ok)?;
                 self.service = Some(
                     Command::new(exe)
                         .arg("--supervise")
@@ -364,18 +363,14 @@ impl Backend {
                 supervisor::request_stop(&self.store)?;
                 Ok("Graceful shutdown requested.".into())
             }
-            Action::Local {
-                title,
-                prompt,
-                provider,
-                model,
-                priority,
-                brief,
-                use_tools,
-            } => {
+            Action::Local { title, prompt, provider, model, priority, brief, use_tools } => {
                 let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
                 let policy = if use_tools {
-                    let path = self.settings.policy.clone().context("add a folder on the Folders page first: models work only in your folders")?;
+                    let path = self
+                        .settings
+                        .policy
+                        .clone()
+                        .context("add a folder on the Folders page first: models work only in your folders")?;
                     Some(PathBuf::from(path))
                 } else {
                     None
@@ -383,7 +378,10 @@ impl Backend {
                 self.local(title, prompt, provider, model, priority, handoff, policy)
             }
             Action::Undo { key } => {
-                ensure!(is_task_page(self.page) && self.selection == key, "task selection changed; choose the task again");
+                ensure!(
+                    is_task_page(self.page) && self.selection == key,
+                    "task selection changed; choose the task again"
+                );
                 let report = asscode_mcp::changes::undo_task(&self.store, &key)?;
                 let (restored, removed) = (report.restored.len(), report.removed.len());
                 Ok(format!("Undone: {restored} file(s) restored, {removed} created file(s) removed."))
@@ -405,21 +403,14 @@ impl Backend {
             }
             Action::TaskJson(text) => {
                 ensure!(text.len() <= 128 * 1024, "task JSON exceeds 128 KiB");
-                let spec: TaskSpec =
-                    serde_json::from_str(&text).context("invalid AssCode task JSON")?;
+                let spec: TaskSpec = serde_json::from_str(&text).context("invalid AssCode task JSON")?;
                 ensure!(
-                    spec.steps
-                        .iter()
-                        .all(|step| matches!(step, Step::Intern { .. } | Step::Provider { .. })),
+                    spec.steps.iter().all(|step| matches!(step, Step::Intern { .. } | Step::Provider { .. })),
                     "the desktop queues model jobs only"
                 );
                 self.enqueue(spec)
             }
-            Action::TaskDecision {
-                key,
-                decision,
-                reason,
-            } => {
+            Action::TaskDecision { key, decision, reason } => {
                 ensure!(
                     is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
@@ -436,22 +427,18 @@ impl Backend {
                 Ok("All six gameplay gates verified. Ready for review.".into())
             }
             Action::Approval { key, allow, reason } => {
-                ensure!(
-                    self.page == 2 && self.selection == key,
-                    "command selection changed; choose it again"
-                );
+                ensure!(self.page == 2 && self.selection == key, "command selection changed; choose it again");
                 // A model's proposed change to a rule file (AGENTS.md, CLAUDE.md): Allow applies it, Deny drops it.
                 if let Some(id) = key.strip_prefix("rule:") {
                     let outcome = asscode_mcp::rule_changes::decide(&self.store, id, allow)?;
-                    return Ok(if allow { outcome.note } else { "Rule change denied; the rule file is unchanged.".into() });
+                    return Ok(if allow {
+                        outcome.note
+                    } else {
+                        "Rule change denied; the rule file is unchanged.".into()
+                    });
                 }
                 Approvals::open(&self.store, true)?.decide(key.parse()?, allow, &reason)?;
-                Ok(if allow {
-                    "One-use approval recorded."
-                } else {
-                    "Request denied."
-                }
-                .into())
+                Ok(if allow { "One-use approval recorded." } else { "Request denied." }.into())
             }
             Action::Import(folder) => {
                 let folder = Path::new(&folder).canonicalize().context("cannot open that folder")?;
@@ -473,16 +460,14 @@ impl Backend {
                 Ok(format!("Showing {}.{note}", folder.display()))
             }
             Action::Capture { key, path } => {
-                ensure!(!key.trim().is_empty(), "select a registered brief; the conversation is saved under its ledger entry");
-                let export = sessions::read_export(
-                    File::open(&path).context("cannot open session export")?,
-                )?;
-                let receipt =
-                    sessions::Store::open(&self.store, true)?.capture(key.trim(), export)?;
+                ensure!(
+                    !key.trim().is_empty(),
+                    "select a registered brief; the conversation is saved under its ledger entry"
+                );
+                let export = sessions::read_export(File::open(&path).context("cannot open session export")?)?;
+                let receipt = sessions::Store::open(&self.store, true)?.capture(key.trim(), export)?;
                 let receipt = serde_json::to_value(receipt)?;
-                let id = receipt["checkpoint_id"]
-                    .as_i64()
-                    .context("missing checkpoint ID")?;
+                let id = receipt["checkpoint_id"].as_i64().context("missing checkpoint ID")?;
                 self.open_session(id)?;
                 Ok(format!("Saved checkpoint {id}."))
             }
@@ -522,14 +507,8 @@ impl Backend {
         handoff_key: Option<String>,
         policy: Option<PathBuf>,
     ) -> Result<String> {
-        ensure!(
-            !title.trim().is_empty() && title.len() <= 512,
-            "enter a job title (up to 512 bytes)"
-        );
-        ensure!(
-            !prompt.trim().is_empty() && prompt.len() <= 64 * 1024,
-            "enter a job prompt (up to 64 KiB)"
-        );
+        ensure!(!title.trim().is_empty() && title.len() <= 512, "enter a job title (up to 512 bytes)");
+        ensure!(!prompt.trim().is_empty() && prompt.len() <= 64 * 1024, "enter a job prompt (up to 64 KiB)");
         let provider = asscode_providers::Provider::parse(&provider)?;
         let status = self
             .providers
@@ -546,11 +525,8 @@ impl Backend {
         };
         let folder = self.store.join("desktop-inputs");
         asscode_store::storage::private_dir(&folder, true)?;
-        let key = format!(
-            "desktop-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        );
+        let key =
+            format!("desktop-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
         let prompt_file = folder.join(format!("{key}.txt"));
         let result = (|| {
             private_file(&prompt_file, prompt.as_bytes())?;
@@ -587,20 +563,13 @@ impl Backend {
         let key = spec.key.clone();
         let created = Queue::open(&self.store, true)?.add(spec)?;
         self.selection = key;
-        Ok(if created {
-            "Task queued."
-        } else {
-            "Task already exists."
-        }
-        .into())
+        Ok(if created { "Task queued." } else { "Task already exists." }.into())
     }
 
     fn open_session(&mut self, id: i64) -> Result<()> {
         let export = sessions::Store::open(&self.store, false)?.restore(id)?;
-        let label = export["info"]["title"]
-            .as_str()
-            .or_else(|| export["info"]["id"].as_str())
-            .unwrap_or("Saved session");
+        let label =
+            export["info"]["title"].as_str().or_else(|| export["info"]["id"].as_str()).unwrap_or("Saved session");
         self.transcript = Some((format!("Checkpoint {id} · {label}"), transcript(&export)?));
         Ok(())
     }
@@ -655,8 +624,12 @@ impl Backend {
         let Some(task) = tasks.iter().find(|task| task.key == self.selection) else {
             view.title = "Task details".into();
             view.detail = match (tasks.is_empty(), self.page) {
-                (true, PAGE_QUEUE) => "Nothing is being worked on. Queue a brief from Handoffs, or start a New job.".into(),
-                (true, PAGE_REVIEW) => "Nothing needs you right now. Finished, blocked and failed tasks land here.".into(),
+                (true, PAGE_QUEUE) => {
+                    "Nothing is being worked on. Queue a brief from Handoffs, or start a New job.".into()
+                }
+                (true, PAGE_REVIEW) => {
+                    "Nothing needs you right now. Finished, blocked and failed tasks land here.".into()
+                }
                 (true, _) => "Approved and archived tasks are kept here.".into(),
                 (false, _) => "Select a task to see its live state, its answer and recent decisions.".into(),
             };
@@ -667,8 +640,7 @@ impl Backend {
         let state = task.state.as_str();
         view.can_review = state == "waiting_review";
         view.can_archive = state == "approved";
-        view.can_resume =
-            matches!(state, "paused" | "blocked" | "failed") && task.next_step < task.step_count;
+        view.can_resume = matches!(state, "paused" | "blocked" | "failed") && task.next_step < task.step_count;
         view.can_cancel = !task.cancel_requested
             && matches!(
                 state,
@@ -681,9 +653,8 @@ impl Backend {
                     | "waiting_review"
                     | "needs_revision"
             );
-        view.can_attach = task.gameplay
-            && matches!(state, "blocked" | "waiting_review")
-            && task.next_step == task.step_count;
+        view.can_attach =
+            task.gameplay && matches!(state, "blocked" | "waiting_review") && task.next_step == task.step_count;
         view.detail = format!("{}\n\n", task.reason);
         if let Some(key) = &task.handoff_key
             && let Some(store) = optional_store(|| Handoffs::open(&self.store, false))?
@@ -691,7 +662,10 @@ impl Backend {
         {
             let entry = serde_json::to_value(entry)?;
             view.detail.push_str(&format!("Brief: {} ({})\n\n", string(&entry, "title"), string(&entry, "file")));
-            if let Some(page) = review_page(Path::new(&string(&entry, "source_root")), entry["entry"]["file"].as_str().unwrap_or_default()) {
+            if let Some(page) = review_page(
+                Path::new(&string(&entry, "source_root")),
+                entry["entry"]["file"].as_str().unwrap_or_default(),
+            ) {
                 view.review_page = page.to_string_lossy().into_owned();
             }
         }
@@ -708,25 +682,29 @@ impl Backend {
                 && let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes)
             {
                 let chosen = result["model"].as_str().unwrap_or("default");
-                let used = result["model_used"].as_str().map(|used| format!(", the CLI reported {used}")).unwrap_or_default();
+                let used =
+                    result["model_used"].as_str().map(|used| format!(", the CLI reported {used}")).unwrap_or_default();
                 let tools = if result["tools"].is_null() { "without AssCode tools" } else { "with AssCode tools" };
-                view.detail.push_str(&format!("Ran on {} · model {chosen}{used} · {tools}\n\n", result["provider"].as_str().unwrap_or("?")));
+                view.detail.push_str(&format!(
+                    "Ran on {} · model {chosen}{used} · {tools}\n\n",
+                    result["provider"].as_str().unwrap_or("?")
+                ));
             }
             view.videos = asscode_core::evidence::videos(&self.store, &task.key).len();
             view.can_continue = !matches!(task.state.as_str(), "queued" | "starting" | "running")
-                && asscode_mcp::changes::task_attempts(&self.store, &task.key).iter().any(|dir| dir.join("result.json").is_file());
+                && asscode_mcp::changes::task_attempts(&self.store, &task.key)
+                    .iter()
+                    .any(|dir| dir.join("result.json").is_file());
             // File changes across all of this task's attempts, as diffs.
             let mut changes = Vec::new();
             for dir in asscode_mcp::changes::task_attempts(&self.store, &task.key) {
-                changes.extend(asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&dir.join("tools.jsonl"))).unwrap_or_default());
+                changes.extend(
+                    asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&dir.join("tools.jsonl"))).unwrap_or_default(),
+                );
             }
             if !changes.is_empty() {
                 view.undoable = changes.iter().filter(|change| !change.undone).count();
-                view.detail.push_str(&format!(
-                    "File changes ({}, {} can be undone):\n",
-                    changes.len(),
-                    view.undoable
-                ));
+                view.detail.push_str(&format!("File changes ({}, {} can be undone):\n", changes.len(), view.undoable));
                 for change in &changes {
                     let state = if change.undone {
                         " (undone)"
@@ -792,11 +770,7 @@ the brief itself, or request a revision.\n\n",
         if !events.is_empty() {
             view.detail.push_str("\nRecent activity\n");
             for event in events {
-                view.detail.push_str(&format!(
-                    "• {} — {}\n",
-                    display_state(&event.state),
-                    event.reason
-                ));
+                view.detail.push_str(&format!("• {} — {}\n", display_state(&event.state), event.reason));
             }
         }
         Ok(())
@@ -804,14 +778,9 @@ the brief itself, or request a revision.\n\n",
 
     fn worker_artifact(&self, path: &str) -> Result<String> {
         let path = Path::new(path).canonicalize()?;
-        ensure!(
-            path.starts_with(self.store.join("attempts")),
-            "invalid result path"
-        );
+        ensure!(path.starts_with(self.store.join("attempts")), "invalid result path");
         let mut value = String::new();
-        File::open(path)?
-            .take(64 * 1024)
-            .read_to_string(&mut value)?;
+        File::open(path)?.take(64 * 1024).read_to_string(&mut value)?;
         Ok(value)
     }
 
@@ -824,7 +793,8 @@ the brief itself, or request a revision.\n\n",
             .map(PathBuf::from);
         let Some(folder) = folder.filter(|folder| folder.is_dir()) else {
             view.title = "Handoffs".into();
-            view.detail = "Choose a folder with “Choose folder…”. Its brief files are listed here; it is remembered.".into();
+            view.detail =
+                "Choose a folder with “Choose folder…”. Its brief files are listed here; it is remembered.".into();
             return Ok(());
         };
         view.subtitle = folder.display().to_string();
@@ -851,7 +821,8 @@ the brief itself, or request a revision.\n\n",
                     state: "folder".into(),
                 });
             } else if name.ends_with(".md") {
-                let state = self.registered(&path).map_or("not registered".into(), |(_, _, status)| display_state(&status));
+                let state =
+                    self.registered(&path).map_or("not registered".into(), |(_, _, status)| display_state(&status));
                 view.rows.push(Row {
                     key: format!("file:{}", path.display()),
                     title: name.trim_end_matches(".md").to_owned(),
@@ -916,7 +887,8 @@ the brief itself, or request a revision.\n\n",
             if key == self.selection {
                 view.can_decide = true;
                 view.title = "Proposed rule change".into();
-                view.subtitle = format!("{} · proposed by a model · Allow applies it, Deny drops it", proposal.path.display());
+                view.subtitle =
+                    format!("{} · proposed by a model · Allow applies it, Deny drops it", proposal.path.display());
                 view.detail = proposal.diff.clone();
             }
             view.rows.push(Row {
@@ -952,13 +924,81 @@ fn default_handoff_root() -> Option<String> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let documents = glib_documents().unwrap_or_else(|| home.join("Documents"));
     let root = documents.join("to-do tasks");
-    root.join(".handoffs/ledger.json")
-        .is_file()
-        .then(|| root.to_string_lossy().into_owned())
+    root.join(".handoffs/ledger.json").is_file().then(|| root.to_string_lossy().into_owned())
 }
 
 fn glib_documents() -> Option<PathBuf> {
     gtk::glib::user_special_dir(gtk::glib::UserDirectory::Documents)
+}
+
+fn task_status(task: &Task) -> String {
+    let status = format!("{} · {}/{} steps", display_state(&task.state), task.next_step, task.step_count);
+    match task.worker_pid {
+        Some(pid) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64);
+            format!("{status} · PID {pid} · {}s elapsed", (now - task.updated_at).max(0))
+        }
+        None => status,
+    }
+}
+
+fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn optional_store<T>(open: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    match open() {
+        Ok(store) => Ok(Some(store)),
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn display_state(value: &str) -> String {
+    value.replace('_', " ")
+}
+
+fn string(value: &Value, field: &str) -> String {
+    value[field].as_str().unwrap_or_default().to_owned()
+}
+
+fn pretty(value: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
+fn transcript(export: &Value) -> Result<String> {
+    let mut conversation = String::new();
+    let messages = export["messages"].as_array().context("checkpoint has no conversation messages")?;
+    for message in messages {
+        let kind = message["type"].as_str().unwrap_or("message");
+        conversation.push_str(&format!("{}\n", kind.to_uppercase()));
+        if let Some(text) = message["text"].as_str() {
+            conversation.push_str(text);
+        } else if let Some(parts) = message["content"].as_array() {
+            for part in parts {
+                if part["type"] == "reasoning" {
+                    continue;
+                }
+                match part["text"].as_str() {
+                    Some(text) => conversation.push_str(text),
+                    None => conversation.push_str(&pretty(part)?),
+                }
+                conversation.push('\n');
+            }
+        } else {
+            conversation.push_str(&pretty(message)?);
+        }
+        conversation.push_str("\n\n");
+    }
+    if conversation.is_empty() {
+        conversation.push_str("This checkpoint contains no messages.");
+    }
+    Ok(conversation)
 }
 
 #[cfg(test)]
@@ -969,14 +1009,20 @@ mod tests {
     #[ignore = "starts real supervisor processes from target/debug/asscode-desktop"]
     fn the_supervisor_comes_back_unless_the_owner_stopped_it() {
         use super::*;
-        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
-            .find(|path| path.is_file()).expect("cargo build first");
+        let exe = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("debug/asscode-desktop"))
+            .find(|path| path.is_file())
+            .expect("cargo build first");
         unsafe { std::env::set_var("ASSCODE_SUPERVISOR_EXE", &exe) };
         let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
         let store = dir.path().join("store");
         let wait = |want: bool| {
             for _ in 0..100 {
-                if supervisor::online(&store).unwrap_or(false) == want { return true; }
+                if supervisor::online(&store).unwrap_or(false) == want {
+                    return true;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             false
@@ -998,7 +1044,14 @@ mod tests {
         // The previous window's supervisor is still running when this window opens.
         fs::create_dir_all(&store).unwrap();
         fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let mut old = Command::new(&exe).arg("--supervise").arg(&store).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut old = Command::new(&exe)
+            .arg("--supervise")
+            .arg(&store)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         assert!(wait(true), "old supervisor online");
         let mut backend = Backend::open(store.clone()).unwrap();
         // Other tests in this process switch autostart off through the environment; this one needs it on.
@@ -1064,23 +1117,52 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         fs::write(ws.join("keep.txt"), "original line\n").unwrap();
         let policy = sandbox.path().join("policy.toml");
-        fs::write(&policy, format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", ws.display().to_string())).unwrap();
+        fs::write(
+            &policy,
+            format!("version = 1\nworkspace = {:?}\nprotected = []\n[commands]\n", ws.display().to_string()),
+        )
+        .unwrap();
         let store = sandbox.path().join("store");
         let mut backend = Backend::open(store.clone()).unwrap();
         // A finished provider task whose model replaced keep.txt and created new.txt.
-        backend.providers = vec![asscode_providers::Status { provider: "claude".into(), label: "Claude".into(),
-            available: true, models: vec!["default".into()], ..Default::default() }];
-        backend.apply(Action::Local { title: "t".into(), prompt: "p".into(), provider: "claude".into(),
-            model: "default".into(), priority: 1, brief: None, use_tools: false }).unwrap();
+        backend.providers = vec![asscode_providers::Status {
+            provider: "claude".into(),
+            label: "Claude".into(),
+            available: true,
+            models: vec!["default".into()],
+            ..Default::default()
+        }];
+        backend
+            .apply(Action::Local {
+                title: "t".into(),
+                prompt: "p".into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                priority: 1,
+                brief: None,
+                use_tools: false,
+            })
+            .unwrap();
         let key = backend.selection.clone();
         let attempt = backend.store.join("attempts/1");
         fs::create_dir_all(&attempt).unwrap();
         fs::write(attempt.join("task"), &key).unwrap();
-        let job = asscode_mcp::JobConfig { policy: policy.clone(), store: backend.store.clone(),
-            audit: attempt.join("tools.jsonl"), tools: vec![], record: None };
+        let job = asscode_mcp::JobConfig {
+            policy: policy.clone(),
+            store: backend.store.clone(),
+            audit: attempt.join("tools.jsonl"),
+            tools: vec![],
+            record: None,
+        };
         fs::write(attempt.join("mcp-job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
         let undo = asscode_mcp::undo_dir(&attempt.join("tools.jsonl"));
-        asscode_mcp::changes::record(&undo, Path::new("keep.txt"), Some((b"original line\n", 0o644)), b"changed line\n").unwrap();
+        asscode_mcp::changes::record(
+            &undo,
+            Path::new("keep.txt"),
+            Some((b"original line\n", 0o644)),
+            b"changed line\n",
+        )
+        .unwrap();
         fs::write(ws.join("keep.txt"), "changed line\n").unwrap();
         asscode_mcp::changes::record(&undo, Path::new("new.txt"), None, b"brand new\n").unwrap();
         fs::write(ws.join("new.txt"), "brand new\n").unwrap();
@@ -1105,8 +1187,11 @@ mod tests {
         fs::create_dir_all(root.join(".handoffs")).unwrap();
         fs::create_dir_all(root.join("normal")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();
-        fs::write(root.join(".handoffs/ledger.json"),
-            r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"Brief","status":"open","archived":null}]}"#).unwrap();
+        fs::write(
+            root.join(".handoffs/ledger.json"),
+            r#"{"version":1,"entries":[{"file":"normal/Brief.md","title":"Brief","status":"open","archived":null}]}"#,
+        )
+        .unwrap();
         fs::write(root.join("normal/Brief.md"), "# Brief\nregistered text").unwrap();
         fs::write(root.join("tests/Provider test.md"), "# Provider test\nnot in the ledger").unwrap();
         let store = sandbox.path().join("store");
@@ -1124,7 +1209,9 @@ mod tests {
         // Up, then into normal/: the registered brief shows its status, contents and checkpoints.
         backend.select(format!("dir:{}", root.display()));
         let view = backend.view().unwrap();
-        assert!(view.rows.iter().any(|row| row.title == "normal/") && view.rows.iter().any(|row| row.title == "tests/"));
+        assert!(
+            view.rows.iter().any(|row| row.title == "normal/") && view.rows.iter().any(|row| row.title == "tests/")
+        );
         backend.select(format!("dir:{}", root.join("normal").display()));
         let view = backend.view().unwrap();
         let brief = view.rows.iter().find(|row| row.title == "Brief").unwrap();
@@ -1136,22 +1223,34 @@ mod tests {
         assert!(!key.is_empty());
         let view = backend.view().unwrap();
         let export = sandbox.path().join("export.json");
-        fs::write(&export, r#"{"info":{"id":"ses_x","title":"T"},"messages":[{"id":"m1","type":"user","text":"hi"}]}"#).unwrap();
+        fs::write(&export, r#"{"info":{"id":"ses_x","title":"T"},"messages":[{"id":"m1","type":"user","text":"hi"}]}"#)
+            .unwrap();
         backend.apply(Action::Capture { key, path: export.display().to_string() }).unwrap();
         backend.transcript = None;
         assert_eq!(backend.view().unwrap().checkpoints.len(), 1);
         // A job made from the registered brief is linked to its handoff and appears as active work.
         backend.providers = vec![asscode_providers::Status {
-            provider: "ollama".into(), label: "Ollama".into(), available: true,
-            models: vec!["tiny".into()], ..Default::default()
+            provider: "ollama".into(),
+            label: "Ollama".into(),
+            available: true,
+            models: vec!["tiny".into()],
+            ..Default::default()
         }];
         let brief_path = root.join("normal/Brief.md").display().to_string();
-        backend.apply(Action::Local {
-            title: "Brief".into(), prompt: "plan it".into(), provider: "ollama".into(), model: "tiny".into(),
-            priority: 1, brief: Some(brief_path), use_tools: false,
-        }).unwrap();
+        backend
+            .apply(Action::Local {
+                title: "Brief".into(),
+                prompt: "plan it".into(),
+                provider: "ollama".into(),
+                model: "tiny".into(),
+                priority: 1,
+                brief: Some(brief_path),
+                use_tools: false,
+            })
+            .unwrap();
         let task_key = backend.selection.clone();
-        let task = Queue::open(&store, false).unwrap().list(false).unwrap().into_iter().find(|t| t.key == task_key).unwrap();
+        let task =
+            Queue::open(&store, false).unwrap().list(false).unwrap().into_iter().find(|t| t.key == task_key).unwrap();
         assert_eq!(task.handoff_key.as_deref(), Some(view.handoff_key.as_str()));
         backend.navigate(PAGE_QUEUE);
         assert_eq!(backend.view().unwrap().rows.len(), 1);
@@ -1167,94 +1266,4 @@ mod tests {
         let again = Backend::open(store).unwrap();
         assert_eq!(again.settings.handoff_folder.as_deref(), Some(root.join("normal").to_str().unwrap()));
     }
-}
-
-fn task_status(task: &Task) -> String {
-    let status = format!(
-        "{} · {}/{} steps",
-        display_state(&task.state),
-        task.next_step,
-        task.step_count
-    );
-    match task.worker_pid {
-        Some(pid) => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |time| time.as_secs() as i64);
-            format!(
-                "{status} · PID {pid} · {}s elapsed",
-                (now - task.updated_at).max(0)
-            )
-        }
-        None => status,
-    }
-}
-
-fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn optional_store<T>(open: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
-    match open() {
-        Ok(store) => Ok(Some(store)),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn display_state(value: &str) -> String {
-    value.replace('_', " ")
-}
-
-fn string(value: &Value, field: &str) -> String {
-    value[field].as_str().unwrap_or_default().to_owned()
-}
-
-fn pretty(value: &Value) -> Result<String> {
-    Ok(serde_json::to_string_pretty(value)?)
-}
-
-fn transcript(export: &Value) -> Result<String> {
-    let mut conversation = String::new();
-    let messages = export["messages"]
-        .as_array()
-        .context("checkpoint has no conversation messages")?;
-    for message in messages {
-        let kind = message["type"].as_str().unwrap_or("message");
-        conversation.push_str(&format!("{}\n", kind.to_uppercase()));
-        if let Some(text) = message["text"].as_str() {
-            conversation.push_str(text);
-        } else if let Some(parts) = message["content"].as_array() {
-            for part in parts {
-                if part["type"] == "reasoning" {
-                    continue;
-                }
-                match part["text"].as_str() {
-                    Some(text) => conversation.push_str(text),
-                    None => conversation.push_str(&pretty(part)?),
-                }
-                conversation.push('\n');
-            }
-        } else {
-            conversation.push_str(&pretty(message)?);
-        }
-        conversation.push_str("\n\n");
-    }
-    if conversation.is_empty() {
-        conversation.push_str("This checkpoint contains no messages.");
-    }
-    Ok(conversation)
 }

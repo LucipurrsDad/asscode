@@ -80,46 +80,36 @@ pub enum Approval {
 impl ApprovedCommand {
     pub fn requires_approval(&self) -> bool {
         self.approval == Approval::Required
-            || self
-                .program
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        "sudo"
-                            | "doas"
-                            | "pkexec"
-                            | "pacman"
-                            | "apt"
-                            | "apt-get"
-                            | "dnf"
-                            | "zypper"
-                            | "rpm"
-                            | "modprobe"
-                            | "insmod"
-                            | "rmmod"
-                            | "dkms"
-                            | "mkinitcpio"
-                            | "dracut"
-                            | "sysctl"
-                    )
-                })
+            || self.program.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                matches!(
+                    name,
+                    "sudo"
+                        | "doas"
+                        | "pkexec"
+                        | "pacman"
+                        | "apt"
+                        | "apt-get"
+                        | "dnf"
+                        | "zypper"
+                        | "rpm"
+                        | "modprobe"
+                        | "insmod"
+                        | "rmmod"
+                        | "dkms"
+                        | "mkinitcpio"
+                        | "dracut"
+                        | "sysctl"
+                )
+            })
     }
 }
 
 impl Profile {
     pub fn load(path: &Path) -> Result<(Self, String)> {
-        let path = path
-            .canonicalize()
-            .context("could not resolve operator policy")?;
+        let path = path.canonicalize().context("could not resolve operator policy")?;
         let bytes = fs::read(&path).context("could not read operator policy")?;
-        ensure!(
-            bytes.len() <= 128 * 1024,
-            "operator policy is larger than 128 KiB"
-        );
-        let mut policy: Self =
-            toml::from_str(std::str::from_utf8(&bytes)?).context("invalid TOML policy")?;
+        ensure!(bytes.len() <= 128 * 1024, "operator policy is larger than 128 KiB");
+        let mut policy: Self = toml::from_str(std::str::from_utf8(&bytes)?).context("invalid TOML policy")?;
         ensure!(policy.version == 1, "unsupported policy format version");
         if policy.folders.is_empty() {
             ensure!(!policy.workspace.as_os_str().is_empty(), "the policy names no folders");
@@ -130,12 +120,29 @@ impl Profile {
         let mut folders = Vec::new();
         for folder in &policy.folders {
             ensure!(folder.is_absolute(), "folder paths must be absolute: {}", folder.display());
-            let real = folder.canonicalize().with_context(|| format!("the folder {} does not exist", folder.display()))?;
+            let real =
+                folder.canonicalize().with_context(|| format!("the folder {} does not exist", folder.display()))?;
             ensure!(real.is_dir(), "{} is not a folder", real.display());
-            ensure!(real != Path::new("/") && Some(&real) != home.as_ref(), "choose specific folders, not / or your whole home folder");
+            ensure!(
+                real != Path::new("/") && Some(&real) != home.as_ref(),
+                "choose specific folders, not / or your whole home folder"
+            );
             if let Some(home) = &home {
-                for secret in [".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".config/asscode", ".claude", ".codex", ".local/share/asscode"] {
-                    ensure!(!home.join(secret).starts_with(&real), "{} contains {secret}, which models may never see", real.display());
+                for secret in [
+                    ".ssh",
+                    ".gnupg",
+                    ".password-store",
+                    ".local/share/keyrings",
+                    ".config/asscode",
+                    ".claude",
+                    ".codex",
+                    ".local/share/asscode",
+                ] {
+                    ensure!(
+                        !home.join(secret).starts_with(&real),
+                        "{} contains {secret}, which models may never see",
+                        real.display()
+                    );
                 }
             }
             ensure!(!path.starts_with(&real), "operator policy must be outside the folders it governs");
@@ -154,41 +161,65 @@ impl Profile {
         policy.folders = kept;
         for (name, server) in &policy.mcp_servers {
             ensure!(
-                !name.is_empty() && name.len() <= 40 && name != "asscode"
-                    && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'),
+                !name.is_empty()
+                    && name.len() <= 40
+                    && name != "asscode"
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'),
                 "MCP server names must be short lower-case words (and not \"asscode\")"
             );
             ensure!(server.url.is_some() != server.command.is_some(), "MCP server {name}: give either url or command");
             if let Some(url) = &server.url {
-                let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"].iter().any(|prefix| url.starts_with(prefix));
-                ensure!(loopback || url.starts_with("https://"), "MCP server {name}: url must be https:// or a loopback http:// address");
+                let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+                    .iter()
+                    .any(|prefix| url.starts_with(prefix));
+                ensure!(
+                    loopback || url.starts_with("https://"),
+                    "MCP server {name}: url must be https:// or a loopback http:// address"
+                );
             }
             if let Some(command) = &server.command {
                 ensure!(command.is_absolute(), "MCP server {name}: command must be an absolute path");
             }
             ensure!(server.command.is_some() || server.args.is_empty(), "MCP server {name}: args need a command");
-            ensure!(!server.tools.is_empty() && server.tools.len() <= 64, "MCP server {name}: list the tools the model may use");
+            ensure!(
+                !server.tools.is_empty() && server.tools.len() <= 64,
+                "MCP server {name}: list the tools the model may use"
+            );
             for tool in &server.tools {
                 ensure!(
-                    !tool.is_empty() && tool.len() <= 64 && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
+                    !tool.is_empty()
+                        && tool.len() <= 64
+                        && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
                     "MCP server {name}: invalid tool name {tool:?}"
                 );
             }
             for (header, file) in &server.headers_from_files {
                 ensure!(server.url.is_some(), "MCP server {name}: headers only apply to url servers");
-                ensure!(header.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "MCP server {name}: invalid header name");
+                ensure!(
+                    header.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+                    "MCP server {name}: invalid header name"
+                );
                 ensure!(file.is_absolute(), "MCP server {name}: header files must be absolute paths");
             }
         }
         for path in &policy.read_only {
             ensure!(path.is_absolute(), "read_only paths must be absolute");
             ensure!(
-                path != Path::new("/") && Some(path) != home.as_ref() && !policy.folders.iter().any(|folder| path.starts_with(folder)),
+                path != Path::new("/")
+                    && Some(path) != home.as_ref()
+                    && !policy.folders.iter().any(|folder| path.starts_with(folder)),
                 "read_only must name specific folders (not /, your home folder or the workspace)"
             );
-            for secret in [".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".config/asscode", ".claude", ".codex"] {
+            for secret in
+                [".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".config/asscode", ".claude", ".codex"]
+            {
                 if let Some(home) = &home {
-                    ensure!(!home.join(secret).starts_with(path) && !path.starts_with(home.join(secret)), "read_only must not expose {secret}");
+                    ensure!(
+                        !home.join(secret).starts_with(path) && !path.starts_with(home.join(secret)),
+                        "read_only must not expose {secret}"
+                    );
                 }
             }
         }
@@ -224,7 +255,11 @@ impl Profile {
             [one] => one.display().to_string(),
             many => many
                 .iter()
-                .map(|folder| folder.file_name().map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned()))
+                .map(|folder| {
+                    folder
+                        .file_name()
+                        .map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned())
+                })
                 .collect::<Vec<_>>()
                 .join(", "),
         }
@@ -236,16 +271,9 @@ impl Profile {
     }
 
     pub fn command(&self, name: &str) -> Result<&ApprovedCommand> {
-        let command = self
-            .commands
-            .get(name)
-            .context("command is not registered in the operator policy")?;
+        let command = self.commands.get(name).context("command is not registered in the operator policy")?;
         ensure!(
-            command.args.len() <= 64
-                && command
-                    .args
-                    .iter()
-                    .all(|item| item.len() <= 8192 && !item.contains('\0')),
+            command.args.len() <= 64 && command.args.iter().all(|item| item.len() <= 8192 && !item.contains('\0')),
             "invalid registered command arguments"
         );
         for input in &command.inputs {

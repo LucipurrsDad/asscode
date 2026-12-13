@@ -54,7 +54,8 @@ pub fn sha(bytes: &[u8]) -> String {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -75,7 +76,13 @@ pub fn record_delete(undo: &Path, relative: &Path, before: (&[u8], u32)) -> Resu
     record_change(undo, relative, Some(before), None, &[])
 }
 
-fn record_change(undo: &Path, relative: &Path, before: Option<(&[u8], u32)>, after: Option<&[u8]>, created_dirs: &[String]) -> Result<u32> {
+fn record_change(
+    undo: &Path,
+    relative: &Path,
+    before: Option<(&[u8], u32)>,
+    after: Option<&[u8]>,
+    created_dirs: &[String],
+) -> Result<u32> {
     let deleted = after.is_none();
     let after = after.unwrap_or_default();
     let (before, mode) = match before {
@@ -178,7 +185,11 @@ pub fn task_attempts(store: &Path, key: &str) -> Vec<PathBuf> {
 /// task's tools used (its mcp-job.json), never from the caller.
 pub fn undo_task(store: &Path, key: &str) -> Result<UndoReport> {
     undo_attempts(&task_attempts(store, key)).map_err(|error| {
-        if error.to_string() == NOTHING_LEFT { anyhow::anyhow!("this task has no file changes left to undo") } else { error }
+        if error.to_string() == NOTHING_LEFT {
+            anyhow::anyhow!("this task has no file changes left to undo")
+        } else {
+            error
+        }
     })
 }
 
@@ -220,7 +231,10 @@ fn target(workspace: &Path, relative: &str) -> Result<PathBuf> {
 fn current_sha(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure!(!meta.file_type().is_symlink() && meta.is_file() && meta.nlink() == 1, "it is no longer a plain file");
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file() && meta.nlink() == 1,
+                "it is no longer a plain file"
+            );
             Ok(Some(sha(&fs::read(path)?)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

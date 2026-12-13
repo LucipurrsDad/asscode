@@ -68,7 +68,11 @@ pub struct Snapshot {
 
 fn short(text: &str, length: usize) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
-    if line.chars().count() > length { format!("{}…", line.chars().take(length).collect::<String>()) } else { line.to_owned() }
+    if line.chars().count() > length {
+        format!("{}…", line.chars().take(length).collect::<String>())
+    } else {
+        line.to_owned()
+    }
 }
 
 /// The notifications for what changed between two snapshots: (title, body, what a click opens).
@@ -81,8 +85,12 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target
         }
         match state.as_str() {
             "waiting_review" => out.push(("Job ready for review".to_owned(), short(title, 120), job(key))),
-            "failed" => out.push(("Job failed".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key))),
-            "blocked" => out.push(("Job blocked".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key))),
+            "failed" => {
+                out.push(("Job failed".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key)))
+            }
+            "blocked" => {
+                out.push(("Job blocked".to_owned(), format!("{} — {}", short(title, 80), short(reason, 120)), job(key)))
+            }
             _ => {}
         }
     }
@@ -105,7 +113,11 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target
     }
     for (id, setting) in &now.requests {
         if !before.requests.contains_key(id) {
-            out.push((format!("A model asks to switch on {setting}"), "Click to answer in AssCode.".to_owned(), page(crate::backend::PAGE_CHAT)));
+            out.push((
+                format!("A model asks to switch on {setting}"),
+                "Click to answer in AssCode.".to_owned(),
+                page(crate::backend::PAGE_CHAT),
+            ));
         }
     }
     for (id, file) in &now.rule_changes {
@@ -116,7 +128,11 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target
     }
     for (id, (command, status)) in &now.finished_jobs {
         if !before.finished_jobs.contains_key(id) {
-            out.push((format!("Background job finished ({status})"), short(command, 120), page(crate::backend::PAGE_CHAT)));
+            out.push((
+                format!("Background job finished ({status})"),
+                short(command, 120),
+                page(crate::backend::PAGE_CHAT),
+            ));
         }
     }
     out
@@ -157,7 +173,10 @@ pub fn snapshot(store: &Path) -> Snapshot {
         let dir = entry.path();
         let Ok(done) = fs::read(dir.join("done.json")) else { continue };
         let done: serde_json::Value = serde_json::from_slice(&done).unwrap_or_default();
-        let spec: serde_json::Value = fs::read(dir.join("spec.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let spec: serde_json::Value = fs::read(dir.join("spec.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let status = if done["timed_out"] == true {
             "timed out".to_owned()
         } else {
@@ -167,7 +186,10 @@ pub fn snapshot(store: &Path) -> Snapshot {
                 None => "stopped".to_owned(),
             }
         };
-        now.finished_jobs.insert(entry.file_name().to_string_lossy().into_owned(), (spec["command"].as_str().unwrap_or_default().to_owned(), status));
+        now.finished_jobs.insert(
+            entry.file_name().to_string_lossy().into_owned(),
+            (spec["command"].as_str().unwrap_or_default().to_owned(), status),
+        );
     }
     now
 }
@@ -207,7 +229,10 @@ pub fn send(title: &str, body: &str) -> anyhow::Result<u32> {
         5000,
         gio::Cancellable::NONE,
     )?;
-    reply.get::<(u32,)>().map(|(id,)| id).ok_or_else(|| anyhow::anyhow!("unexpected reply from the notification service"))
+    reply
+        .get::<(u32,)>()
+        .map(|(id,)| id)
+        .ok_or_else(|| anyhow::anyhow!("unexpected reply from the notification service"))
 }
 
 /// A click: tell the window where to go, then open AssCode (an open window comes to the front; otherwise it starts).
@@ -341,10 +366,19 @@ mod tests {
         now.rule_changes.insert("r1".into(), "AGENTS.md".into());
         let said = changes(&before, &now);
         let titles: Vec<&str> = said.iter().map(|(title, ..)| title.as_str()).collect();
-        assert_eq!(titles, vec![
-            "Job ready for review", "Job failed", "Answer ready", "A model asks you", "Command waiting for your approval",
-            "A model asks to switch on network", "Rule change waiting for your approval", "Background job finished (exit 0)",
-        ]);
+        assert_eq!(
+            titles,
+            vec![
+                "Job ready for review",
+                "Job failed",
+                "Answer ready",
+                "A model asks you",
+                "Command waiting for your approval",
+                "A model asks to switch on network",
+                "Rule change waiting for your approval",
+                "Background job finished (exit 0)",
+            ]
+        );
         assert_eq!(said[6].2, Target { page: 2, key: Some("rule:r1".into()), chat: None });
         assert!(said[1].1.contains("time budget") && said[3].1 == "Which colour?");
         // A click opens the thing: the job in Review, the chat, the Approvals page.
@@ -361,7 +395,11 @@ mod live {
     #[test]
     #[ignore = "shows a notification on the desktop"]
     fn sends_a_real_notification() {
-        super::send("AssCode notifications work", "This is a test: a 10-second popup that stays in your notification history.").unwrap();
+        super::send(
+            "AssCode notifications work",
+            "This is a test: a 10-second popup that stays in your notification history.",
+        )
+        .unwrap();
     }
 }
 
@@ -372,28 +410,42 @@ mod live_loop {
     #[test]
     #[ignore = "starts a real supervisor from target/debug/asscode-desktop"]
     fn the_running_notifier_announces_changes() {
-        let exe = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join("debug/asscode-desktop"))
-            .find(|path| path.is_file()).expect("cargo build first");
+        let exe = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("debug/asscode-desktop"))
+            .find(|path| path.is_file())
+            .expect("cargo build first");
         let dir = tempfile::tempdir_in("/tmp/opencode").unwrap();
         let store = dir.path().join("store");
         std::fs::create_dir_all(store.join("questions")).unwrap();
         std::fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let log = dir.path().join("notifications.log");
-        let mut supervisor = std::process::Command::new(&exe).arg("--supervise").arg(&store)
-            .env("ASSCODE_NOTIFY", "1").env("ASSCODE_NOTIFY_LOG", &log)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn().unwrap();
+        let mut supervisor = std::process::Command::new(&exe)
+            .arg("--supervise")
+            .arg(&store)
+            .env("ASSCODE_NOTIFY", "1")
+            .env("ASSCODE_NOTIFY_LOG", &log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
         std::fs::write(store.join("questions/q1797100000000000009.json"),
             r#"{"id":"q1797100000000000009","question":"Is the loop alive?","options":[{"label":"A","description":""},{"label":"B","description":""}],"multiple":false,"origin":"/tmp","time":1797100000}"#).unwrap();
         let mut said = String::new();
         for _ in 0..50 {
             said = std::fs::read_to_string(&log).unwrap_or_default();
-            if !said.is_empty() { break; }
+            if !said.is_empty() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         for _ in 0..50 {
-            if !asscode_core::supervisor::online(&store).unwrap_or(false) { break; }
+            if !asscode_core::supervisor::online(&store).unwrap_or(false) {
+                break;
+            }
             let _ = asscode_core::supervisor::request_stop(&store);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }

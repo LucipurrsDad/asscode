@@ -70,7 +70,12 @@ impl ToolClient {
             .block_on(self.service().call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(arguments)));
         match result {
             Ok(result) => Ok(Reply {
-                text: result.content.iter().filter_map(|block| block.as_text().map(|text| text.text.clone())).collect::<Vec<_>>().join("\n"),
+                text: result
+                    .content
+                    .iter()
+                    .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 is_error: result.is_error == Some(true),
             }),
             // An unknown tool or bad arguments: the protocol error is the model's to read, not the end of the run.

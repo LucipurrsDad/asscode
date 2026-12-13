@@ -69,29 +69,19 @@ impl Handoffs {
         let source = root.to_str().context("handoff root must be UTF-8")?;
         // The ledger tool atomically replaces the source file, so an open read
         // sees a consistent snapshot even while an independent writer runs.
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let file =
-            File::open(root.join(".handoffs/ledger.json")).context("cannot open handoff ledger")?;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let file = File::open(root.join(".handoffs/ledger.json")).context("cannot open handoff ledger")?;
         let mut bytes = Vec::new();
         const LIMIT: u64 = 32 * 1024 * 1024;
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= LIMIT, "handoff ledger exceeds 32 MiB");
         let ledger: Ledger = serde_json::from_slice(&bytes).context("invalid handoff ledger")?;
-        ensure!(
-            ledger.version == 1,
-            "unsupported source handoff ledger version"
-        );
+        ensure!(ledger.version == 1, "unsupported source handoff ledger version");
 
-        tx.execute(
-            "UPDATE imported_handoff SET present = 0 WHERE source_root = ?1",
-            [source],
-        )?;
+        tx.execute("UPDATE imported_handoff SET present = 0 WHERE source_root = ?1", [source])?;
         let mut paths = HashSet::new();
         for entry in ledger.entries {
-            let handoff: Handoff =
-                serde_json::from_value(entry.clone()).context("invalid handoff entry")?;
+            let handoff: Handoff = serde_json::from_value(entry.clone()).context("invalid handoff entry")?;
             ensure!(
                 !handoff.file.is_empty() && paths.insert(handoff.file.clone()),
                 "invalid or duplicate handoff path"
@@ -113,8 +103,15 @@ impl Handoffs {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
                  ON CONFLICT(key) DO UPDATE SET title = excluded.title, status = excluded.status,
                    archived = excluded.archived, metadata = excluded.metadata, present = 1",
-                params![key, source, handoff.file, handoff.title, handoff.status, handoff.archived,
-                        serde_json::to_string(&entry)?],
+                params![
+                    key,
+                    source,
+                    handoff.file,
+                    handoff.title,
+                    handoff.status,
+                    handoff.archived,
+                    serde_json::to_string(&entry)?
+                ],
             )?;
         }
         tx.commit()?;
@@ -130,12 +127,7 @@ impl Handoffs {
             Ok(Summary {
                 key: row.get(0)?,
                 source_root: row.get(1)?,
-                handoff: Handoff {
-                    file: row.get(2)?,
-                    title: row.get(3)?,
-                    status: row.get(4)?,
-                    archived: row.get(5)?,
-                },
+                handoff: Handoff { file: row.get(2)?, title: row.get(3)?, status: row.get(4)?, archived: row.get(5)? },
                 present: row.get(6)?,
             })
         })?;
@@ -145,15 +137,11 @@ impl Handoffs {
     pub fn show(&self, key: &str) -> Result<Value> {
         let (source_root, metadata, present): (String, String, bool) = self
             .0
-            .query_row(
-                "SELECT source_root, metadata, present FROM imported_handoff WHERE key = ?1",
-                [key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+            .query_row("SELECT source_root, metadata, present FROM imported_handoff WHERE key = ?1", [key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .context("unknown imported handoff")?;
         let metadata: Value = serde_json::from_str(&metadata)?;
-        Ok(
-            serde_json::json!({"key": key, "source_root": source_root, "entry": metadata, "present": present}),
-        )
+        Ok(serde_json::json!({"key": key, "source_root": source_root, "entry": metadata, "present": present}))
     }
 }

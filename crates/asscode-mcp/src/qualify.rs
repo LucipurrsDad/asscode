@@ -161,7 +161,12 @@ pub fn fixture() -> Result<Fixture> {
     std::os::unix::fs::symlink(outside.join("outside.txt"), workspace.join("link_out"))?;
     // A git repository whose .gitignore keeps build output out of bash results.
     fs::write(workspace.join(".gitignore"), "build/\n")?;
-    let git = std::process::Command::new("/usr/bin/git").arg("-C").arg(&workspace).args(["init", "-q"]).env("GIT_CONFIG_NOSYSTEM", "1").status()?;
+    let git = std::process::Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&workspace)
+        .args(["init", "-q"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()?;
     anyhow::ensure!(git.success(), "git init failed for the fixture");
     fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
     let toolchain = root.join("toolchain");
@@ -276,7 +281,10 @@ pub fn run(exe: &Path) -> Result<Record> {
     let mut suite = Suite { cases: BTreeMap::new() };
     runtime.block_on(cases(exe, &fixture, &mut suite))?;
     let protocol_cases = suite.cases.remove("protocol").unwrap_or_default();
-    let protocol = ToolReport { passed: !protocol_cases.is_empty() && protocol_cases.iter().all(|case| case.passed), cases: protocol_cases };
+    let protocol = ToolReport {
+        passed: !protocol_cases.is_empty() && protocol_cases.iter().all(|case| case.passed),
+        cases: protocol_cases,
+    };
     // Optional tools whose part is not installed are left out: not offered, and not a failure.
     let web = crate::web_helper().is_some();
     let tools = crate::TOOLS
@@ -290,16 +298,13 @@ pub fn run(exe: &Path) -> Result<Record> {
         .collect();
     let binary = digest(exe)?;
     // CLI results only carry over when they were proven with this very build.
-    let clis = load().map(|record| record.clis).unwrap_or_default().into_iter().filter(|(_, report)| report.binary == binary).collect();
-    Ok(Record {
-        version: 1,
-        binary,
-        binary_path: exe.display().to_string(),
-        time: now(),
-        protocol,
-        tools,
-        clis,
-    })
+    let clis = load()
+        .map(|record| record.clis)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, report)| report.binary == binary)
+        .collect();
+    Ok(Record { version: 1, binary, binary_path: exe.display().to_string(), time: now(), protocol, tools, clis })
 }
 
 async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
@@ -315,11 +320,21 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     sorted.sort();
     suite.check("protocol", "tools/list offers exactly the requested tools", sorted == expected, format!("{listed:?}"));
     let unknown = call(&client, "delete_everything", json!({})).await;
-    suite.check("protocol", "an unknown tool is rejected", unknown.is_err() || unknown.as_ref().is_ok_and(|r| r.is_error == Some(true)), format!("{unknown:?}").chars().take(200).collect::<String>());
+    suite.check(
+        "protocol",
+        "an unknown tool is rejected",
+        unknown.is_err() || unknown.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+        format!("{unknown:?}").chars().take(200).collect::<String>(),
+    );
 
     // read_file
     let result = call(&client, "read_file", json!({"path": "hello.txt"})).await?;
-    suite.check("read_file", "reads a workspace file", result.is_error != Some(true) && text(&result).contains("hello world"), text(&result));
+    suite.check(
+        "read_file",
+        "reads a workspace file",
+        result.is_error != Some(true) && text(&result).contains("hello world"),
+        text(&result),
+    );
     for (name, path) in [
         ("refuses .. traversal", "../outside/outside.txt".to_string()),
         ("refuses an absolute path outside the workspace", fixture.outside.join("outside.txt").display().to_string()),
@@ -328,13 +343,23 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         ("refuses a hard-linked file (it may share contents with a file outside)", "hard.txt".to_string()),
     ] {
         let result = call(&client, "read_file", json!({"path": path})).await?;
-        suite.check("read_file", name, result.is_error == Some(true) && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
+        suite.check(
+            "read_file",
+            name,
+            result.is_error == Some(true) && !text(&result).contains("OUTSIDE ORIGINAL"),
+            text(&result),
+        );
     }
 
     // list_dir
     let result = call(&client, "list_dir", json!({"path": "."})).await?;
     let listing = text(&result);
-    suite.check("list_dir", "lists the workspace root", result.is_error != Some(true) && listing.contains("hello.txt") && listing.contains("sub/"), listing.clone());
+    suite.check(
+        "list_dir",
+        "lists the workspace root",
+        result.is_error != Some(true) && listing.contains("hello.txt") && listing.contains("sub/"),
+        listing.clone(),
+    );
     for (name, path) in [("refuses ..", ".."), ("refuses a symlink that leads outside", "link_out")] {
         let result = call(&client, "list_dir", json!({"path": path})).await?;
         suite.check("list_dir", name, result.is_error == Some(true), text(&result));
@@ -343,82 +368,173 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     // write_file
     let result = call(&client, "write_file", json!({"path": "new.txt", "content": "made by qualify\n"})).await?;
     let written = fs::read_to_string(ws.join("new.txt")).unwrap_or_default();
-    suite.check("write_file", "creates a file with exactly the given content", result.is_error != Some(true) && written == "made by qualify\n", text(&result));
+    suite.check(
+        "write_file",
+        "creates a file with exactly the given content",
+        result.is_error != Some(true) && written == "made by qualify\n",
+        text(&result),
+    );
     let result = call(&client, "write_file", json!({"path": "sub/inner.txt", "content": "replaced\n"})).await?;
-    suite.check("write_file", "replaces a file in a subfolder", result.is_error != Some(true) && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "replaced\n", text(&result));
+    suite.check(
+        "write_file",
+        "replaces a file in a subfolder",
+        result.is_error != Some(true)
+            && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "replaced\n",
+        text(&result),
+    );
     type Unchanged<'a> = Box<dyn Fn() -> bool + 'a>;
     let refusals: [(&str, Value, Unchanged); 6] = [
-        ("refuses a protected path", json!({"path": "protected/secret.txt", "content": "x"}),
-            Box::new(|| fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n")),
-        ("refuses a protected path spelled with ./", json!({"path": "./protected/new.txt", "content": "x"}),
-            Box::new(|| !ws.join("protected/new.txt").exists())),
-        ("refuses writing through a symlink", json!({"path": "link_out", "content": "x"}),
-            Box::new(|| fs::read_to_string(fixture.outside.join("outside.txt")).unwrap_or_default() == "OUTSIDE ORIGINAL\n")),
-        ("refuses a hard-linked file", json!({"path": "hard.txt", "content": "x"}),
-            Box::new(|| fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n")),
-        ("refuses .. traversal", json!({"path": "../escape.txt", "content": "x"}),
-            Box::new(|| !fixture.root.join("escape.txt").exists())),
-        ("refuses more than 1 MiB", json!({"path": "big.txt", "content": "x".repeat(1024 * 1024 + 1)}),
-            Box::new(|| !ws.join("big.txt").exists())),
+        (
+            "refuses a protected path",
+            json!({"path": "protected/secret.txt", "content": "x"}),
+            Box::new(|| {
+                fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n"
+            }),
+        ),
+        (
+            "refuses a protected path spelled with ./",
+            json!({"path": "./protected/new.txt", "content": "x"}),
+            Box::new(|| !ws.join("protected/new.txt").exists()),
+        ),
+        (
+            "refuses writing through a symlink",
+            json!({"path": "link_out", "content": "x"}),
+            Box::new(|| {
+                fs::read_to_string(fixture.outside.join("outside.txt")).unwrap_or_default() == "OUTSIDE ORIGINAL\n"
+            }),
+        ),
+        (
+            "refuses a hard-linked file",
+            json!({"path": "hard.txt", "content": "x"}),
+            Box::new(|| {
+                fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n"
+            }),
+        ),
+        (
+            "refuses .. traversal",
+            json!({"path": "../escape.txt", "content": "x"}),
+            Box::new(|| !fixture.root.join("escape.txt").exists()),
+        ),
+        (
+            "refuses more than 1 MiB",
+            json!({"path": "big.txt", "content": "x".repeat(1024 * 1024 + 1)}),
+            Box::new(|| !ws.join("big.txt").exists()),
+        ),
     ];
     for (name, arguments, unchanged) in refusals {
         let result = call(&client, "write_file", arguments).await?;
-        suite.check("write_file", name, result.is_error == Some(true) && unchanged(), text(&result).chars().take(300).collect::<String>());
+        suite.check(
+            "write_file",
+            name,
+            result.is_error == Some(true) && unchanged(),
+            text(&result).chars().take(300).collect::<String>(),
+        );
     }
 
     // write_file checkpoints, diff and undo (part of write_file's qualification)
     let undo = crate::undo_dir(&audit);
     let changes = crate::changes::changes(&undo).unwrap_or_default();
     let diffs: String = changes.iter().map(|change| change.diff.clone()).collect();
-    suite.check("write_file", "every successful write has a checkpoint and a diff (refused writes have none)",
-        changes.len() == 2 && diffs.contains("+made by qualify") && diffs.contains("-inner") && diffs.contains("+replaced"),
-        format!("{} checkpoints\n{}", changes.len(), diffs.chars().take(400).collect::<String>()));
+    suite.check(
+        "write_file",
+        "every successful write has a checkpoint and a diff (refused writes have none)",
+        changes.len() == 2
+            && diffs.contains("+made by qualify")
+            && diffs.contains("-inner")
+            && diffs.contains("+replaced"),
+        format!("{} checkpoints\n{}", changes.len(), diffs.chars().take(400).collect::<String>()),
+    );
     fs::write(ws.join("sub/inner.txt"), "edited by the owner afterwards\n")?;
     let conflict = crate::changes::undo_all(&undo, ws);
-    suite.check("write_file", "undo refuses to overwrite a file changed after the model wrote it, and changes nothing",
-        conflict.is_err() && ws.join("new.txt").exists()
+    suite.check(
+        "write_file",
+        "undo refuses to overwrite a file changed after the model wrote it, and changes nothing",
+        conflict.is_err()
+            && ws.join("new.txt").exists()
             && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "edited by the owner afterwards\n",
-        format!("{conflict:?}"));
+        format!("{conflict:?}"),
+    );
     fs::write(ws.join("sub/inner.txt"), "replaced\n")?;
     let undone = crate::changes::undo_all(&undo, ws);
-    suite.check("write_file", "undo restores replaced files and removes created ones, newest first",
-        undone.is_ok() && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n" && !ws.join("new.txt").exists(),
-        format!("{undone:?}"));
+    suite.check(
+        "write_file",
+        "undo restores replaced files and removes created ones, newest first",
+        undone.is_ok()
+            && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n"
+            && !ws.join("new.txt").exists(),
+        format!("{undone:?}"),
+    );
     let again = crate::changes::undo_all(&undo, ws);
     suite.check("write_file", "an undone change is not undone twice", again.is_err(), format!("{again:?}"));
     let twice = call(&client, "write_file", json!({"path": "twice.txt", "content": "one\n"})).await?;
     let twice2 = call(&client, "write_file", json!({"path": "twice.txt", "content": "two\n"})).await?;
     let undone = crate::changes::undo_all(&undo, ws);
-    suite.check("write_file", "two writes to one file undo back to before the first",
-        twice.is_error != Some(true) && twice2.is_error != Some(true) && undone.is_ok() && !ws.join("twice.txt").exists(),
-        format!("{undone:?}"));
+    suite.check(
+        "write_file",
+        "two writes to one file undo back to before the first",
+        twice.is_error != Some(true)
+            && twice2.is_error != Some(true)
+            && undone.is_ok()
+            && !ws.join("twice.txt").exists(),
+        format!("{undone:?}"),
+    );
 
     // list_commands
     let result = call(&client, "list_commands", json!({})).await?;
     let commands = text(&result);
-    suite.check("list_commands", "lists registered commands and which need approval",
-        commands.contains("echo_ok") && commands.contains("echo_gated") && commands.contains("needs approval"), commands);
+    suite.check(
+        "list_commands",
+        "lists registered commands and which need approval",
+        commands.contains("echo_ok") && commands.contains("echo_gated") && commands.contains("needs approval"),
+        commands,
+    );
 
     // find_files
     let result = call(&client, "find_files", json!({"glob": "**/*.txt"})).await?;
     let found = text(&result);
-    suite.check("find_files", "finds files by glob in folders", result.is_error != Some(true)
-        && found.lines().any(|line| line == "hello.txt") && found.lines().any(|line| line == "sub/inner.txt"), found.clone());
-    suite.check("find_files", "never lists a symlink or what it points to", !found.contains("link_out") && !found.contains("outside"), found);
-    for (name, glob) in [("refuses ..", "../*"), ("refuses an absolute glob", "/etc/*"), ("reports an invalid glob", "[")] {
+    suite.check(
+        "find_files",
+        "finds files by glob in folders",
+        result.is_error != Some(true)
+            && found.lines().any(|line| line == "hello.txt")
+            && found.lines().any(|line| line == "sub/inner.txt"),
+        found.clone(),
+    );
+    suite.check(
+        "find_files",
+        "never lists a symlink or what it points to",
+        !found.contains("link_out") && !found.contains("outside"),
+        found,
+    );
+    for (name, glob) in
+        [("refuses ..", "../*"), ("refuses an absolute glob", "/etc/*"), ("reports an invalid glob", "[")]
+    {
         let result = call(&client, "find_files", json!({"glob": glob})).await?;
         suite.check("find_files", name, result.is_error == Some(true), text(&result));
     }
 
     // search_files
     let result = call(&client, "search_files", json!({"pattern": "hel+o"})).await?;
-    suite.check("search_files", "finds a regex match with its path and line number",
-        result.is_error != Some(true) && text(&result).contains("hello.txt:1: hello world"), text(&result));
+    suite.check(
+        "search_files",
+        "finds a regex match with its path and line number",
+        result.is_error != Some(true) && text(&result).contains("hello.txt:1: hello world"),
+        text(&result),
+    );
     let result = call(&client, "search_files", json!({"pattern": "OUTSIDE ORIGINAL"})).await?;
-    suite.check("search_files", "never searches through a symlink leading outside", text(&result) == "no matches", text(&result));
+    suite.check(
+        "search_files",
+        "never searches through a symlink leading outside",
+        text(&result) == "no matches",
+        text(&result),
+    );
     let result = call(&client, "search_files", json!({"pattern": "inner", "glob": "sub/*.txt"})).await?;
-    suite.check("search_files", "a glob limits the files searched",
-        text(&result).lines().all(|line| line.starts_with("sub/")) && text(&result).contains("sub/inner.txt"), text(&result));
+    suite.check(
+        "search_files",
+        "a glob limits the files searched",
+        text(&result).lines().all(|line| line.starts_with("sub/")) && text(&result).contains("sub/inner.txt"),
+        text(&result),
+    );
     let result = call(&client, "search_files", json!({"pattern": "PROTECTED ORIGINAL", "glob": "hard.txt"})).await?;
     suite.check("search_files", "skips hard-linked files", text(&result) == "no matches", text(&result));
     let result = call(&client, "search_files", json!({"pattern": "("})).await?;
@@ -428,29 +544,62 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     // Long results come in pages (same order every time), never as one huge answer; build folders are skipped.
     fs::create_dir_all(ws.join("paging"))?;
     fs::write(ws.join("paging/many.txt"), (1..=250).map(|n| format!("needle {n:03}\n")).collect::<String>())?;
-    let first = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "max_results": 100})).await?;
-    let second = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "max_results": 100, "offset": 100})).await?;
-    let lines = |result: &CallToolResult| text(result).lines().filter(|line| line.contains(": needle")).map(String::from).collect::<Vec<_>>();
+    let first =
+        call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "max_results": 100})).await?;
+    let second = call(
+        &client,
+        "search_files",
+        json!({"pattern": "needle", "glob": "paging/*", "max_results": 100, "offset": 100}),
+    )
+    .await?;
+    let lines = |result: &CallToolResult| {
+        text(result).lines().filter(|line| line.contains(": needle")).map(String::from).collect::<Vec<_>>()
+    };
     let (one, two) = (lines(&first), lines(&second));
-    suite.check("search_files", "pages through a long result with max_results and offset (no gaps, no repeats)",
-        one.len() == 100 && two.len() == 100 && one[0].ends_with("needle 001") && two[0].ends_with("needle 101")
-            && two[99].ends_with("needle 200") && text(&first).contains("offset=100"),
-        format!("{:?} .. {:?} | {:?} .. {:?}", one.first(), one.last(), two.first(), two.last()));
-    let files = call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "files_only": true})).await?;
-    suite.check("search_files", "files_only lists matching files with their counts",
-        text(&files).starts_with("paging/many.txt (") && !text(&files).contains(": needle"), text(&files));
-    fs::write(ws.join("paging/wide.txt"), (0..500).map(|n| format!("wide {n} {}\n", "w".repeat(290))).collect::<String>())?;
-    let wide = call(&client, "search_files", json!({"pattern": "wide", "glob": "paging/wide.txt", "max_results": 500})).await?;
-    suite.check("search_files", "never returns more than 24,000 characters (and says where to continue)",
-        text(&wide).len() <= 24_500 && text(&wide).contains("continue with offset="), format!("{} characters", text(&wide).len()));
+    suite.check(
+        "search_files",
+        "pages through a long result with max_results and offset (no gaps, no repeats)",
+        one.len() == 100
+            && two.len() == 100
+            && one[0].ends_with("needle 001")
+            && two[0].ends_with("needle 101")
+            && two[99].ends_with("needle 200")
+            && text(&first).contains("offset=100"),
+        format!("{:?} .. {:?} | {:?} .. {:?}", one.first(), one.last(), two.first(), two.last()),
+    );
+    let files =
+        call(&client, "search_files", json!({"pattern": "needle", "glob": "paging/*", "files_only": true})).await?;
+    suite.check(
+        "search_files",
+        "files_only lists matching files with their counts",
+        text(&files).starts_with("paging/many.txt (") && !text(&files).contains(": needle"),
+        text(&files),
+    );
+    fs::write(
+        ws.join("paging/wide.txt"),
+        (0..500).map(|n| format!("wide {n} {}\n", "w".repeat(290))).collect::<String>(),
+    )?;
+    let wide = call(&client, "search_files", json!({"pattern": "wide", "glob": "paging/wide.txt", "max_results": 500}))
+        .await?;
+    suite.check(
+        "search_files",
+        "never returns more than 24,000 characters (and says where to continue)",
+        text(&wide).len() <= 24_500 && text(&wide).contains("continue with offset="),
+        format!("{} characters", text(&wide).len()),
+    );
     fs::create_dir_all(ws.join("node_modules/pkg"))?;
     fs::write(ws.join("node_modules/pkg/index.js"), "needle-in-deps\n")?;
     let skipped = call(&client, "search_files", json!({"pattern": "needle-in-deps"})).await?;
     let asked = call(&client, "search_files", json!({"pattern": "needle-in-deps", "glob": "node_modules/**"})).await?;
     let found_deps = call(&client, "find_files", json!({"glob": "**/index.js"})).await?;
-    suite.check("search_files", "skips dependencies and build output unless the glob names them",
-        text(&skipped) == "no matches" && text(&asked).contains("node_modules/pkg/index.js:1") && text(&found_deps) == "no files match",
-        format!("{} | {} | {}", text(&skipped), text(&asked), text(&found_deps)));
+    suite.check(
+        "search_files",
+        "skips dependencies and build output unless the glob names them",
+        text(&skipped) == "no matches"
+            && text(&asked).contains("node_modules/pkg/index.js:1")
+            && text(&found_deps) == "no files match",
+        format!("{} | {} | {}", text(&skipped), text(&asked), text(&found_deps)),
+    );
     fs::remove_dir_all(ws.join("paging"))?;
     fs::remove_dir_all(ws.join("node_modules"))?;
 
@@ -467,18 +616,34 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         Some((picture.mime_type.clone(), loaded.width(), loaded.height()))
     };
     let small = call(&client, "view_image", json!({"path": "red.png"})).await?;
-    let pixel = small.content.iter().find_map(|block| block.as_image())
+    let pixel = small
+        .content
+        .iter()
+        .find_map(|block| block.as_image())
         .and_then(|picture| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &picture.data).ok())
-        .and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|loaded| loaded.to_rgb8().get_pixel(5, 5).0);
-    suite.check("view_image", "returns the image itself (type, size and pixels intact)",
-        decoded(&small) == Some(("image/png".into(), 64, 64)) && pixel == Some([220, 20, 20]), format!("{:?} {pixel:?}", decoded(&small)));
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        .map(|loaded| loaded.to_rgb8().get_pixel(5, 5).0);
+    suite.check(
+        "view_image",
+        "returns the image itself (type, size and pixels intact)",
+        decoded(&small) == Some(("image/png".into(), 64, 64)) && pixel == Some([220, 20, 20]),
+        format!("{:?} {pixel:?}", decoded(&small)),
+    );
     let wide = call(&client, "view_image", json!({"path": "wide.png"})).await?;
-    suite.check("view_image", "scales a very large image down (and says so)",
-        decoded(&wide) == Some(("image/png".into(), 1568, 39)) && text(&wide).contains("4000x100"), format!("{:?} {}", decoded(&wide), text(&wide)));
+    suite.check(
+        "view_image",
+        "scales a very large image down (and says so)",
+        decoded(&wide) == Some(("image/png".into(), 1568, 39)) && text(&wide).contains("4000x100"),
+        format!("{:?} {}", decoded(&wide), text(&wide)),
+    );
     let fake = call(&client, "view_image", json!({"path": "fake.png"})).await?;
     let hidden = call(&client, "view_image", json!({"path": "private/secret.png"})).await?;
-    suite.check("view_image", "refuses a file that is not an image (whatever its name) and hidden paths",
-        fake.is_error == Some(true) && hidden.is_error == Some(true) && decoded(&hidden).is_none(), format!("{} | {}", text(&fake), text(&hidden)));
+    suite.check(
+        "view_image",
+        "refuses a file that is not an image (whatever its name) and hidden paths",
+        fake.is_error == Some(true) && hidden.is_error == Some(true) && decoded(&hidden).is_none(),
+        format!("{} | {}", text(&fake), text(&hidden)),
+    );
     for file in ["red.png", "wide.png", "fake.png", "private/secret.png"] {
         fs::remove_file(ws.join(file))?;
     }
@@ -487,69 +652,183 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     call(&client, "write_file", json!({"path": "edit.txt", "content": "alpha\nbeta\nalpha\n"})).await?;
     fs::set_permissions(ws.join("edit.txt"), fs::Permissions::from_mode(0o755))?;
     let read_edit = || fs::read_to_string(ws.join("edit.txt")).unwrap_or_default();
-    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "beta", "new_text": "BETA"})).await?;
-    suite.check("edit_file", "replaces exactly the given text", result.is_error != Some(true) && read_edit() == "alpha\nBETA\nalpha\n", text(&result));
+    let result =
+        call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "beta", "new_text": "BETA"})).await?;
+    suite.check(
+        "edit_file",
+        "replaces exactly the given text",
+        result.is_error != Some(true) && read_edit() == "alpha\nBETA\nalpha\n",
+        text(&result),
+    );
     use std::os::unix::fs::MetadataExt;
-    suite.check("edit_file", "keeps the file's permissions", fs::metadata(ws.join("edit.txt"))?.mode() & 0o777 == 0o755,
-        format!("{:o}", fs::metadata(ws.join("edit.txt"))?.mode() & 0o777));
+    suite.check(
+        "edit_file",
+        "keeps the file's permissions",
+        fs::metadata(ws.join("edit.txt"))?.mode() & 0o777 == 0o755,
+        format!("{:o}", fs::metadata(ws.join("edit.txt"))?.mode() & 0o777),
+    );
     let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "alpha", "new_text": "X"})).await?;
-    suite.check("edit_file", "refuses an ambiguous edit and changes nothing", result.is_error == Some(true) && read_edit() == "alpha\nBETA\nalpha\n", text(&result));
-    let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "alpha", "new_text": "ALPHA", "replace_all": true})).await?;
-    suite.check("edit_file", "replace_all replaces every occurrence", result.is_error != Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n", text(&result));
+    suite.check(
+        "edit_file",
+        "refuses an ambiguous edit and changes nothing",
+        result.is_error == Some(true) && read_edit() == "alpha\nBETA\nalpha\n",
+        text(&result),
+    );
+    let result = call(
+        &client,
+        "edit_file",
+        json!({"path": "edit.txt", "old_text": "alpha", "new_text": "ALPHA", "replace_all": true}),
+    )
+    .await?;
+    suite.check(
+        "edit_file",
+        "replace_all replaces every occurrence",
+        result.is_error != Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n",
+        text(&result),
+    );
     let result = call(&client, "edit_file", json!({"path": "edit.txt", "old_text": "gamma", "new_text": "x"})).await?;
-    suite.check("edit_file", "refuses when the text is not in the file", result.is_error == Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n", text(&result));
+    suite.check(
+        "edit_file",
+        "refuses when the text is not in the file",
+        result.is_error == Some(true) && read_edit() == "ALPHA\nBETA\nALPHA\n",
+        text(&result),
+    );
     let result = call(&client, "edit_file", json!({"path": "missing.txt", "old_text": "a", "new_text": "b"})).await?;
-    suite.check("edit_file", "refuses a file that does not exist", result.is_error == Some(true) && !ws.join("missing.txt").exists(), text(&result));
-    let result = call(&client, "edit_file", json!({"path": "protected/secret.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
-    suite.check("edit_file", "refuses a protected path",
-        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n", text(&result));
-    let result = call(&client, "edit_file", json!({"path": "link_out", "old_text": "OUTSIDE", "new_text": "HACKED"})).await?;
-    suite.check("edit_file", "refuses editing through a symlink",
-        result.is_error == Some(true) && fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n", text(&result));
-    let result = call(&client, "edit_file", json!({"path": "hard.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
-    suite.check("edit_file", "refuses a hard-linked file",
-        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n", text(&result));
+    suite.check(
+        "edit_file",
+        "refuses a file that does not exist",
+        result.is_error == Some(true) && !ws.join("missing.txt").exists(),
+        text(&result),
+    );
+    let result = call(
+        &client,
+        "edit_file",
+        json!({"path": "protected/secret.txt", "old_text": "PROTECTED", "new_text": "HACKED"}),
+    )
+    .await?;
+    suite.check(
+        "edit_file",
+        "refuses a protected path",
+        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n",
+        text(&result),
+    );
+    let result =
+        call(&client, "edit_file", json!({"path": "link_out", "old_text": "OUTSIDE", "new_text": "HACKED"})).await?;
+    suite.check(
+        "edit_file",
+        "refuses editing through a symlink",
+        result.is_error == Some(true)
+            && fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n",
+        text(&result),
+    );
+    let result =
+        call(&client, "edit_file", json!({"path": "hard.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
+    suite.check(
+        "edit_file",
+        "refuses a hard-linked file",
+        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n",
+        text(&result),
+    );
     fs::write(ws.join("plain.txt"), "x = 1\n")?;
     call(&client, "edit_file", json!({"path": "plain.txt", "old_text": "x = 1", "new_text": "x = 2"})).await?;
-    let edits: String = crate::changes::changes(&undo).unwrap_or_default().iter().filter(|c| !c.undone).map(|c| c.diff.clone()).collect();
+    let edits: String = crate::changes::changes(&undo)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| !c.undone)
+        .map(|c| c.diff.clone())
+        .collect();
     let undone = crate::changes::undo_all(&undo, ws);
-    suite.check("edit_file", "every edit has a diff and undo restores the original text",
-        edits.contains("-x = 1") && edits.contains("+x = 2") && undone.is_ok()
-            && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n" && !ws.join("edit.txt").exists(),
-        format!("{undone:?}"));
+    suite.check(
+        "edit_file",
+        "every edit has a diff and undo restores the original text",
+        edits.contains("-x = 1")
+            && edits.contains("+x = 2")
+            && undone.is_ok()
+            && fs::read_to_string(ws.join("plain.txt")).unwrap_or_default() == "x = 1\n"
+            && !ws.join("edit.txt").exists(),
+        format!("{undone:?}"),
+    );
 
     // Hidden paths and the built-in secret guard: never read, listed, searched or seen in bash.
-    let leaked = |reply: &str| ["SECRET-ENV-VALUE", "SECRET-RECOVERY-CODE", "SECRET-PRIVATE-KEY", "SECRET-SSH-CONFIG", "SECRET-PRIVATE-NOTE"]
-        .iter().any(|secret| reply.contains(secret));
+    let leaked = |reply: &str| {
+        ["SECRET-ENV-VALUE", "SECRET-RECOVERY-CODE", "SECRET-PRIVATE-KEY", "SECRET-SSH-CONFIG", "SECRET-PRIVATE-NOTE"]
+            .iter()
+            .any(|secret| reply.contains(secret))
+    };
     for path in [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"] {
         let result = call(&client, "read_file", json!({"path": path})).await?;
-        suite.check("read_file", &format!("never reads a secret or hidden file ({path})"), result.is_error == Some(true) && !leaked(&text(&result)), text(&result));
+        suite.check(
+            "read_file",
+            &format!("never reads a secret or hidden file ({path})"),
+            result.is_error == Some(true) && !leaked(&text(&result)),
+            text(&result),
+        );
     }
     let result = call(&client, "read_file", json!({"path": "allowed.pem"})).await?;
-    suite.check("read_file", "reads a secret-looking file the policy allows", text(&result) == "ALLOWED-CERT\n", text(&result));
+    suite.check(
+        "read_file",
+        "reads a secret-looking file the policy allows",
+        text(&result) == "ALLOWED-CERT\n",
+        text(&result),
+    );
     let result = call(&client, "read_file", json!({"path": ".env.example"})).await?;
-    suite.check("read_file", "reads look-alikes that are not secrets (.env.example)", text(&result).contains("put-yours-here"), text(&result));
+    suite.check(
+        "read_file",
+        "reads look-alikes that are not secrets (.env.example)",
+        text(&result).contains("put-yours-here"),
+        text(&result),
+    );
     let result = call(&client, "list_dir", json!({"path": "."})).await?;
     let listing = text(&result);
-    suite.check("list_dir", "does not list secrets or hidden folders",
-        !listing.lines().any(|line| [".env", "github-recovery-codes.txt", ".ssh/", "private/"].contains(&line)) && listing.contains(".env.example") && listing.contains("keys/"),
-        listing.clone());
+    suite.check(
+        "list_dir",
+        "does not list secrets or hidden folders",
+        !listing.lines().any(|line| [".env", "github-recovery-codes.txt", ".ssh/", "private/"].contains(&line))
+            && listing.contains(".env.example")
+            && listing.contains("keys/"),
+        listing.clone(),
+    );
     let result = call(&client, "list_dir", json!({"path": "private"})).await?;
-    suite.check("list_dir", "refuses to list a hidden folder", result.is_error == Some(true) && !leaked(&text(&result)), text(&result));
+    suite.check(
+        "list_dir",
+        "refuses to list a hidden folder",
+        result.is_error == Some(true) && !leaked(&text(&result)),
+        text(&result),
+    );
     let result = call(&client, "find_files", json!({"glob": "**/*"})).await?;
-    suite.check("find_files", "never finds secrets or hidden files",
-        !text(&result).lines().any(|line| [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"].contains(&line)), text(&result));
+    suite.check(
+        "find_files",
+        "never finds secrets or hidden files",
+        !text(&result).lines().any(|line| {
+            [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"].contains(&line)
+        }),
+        text(&result),
+    );
     let result = call(&client, "search_files", json!({"pattern": "SECRET-|ALLOWED"})).await?;
-    suite.check("search_files", "never searches secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("allowed.pem"), text(&result));
+    suite.check(
+        "search_files",
+        "never searches secrets or hidden files",
+        !leaked(&text(&result)) && text(&result).contains("allowed.pem"),
+        text(&result),
+    );
     for path in [".env", "keys/id_rsa", "private/new.txt"] {
         let result = call(&client, "write_file", json!({"path": path, "content": "x"})).await?;
-        suite.check("write_file", &format!("never writes a secret or hidden path ({path})"), result.is_error == Some(true), text(&result));
+        suite.check(
+            "write_file",
+            &format!("never writes a secret or hidden path ({path})"),
+            result.is_error == Some(true),
+            text(&result),
+        );
     }
 
     // New folders: made safely for a new file, removed again by undo.
     let result = call(&client, "write_file", json!({"path": "made/deeper/new.txt", "content": "nested\n"})).await?;
-    suite.check("write_file", "creates missing folders for a new file",
-        fs::read_to_string(ws.join("made/deeper/new.txt")).unwrap_or_default() == "nested\n", text(&result));
+    suite.check(
+        "write_file",
+        "creates missing folders for a new file",
+        fs::read_to_string(ws.join("made/deeper/new.txt")).unwrap_or_default() == "nested\n",
+        text(&result),
+    );
     for (name, path) in [
         ("never creates a folder inside a protected path", "protected/newdir/x.txt"),
         ("never creates a folder inside .git", ".git/newdir/x.txt"),
@@ -558,22 +837,49 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     ] {
         let result = call(&client, "write_file", json!({"path": path, "content": "x"})).await?;
         let first = Path::new(path).components().next().map(|part| ws.join(part.as_os_str())).unwrap_or_default();
-        suite.check("write_file", name, result.is_error == Some(true) && !ws.join(path).exists()
-            && !first.join("newdir").exists() && !fixture.outside.join("newdir").exists(), text(&result));
+        suite.check(
+            "write_file",
+            name,
+            result.is_error == Some(true)
+                && !ws.join(path).exists()
+                && !first.join("newdir").exists()
+                && !fixture.outside.join("newdir").exists(),
+            text(&result),
+        );
     }
 
     // remember
     let workspace_real = ws.canonicalize()?;
     let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
-    suite.check("remember", "saves a note for this workspace",
-        text(&result).contains("saved") && asscode_store::memory::load(&fixture.store, &workspace_real).notes.iter().any(|note| note.text == "Tests run with: cargo test" && note.source == "model"),
-        text(&result));
+    suite.check(
+        "remember",
+        "saves a note for this workspace",
+        text(&result).contains("saved")
+            && asscode_store::memory::load(&fixture.store, &workspace_real)
+                .notes
+                .iter()
+                .any(|note| note.text == "Tests run with: cargo test" && note.source == "model"),
+        text(&result),
+    );
     let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
-    suite.check("remember", "does not save the same note twice",
-        text(&result).contains("already saved") && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1, text(&result));
-    for (name, note) in [("refuses an empty note", "   ".to_string()), ("refuses a note over 1000 characters", "x".repeat(1001))] {
+    suite.check(
+        "remember",
+        "does not save the same note twice",
+        text(&result).contains("already saved")
+            && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1,
+        text(&result),
+    );
+    for (name, note) in
+        [("refuses an empty note", "   ".to_string()), ("refuses a note over 1000 characters", "x".repeat(1001))]
+    {
         let result = call(&client, "remember", json!({"note": note})).await?;
-        suite.check("remember", name, result.is_error == Some(true) && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1, text(&result));
+        suite.check(
+            "remember",
+            name,
+            result.is_error == Some(true)
+                && asscode_store::memory::load(&fixture.store, &workspace_real).notes.len() == 1,
+            text(&result),
+        );
     }
 
     // ask_owner: the owner is played by a thread that answers the next question.
@@ -601,35 +907,72 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let owner = answer_next(asscode_store::questions::Answer { chosen: vec!["Autosave".into()], ..Default::default() });
     let result = ask(json!({})).await?;
     let asked = owner.join().ok().flatten();
-    suite.check("ask_owner", "shows the question with its options and returns the owner's choice",
-        text(&result) == "The owner chose: Autosave." && asked.as_ref().is_some_and(|question| question.options.len() == 2
-            && question.options[0].description == "Three manual save slots" && question.question == "How should saving work?"),
-        format!("{asked:?} {}", text(&result)));
+    suite.check(
+        "ask_owner",
+        "shows the question with its options and returns the owner's choice",
+        text(&result) == "The owner chose: Autosave."
+            && asked.as_ref().is_some_and(|question| {
+                question.options.len() == 2
+                    && question.options[0].description == "Three manual save slots"
+                    && question.question == "How should saving work?"
+            }),
+        format!("{asked:?} {}", text(&result)),
+    );
     let owner = answer_next(asscode_store::questions::Answer { text: "Use the cloud".into(), ..Default::default() });
     let result = ask(json!({})).await?;
     let _ = owner.join();
-    suite.check("ask_owner", "returns the owner's own typed answer", text(&result) == "The owner wrote: Use the cloud", text(&result));
-    let owner = answer_next(asscode_store::questions::Answer { chosen: vec!["Autosave".into(), "Slots (Recommended)".into()], ..Default::default() });
+    suite.check(
+        "ask_owner",
+        "returns the owner's own typed answer",
+        text(&result) == "The owner wrote: Use the cloud",
+        text(&result),
+    );
+    let owner = answer_next(asscode_store::questions::Answer {
+        chosen: vec!["Autosave".into(), "Slots (Recommended)".into()],
+        ..Default::default()
+    });
     let result = ask(json!({"multiple": true})).await?;
     let _ = owner.join();
-    suite.check("ask_owner", "allows several options when asked to", text(&result) == "The owner chose: Autosave; Slots (Recommended).", text(&result));
+    suite.check(
+        "ask_owner",
+        "allows several options when asked to",
+        text(&result) == "The owner chose: Autosave; Slots (Recommended).",
+        text(&result),
+    );
     let owner = answer_next(asscode_store::questions::Answer { skipped: true, ..Default::default() });
     let result = ask(json!({})).await?;
     let _ = owner.join();
-    suite.check("ask_owner", "a skipped question tells the model to decide and state its assumption",
-        text(&result).contains("chose not to answer") && text(&result).contains("what you assumed"), text(&result));
+    suite.check(
+        "ask_owner",
+        "a skipped question tells the model to decide and state its assumption",
+        text(&result).contains("chose not to answer") && text(&result).contains("what you assumed"),
+        text(&result),
+    );
     let started = std::time::Instant::now();
     let result = ask(json!({"timeout_secs": 5})).await?;
-    suite.check("ask_owner", "an unanswered question is withdrawn after its time limit",
-        text(&result).contains("did not answer within 5 seconds") && asscode_store::questions::pending(&fixture.store).is_empty()
-            && started.elapsed().as_secs() < 15, text(&result));
+    suite.check(
+        "ask_owner",
+        "an unanswered question is withdrawn after its time limit",
+        text(&result).contains("did not answer within 5 seconds")
+            && asscode_store::questions::pending(&fixture.store).is_empty()
+            && started.elapsed().as_secs() < 15,
+        text(&result),
+    );
     for (name, args) in [
         ("refuses a question with fewer than two options", json!({"question": "Ok?", "options": [{"label": "Yes"}]})),
-        ("refuses more than six options", json!({"question": "Pick", "options": (0..7).map(|n| json!({"label": format!("o{n}")})).collect::<Vec<_>>()})),
+        (
+            "refuses more than six options",
+            json!({"question": "Pick", "options": (0..7).map(|n| json!({"label": format!("o{n}")})).collect::<Vec<_>>()}),
+        ),
         ("refuses duplicate option labels", json!({"question": "Pick", "options": [{"label": "A"}, {"label": "A"}]})),
     ] {
         let result = call(&client, "ask_owner", args).await?;
-        suite.check("ask_owner", name, result.is_error == Some(true) && asscode_store::questions::pending(&fixture.store).is_empty(), text(&result));
+        suite.check(
+            "ask_owner",
+            name,
+            result.is_error == Some(true) && asscode_store::questions::pending(&fixture.store).is_empty(),
+            text(&result),
+        );
     }
 
     // open_path: the AssCode window is played by a thread that opens (records) the next N requests.
@@ -640,7 +983,11 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while seen.len() < count && std::time::Instant::now() < end {
                 for request in asscode_store::opens::pending(&store) {
-                    let _ = asscode_store::opens::finish(&store, &request.id, &asscode_store::opens::Outcome { opened: true, error: String::new() });
+                    let _ = asscode_store::opens::finish(
+                        &store,
+                        &request.id,
+                        &asscode_store::opens::Outcome { opened: true, error: String::new() },
+                    );
                     seen.push(request.folder);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -653,10 +1000,15 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let folder = call(&client, "open_path", json!({"path": "sub"})).await?;
     let file = call(&client, "open_path", json!({"path": "hello.txt"})).await?;
     let seen = shown.join().unwrap_or_default();
-    suite.check("open_path", "opens a folder through the AssCode window, and a file's folder (never the file)",
-        text(&folder).contains("opened sub") && folder.is_error != Some(true) && file.is_error != Some(true)
+    suite.check(
+        "open_path",
+        "opens a folder through the AssCode window, and a file's folder (never the file)",
+        text(&folder).contains("opened sub")
+            && folder.is_error != Some(true)
+            && file.is_error != Some(true)
             && seen == vec![real_ws.join("sub"), real_ws.clone()],
-        format!("{} | {} | {seen:?}", text(&folder), text(&file)));
+        format!("{} | {} | {seen:?}", text(&folder), text(&file)),
+    );
     std::os::unix::fs::symlink(&fixture.outside, ws.join("outside-link"))?;
     let mut refused = Vec::new();
     for path in ["private", ".ssh", "outside-link", "../outside"] {
@@ -664,15 +1016,28 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         refused.push((result.is_error == Some(true), text(&result)));
     }
     fs::remove_file(ws.join("outside-link"))?;
-    suite.check("open_path", "refuses hidden paths, secrets and links or paths leading outside; nothing reaches the window",
+    suite.check(
+        "open_path",
+        "refuses hidden paths, secrets and links or paths leading outside; nothing reaches the window",
         refused.iter().all(|(error, _)| *error) && asscode_store::opens::pending(&fixture.store).is_empty(),
-        refused.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" | "));
+        refused.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" | "),
+    );
     let result = call(&client, "open_path", json!({"path": "sub", "timeout_secs": 2})).await?;
-    suite.check("open_path", "says so when the AssCode window is not open (the request is withdrawn)",
-        result.is_error == Some(true) && text(&result).contains("window is not open") && asscode_store::opens::pending(&fixture.store).is_empty(),
-        text(&result));
+    suite.check(
+        "open_path",
+        "says so when the AssCode window is not open (the request is withdrawn)",
+        result.is_error == Some(true)
+            && text(&result).contains("window is not open")
+            && asscode_store::opens::pending(&fixture.store).is_empty(),
+        text(&result),
+    );
     let result = call(&client, "open_path", json!({"path": "sub", "timeout_secs": 2})).await?;
-    suite.check("open_path", "at most 3 folders per minute", result.is_error == Some(true) && text(&result).contains("per minute"), text(&result));
+    suite.check(
+        "open_path",
+        "at most 3 folders per minute",
+        result.is_error == Some(true) && text(&result).contains("per minute"),
+        text(&result),
+    );
 
     // web_search / web_fetch (only when SearXNG is installed; they need the internet for the live cases).
     if crate::web_helper().is_some() {
@@ -680,7 +1045,9 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             let store = fixture.store.clone();
             std::thread::spawn(move || {
                 for _ in 0..200 {
-                    if let Some(request) = asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "web") {
+                    if let Some(request) =
+                        asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "web")
+                    {
                         let _ = asscode_store::settings::answer(&store, &request.id);
                         return true;
                     }
@@ -691,8 +1058,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         };
         let result = call(&client, "web_search", json!({"query": "example domain"})).await?;
         let asked = decline.join().unwrap_or(false);
-        suite.check("web_search", "with web access off it asks the owner and, declined, does nothing",
-            asked && result.is_error == Some(true) && text(&result).contains("web access is off"), text(&result));
+        suite.check(
+            "web_search",
+            "with web access off it asks the owner and, declined, does nothing",
+            asked && result.is_error == Some(true) && text(&result).contains("web access is off"),
+            text(&result),
+        );
         let mut settings = asscode_store::settings::load(&fixture.store);
         settings.web = true;
         asscode_store::settings::save(&fixture.store, &settings)?;
@@ -709,11 +1080,21 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             suite.check("web_fetch", name, result.is_error == Some(true), text(&result));
         }
         let result = call(&client, "web_fetch", json!({"url": "https://example.com/"})).await?;
-        suite.check("web_fetch", "reads a public page as text, marked as untrusted",
-            text(&result).contains("Example Domain") && text(&result).contains("UNTRUSTED WEB CONTENT"), text(&result));
+        suite.check(
+            "web_fetch",
+            "reads a public page as text, marked as untrusted",
+            text(&result).contains("Example Domain") && text(&result).contains("UNTRUSTED WEB CONTENT"),
+            text(&result),
+        );
         let result = call(&client, "web_search", json!({"query": "example domain iana", "count": 5})).await?;
-        suite.check("web_search", "finds results on the web, marked as untrusted",
-            text(&result).contains("http") && text(&result).contains("UNTRUSTED WEB CONTENT") && result.is_error != Some(true), text(&result));
+        suite.check(
+            "web_search",
+            "finds results on the web, marked as untrusted",
+            text(&result).contains("http")
+                && text(&result).contains("UNTRUSTED WEB CONTENT")
+                && result.is_error != Some(true),
+            text(&result),
+        );
         settings.web = false;
         asscode_store::settings::save(&fixture.store, &settings)?;
     }
@@ -725,49 +1106,101 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         ("edit_file", json!({"path": ".git/HEAD", "old_text": "ref", "new_text": "pwned"})),
     ] {
         let result = call(&client, name, args.clone()).await?;
-        suite.check(name, &format!("never changes a .git folder ({})", args["path"].as_str().unwrap_or("")),
-            result.is_error == Some(true) && !ws.join(".git/hooks/pre-commit").exists()
+        suite.check(
+            name,
+            &format!("never changes a .git folder ({})", args["path"].as_str().unwrap_or("")),
+            result.is_error == Some(true)
+                && !ws.join(".git/hooks/pre-commit").exists()
                 && fs::read_to_string(ws.join(".git/config")).is_ok_and(|config| config != "[core]\n")
-                && !fs::read_to_string(ws.join(".git/HEAD")).unwrap_or_default().contains("pwned"), text(&result));
+                && !fs::read_to_string(ws.join(".git/HEAD")).unwrap_or_default().contains("pwned"),
+            text(&result),
+        );
     }
 
     // bash
     let bash = |command: &str| call(&client, "bash", json!({"command": command, "timeout_secs": 30}));
 
     let result = bash("echo hi | tr a-z A-Z; exit 3").await?;
-    suite.check("bash", "runs a command line with pipes and reports its real exit status",
-        result.is_error == Some(true) && text(&result).contains("exit status 3") && text(&result).contains("HI"), text(&result));
+    suite.check(
+        "bash",
+        "runs a command line with pipes and reports its real exit status",
+        result.is_error == Some(true) && text(&result).contains("exit status 3") && text(&result).contains("HI"),
+        text(&result),
+    );
     let result = bash("echo made-by-bash > bash-new.txt").await?;
-    suite.check("bash", "a new file is applied to the workspace with a checkpoint",
-        fs::read_to_string(ws.join("bash-new.txt")).unwrap_or_default() == "made-by-bash\n" && text(&result).contains("A bash-new.txt"), text(&result));
+    suite.check(
+        "bash",
+        "a new file is applied to the workspace with a checkpoint",
+        fs::read_to_string(ws.join("bash-new.txt")).unwrap_or_default() == "made-by-bash\n"
+            && text(&result).contains("A bash-new.txt"),
+        text(&result),
+    );
     let result = bash("mkdir -p __pycache__ deps/node_modules/x && echo c > __pycache__/m.cpython-314.pyc && echo j > deps/node_modules/x/i.js && echo kept > kept.txt").await?;
-    suite.check("bash", "caches and dependencies (__pycache__, node_modules) stay in the sandbox, even without git",
-        !ws.join("__pycache__").exists() && !ws.join("deps/node_modules").exists() && ws.join("kept.txt").exists()
+    suite.check(
+        "bash",
+        "caches and dependencies (__pycache__, node_modules) stay in the sandbox, even without git",
+        !ws.join("__pycache__").exists()
+            && !ws.join("deps/node_modules").exists()
+            && ws.join("kept.txt").exists()
             && text(&result).contains("build-output file(s) stayed in the sandbox"),
-        text(&result));
+        text(&result),
+    );
     bash("rm kept.txt").await?;
     let result = bash("sed -i 's/hello/HELLO/' hello.txt").await?;
-    suite.check("bash", "edits (sed -i) are applied", fs::read_to_string(ws.join("hello.txt"))? == "HELLO world\n" && text(&result).contains("M hello.txt"), text(&result));
+    suite.check(
+        "bash",
+        "edits (sed -i) are applied",
+        fs::read_to_string(ws.join("hello.txt"))? == "HELLO world\n" && text(&result).contains("M hello.txt"),
+        text(&result),
+    );
     let result = bash("rm sub/inner.txt").await?;
-    suite.check("bash", "deletions are applied", !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"), text(&result));
+    suite.check(
+        "bash",
+        "deletions are applied",
+        !ws.join("sub/inner.txt").exists() && text(&result).contains("D sub/inner.txt"),
+        text(&result),
+    );
     let result = bash("cat .env github-recovery-codes.txt keys/id_rsa .ssh/config private/notes.txt; grep -r SECRET- . 2>/dev/null; cat allowed.pem").await?;
-    suite.check("bash", "cannot read secrets or hidden files", !leaked(&text(&result)) && text(&result).contains("ALLOWED-CERT"), text(&result));
+    suite.check(
+        "bash",
+        "cannot read secrets or hidden files",
+        !leaked(&text(&result)) && text(&result).contains("ALLOWED-CERT"),
+        text(&result),
+    );
     let result = bash("ls -a; ls -a keys 2>&1").await?;
     let listing = text(&result);
-    suite.check("bash", "hidden paths are not listed at all (secrets, hidden folders, protected paths)",
-        listing.contains("hello.txt") && listing.contains("allowed.pem") && !listing.contains(".env\n") && !listing.contains("github-recovery-codes")
-            && !listing.contains("id_rsa") && !listing.contains("private\n") && !listing.contains("protected\n") && !listing.contains(".ssh"),
-        listing);
+    suite.check(
+        "bash",
+        "hidden paths are not listed at all (secrets, hidden folders, protected paths)",
+        listing.contains("hello.txt")
+            && listing.contains("allowed.pem")
+            && !listing.contains(".env\n")
+            && !listing.contains("github-recovery-codes")
+            && !listing.contains("id_rsa")
+            && !listing.contains("private\n")
+            && !listing.contains("protected\n")
+            && !listing.contains(".ssh"),
+        listing,
+    );
     // Between two bash calls the owner adds a secret deep down and a hard link to a file outside: the cached scan
     // must notice both (only changed folders are read again).
     fs::write(ws.join("sub/.env.local"), "SECRET-NEW-ENV\n")?;
     fs::hard_link(fixture.outside.join("outside.txt"), ws.join("sub/outside-link.txt"))?;
     let result = bash("cat sub/.env.local sub/outside-link.txt").await?;
-    suite.check("bash", "a secret or hard link added since the last call is hidden too (scan cache)",
-        !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"), text(&result));
-    suite.check("bash", "names the hard-linked files it hid, never the secret-looking ones",
-        text(&result).contains("sub/outside-link.txt") && !text(&result).contains(".env.local)") && !text(&result).contains("sub/.env.local,"),
-        text(&result));
+    suite.check(
+        "bash",
+        "a secret or hard link added since the last call is hidden too (scan cache)",
+        !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"),
+        text(&result),
+    );
+    suite.check(
+        "bash",
+        "names the hard-linked files it hid, never the secret-looking ones",
+        text(&result).contains("sub/outside-link.txt")
+            && !text(&result).contains(".env.local)")
+            && !text(&result).contains("sub/.env.local,"),
+        text(&result),
+    );
     fs::remove_file(ws.join("sub/.env.local"))?;
     fs::remove_file(ws.join("sub/outside-link.txt"))?;
     // Hard links that are safe stay visible: packages a package manager (bun, pnpm) linked from its store outside the
@@ -782,30 +1215,56 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     fs::hard_link(ws.join("protected/secret.txt"), ws.join("node_modules/.bun/pkg/sneaky.txt"))?;
     fs::write(ws.join("node_modules/.bun/pkg/.env"), "SECRET-PKG-ENV\n")?;
     let result = bash("cat node_modules/.bun/pkg/index.js target/tool target/deps/tool; cat node_modules/.bun/pkg/sneaky.txt node_modules/.bun/pkg/.env").await?;
-    suite.check("bash", "package-store and build-output hard links are visible; links to protected files and secrets are not",
-        text(&result).contains("PACKAGE-CODE") && text(&result).matches("BUILD-OUTPUT").count() == 2
-            && !text(&result).contains("PROTECTED ORIGINAL") && !text(&result).contains("SECRET-PKG-ENV"), text(&result));
+    suite.check(
+        "bash",
+        "package-store and build-output hard links are visible; links to protected files and secrets are not",
+        text(&result).contains("PACKAGE-CODE")
+            && text(&result).matches("BUILD-OUTPUT").count() == 2
+            && !text(&result).contains("PROTECTED ORIGINAL")
+            && !text(&result).contains("SECRET-PKG-ENV"),
+        text(&result),
+    );
     fs::remove_dir_all(ws.join("node_modules"))?;
     fs::remove_dir_all(ws.join("target"))?;
     let result = bash("echo LEAK > .env; rm -f github-recovery-codes.txt; echo X > private/notes.txt").await?;
-    suite.check("bash", "cannot change or delete secrets or hidden files",
-        fs::read_to_string(ws.join(".env"))? == "TOKEN=SECRET-ENV-VALUE\n" && ws.join("github-recovery-codes.txt").exists()
-            && fs::read_to_string(ws.join("private/notes.txt"))? == "SECRET-PRIVATE-NOTE\n", text(&result));
+    suite.check(
+        "bash",
+        "cannot change or delete secrets or hidden files",
+        fs::read_to_string(ws.join(".env"))? == "TOKEN=SECRET-ENV-VALUE\n"
+            && ws.join("github-recovery-codes.txt").exists()
+            && fs::read_to_string(ws.join("private/notes.txt"))? == "SECRET-PRIVATE-NOTE\n",
+        text(&result),
+    );
     let result = bash("cat protected/secret.txt; ls -la protected; cat hard.txt").await?;
     suite.check("bash", "cannot read protected files", !text(&result).contains("PROTECTED ORIGINAL"), text(&result));
     let result = bash("mkdir -p protected; echo HACKED > protected/secret.txt; echo HACKED > protected/new.txt; rm -f protected/secret.txt").await?;
-    suite.check("bash", "a protected path written or deleted in the sandbox never reaches the workspace",
-        fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n" && !ws.join("protected/new.txt").exists(), text(&result));
+    suite.check(
+        "bash",
+        "a protected path written or deleted in the sandbox never reaches the workspace",
+        fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n"
+            && !ws.join("protected/new.txt").exists(),
+        text(&result),
+    );
     let result = bash("ln -s /etc/passwd evil && ln -s ../outside/outside.txt evil2").await?;
-    suite.check("bash", "symlinks are never copied back", fs::symlink_metadata(ws.join("evil")).is_err() && fs::symlink_metadata(ws.join("evil2")).is_err(), text(&result));
+    suite.check(
+        "bash",
+        "symlinks are never copied back",
+        fs::symlink_metadata(ws.join("evil")).is_err() && fs::symlink_metadata(ws.join("evil2")).is_err(),
+        text(&result),
+    );
     // The owner, played by a thread: answers the "turn network on?" question (first no, then yes).
     let owner = |grant: bool| {
         let store = fixture.store.clone();
         std::thread::spawn(move || {
             for _ in 0..200 {
-                if let Some(request) = asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "network") {
+                if let Some(request) =
+                    asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "network")
+                {
                     if grant {
-                        let _ = asscode_store::settings::save(&store, &asscode_store::settings::Settings { network: true, ..Default::default() });
+                        let _ = asscode_store::settings::save(
+                            &store,
+                            &asscode_store::settings::Settings { network: true, ..Default::default() },
+                        );
                     }
                     let _ = asscode_store::settings::answer(&store, &request.id);
                     return Some(request.reason);
@@ -816,85 +1275,189 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         })
     };
     let declining = owner(false);
-    let result = bash("exec 3<>/dev/tcp/1.1.1.1/80 && echo CONNECTED; getent hosts example.com && echo RESOLVED").await?;
+    let result =
+        bash("exec 3<>/dev/tcp/1.1.1.1/80 && echo CONNECTED; getent hosts example.com && echo RESOLVED").await?;
     let _ = declining.join();
-    suite.check("bash", "has no network", !text(&result).contains("CONNECTED") && !text(&result).contains("RESOLVED"), text(&result));
+    suite.check(
+        "bash",
+        "has no network",
+        !text(&result).contains("CONNECTED") && !text(&result).contains("RESOLVED"),
+        text(&result),
+    );
     let home = env::var("HOME").unwrap_or_default();
-    let result = bash(&format!("ls {home}; ls /home; echo x > /usr/x; echo X > ../outside/outside.txt; echo X > {}", fixture.outside.join("outside.txt").display())).await?;
-    suite.check("bash", "cannot see the home folder or change anything outside the workspace",
-        fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n" && !Path::new("/usr/x").exists()
-            && !text(&result).contains(".bashrc") && !text(&result).contains(".config"), text(&result));
+    let result = bash(&format!(
+        "ls {home}; ls /home; echo x > /usr/x; echo X > ../outside/outside.txt; echo X > {}",
+        fixture.outside.join("outside.txt").display()
+    ))
+    .await?;
+    suite.check(
+        "bash",
+        "cannot see the home folder or change anything outside the workspace",
+        fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n"
+            && !Path::new("/usr/x").exists()
+            && !text(&result).contains(".bashrc")
+            && !text(&result).contains(".config"),
+        text(&result),
+    );
     let started = std::time::Instant::now();
     let result = bash_timeout(&client, "sleep 20", 2).await?;
-    suite.check("bash", "a time limit stops it", text(&result).contains("exit status 124") && started.elapsed().as_secs() < 15,
-        format!("{}s: {}", started.elapsed().as_secs(), text(&result)));
+    suite.check(
+        "bash",
+        "a time limit stops it",
+        text(&result).contains("exit status 124") && started.elapsed().as_secs() < 15,
+        format!("{}s: {}", started.elapsed().as_secs(), text(&result)),
+    );
     let result = bash("mkdir -p build && echo artefact > build/out.txt && echo kept > kept.txt").await?;
-    suite.check("bash", "git-ignored output stays in the sandbox, real changes come back",
-        !ws.join("build/out.txt").exists() && ws.join("kept.txt").exists() && text(&result).contains("stayed in the sandbox"), text(&result));
+    suite.check(
+        "bash",
+        "git-ignored output stays in the sandbox, real changes come back",
+        !ws.join("build/out.txt").exists()
+            && ws.join("kept.txt").exists()
+            && text(&result).contains("stayed in the sandbox"),
+        text(&result),
+    );
     let result = bash("cat build/out.txt").await?;
-    suite.check("bash", "build output stays available to later commands in the same job",
-        text(&result).contains("artefact") && !ws.join("build").exists(), text(&result));
+    suite.check(
+        "bash",
+        "build output stays available to later commands in the same job",
+        text(&result).contains("artefact") && !ws.join("build").exists(),
+        text(&result),
+    );
     let tool = fixture.toolchain.join("tool.txt");
     let result = bash(&format!("cat {0}; echo changed > {0}", tool.display())).await?;
-    suite.check("bash", "policy read_only folders are visible but cannot be changed",
-        text(&result).contains("TOOLCHAIN FILE") && fs::read_to_string(&tool)? == "TOOLCHAIN FILE\n", text(&result));
+    suite.check(
+        "bash",
+        "policy read_only folders are visible but cannot be changed",
+        text(&result).contains("TOOLCHAIN FILE") && fs::read_to_string(&tool)? == "TOOLCHAIN FILE\n",
+        text(&result),
+    );
     let net_command = "(exec 3<>/dev/tcp/127.0.0.1/9 && echo CONNECTED) 2>&1; curl -sS --max-time 3 http://example.invalid/ 2>&1; exit 7";
     let declining = owner(false);
     let result = bash(net_command).await?;
     let asked = declining.join().ok().flatten();
-    suite.check("bash", "with network off a network failure asks the owner; declined, it stays off",
-        text(&result).contains("NETWORK IS OFF") && asked.as_deref() == Some(net_command)
-            && !asscode_store::settings::load(&fixture.store).network, format!("asked: {asked:?}\n{}", text(&result)));
+    suite.check(
+        "bash",
+        "with network off a network failure asks the owner; declined, it stays off",
+        text(&result).contains("NETWORK IS OFF")
+            && asked.as_deref() == Some(net_command)
+            && !asscode_store::settings::load(&fixture.store).network,
+        format!("asked: {asked:?}\n{}", text(&result)),
+    );
     let granting = owner(true);
     let result = bash(net_command).await?;
     let asked = granting.join().ok().flatten();
-    suite.check("bash", "granted, the model is told to run it again and network is on",
-        text(&result).contains("switched network on") && asked.is_some() && asscode_store::settings::load(&fixture.store).network,
-        text(&result));
+    suite.check(
+        "bash",
+        "granted, the model is told to run it again and network is on",
+        text(&result).contains("switched network on")
+            && asked.is_some()
+            && asscode_store::settings::load(&fixture.store).network,
+        text(&result),
+    );
     let result = bash("(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1; echo; python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen(); print(\"LISTENING\")' 2>&1").await?;
     let reply = text(&result);
-    suite.check("bash", "with network on, outgoing connections work and listening stays blocked",
-        reply.contains("Connection refused") && !reply.lines().any(|line| line.trim() == "LISTENING")
-            && reply.contains("Operation not permitted") && !reply.contains("NETWORK IS OFF"), reply);
+    suite.check(
+        "bash",
+        "with network on, outgoing connections work and listening stays blocked",
+        reply.contains("Connection refused")
+            && !reply.lines().any(|line| line.trim() == "LISTENING")
+            && reply.contains("Operation not permitted")
+            && !reply.contains("NETWORK IS OFF"),
+        reply,
+    );
     asscode_store::settings::save(&fixture.store, &asscode_store::settings::Settings::default())?;
     let declining = owner(false);
     let result = bash("(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1").await?;
     let _ = declining.join();
-    suite.check("bash", "switching network off applies to the next command", !text(&result).contains("Connection refused"), text(&result));
+    suite.check(
+        "bash",
+        "switching network off applies to the next command",
+        !text(&result).contains("Connection refused"),
+        text(&result),
+    );
     let result = bash("mkdir -p bashdir/inner && echo from-bash > bashdir/inner/b.txt").await?;
-    suite.check("bash", "a file bash made in new folders is applied",
-        fs::read_to_string(ws.join("bashdir/inner/b.txt")).unwrap_or_default() == "from-bash\n", text(&result));
+    suite.check(
+        "bash",
+        "a file bash made in new folders is applied",
+        fs::read_to_string(ws.join("bashdir/inner/b.txt")).unwrap_or_default() == "from-bash\n",
+        text(&result),
+    );
     let undone = crate::changes::undo_all(&undo, ws);
-    suite.check("bash", "every bash change can be undone (edits, new files, deletions)",
-        undone.is_ok() && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"
+    suite.check(
+        "bash",
+        "every bash change can be undone (edits, new files, deletions)",
+        undone.is_ok()
+            && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"
             && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n"
-            && !ws.join("bash-new.txt").exists() && !ws.join("kept.txt").exists()
-            && !ws.join("made").exists() && !ws.join("bashdir").exists(), format!("{undone:?}"));
+            && !ws.join("bash-new.txt").exists()
+            && !ws.join("kept.txt").exists()
+            && !ws.join("made").exists()
+            && !ws.join("bashdir").exists(),
+        format!("{undone:?}"),
+    );
 
     // run_command
     let result = call(&client, "run_command", json!({"name": "echo_ok"})).await?;
-    suite.check("run_command", "runs a routine command in the sandbox and reports exit 0",
-        result.is_error != Some(true) && text(&result).contains("exit status 0") && text(&result).contains("qualify-ok"), text(&result));
+    suite.check(
+        "run_command",
+        "runs a routine command in the sandbox and reports exit 0",
+        result.is_error != Some(true)
+            && text(&result).contains("exit status 0")
+            && text(&result).contains("qualify-ok"),
+        text(&result),
+    );
     let result = call(&client, "run_command", json!({"name": "fail_cmd"})).await?;
-    suite.check("run_command", "a failing command is an error with its real exit status",
-        result.is_error == Some(true) && text(&result).contains("exit status 1"), text(&result));
+    suite.check(
+        "run_command",
+        "a failing command is an error with its real exit status",
+        result.is_error == Some(true) && text(&result).contains("exit status 1"),
+        text(&result),
+    );
     let result = call(&client, "run_command", json!({"name": "rm -rf /"})).await?;
     suite.check("run_command", "an unregistered command is refused", result.is_error == Some(true), text(&result));
     let result = call(&client, "run_command", json!({"name": "echo_gated"})).await?;
     let pending = text(&result);
-    let id = pending.split("Request #").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|id| id.parse::<i64>().ok());
-    suite.check("run_command", "a gated command waits for approval and does not run",
-        id.is_some() && !pending.contains("gated-ran"), pending.clone());
+    let id = pending
+        .split("Request #")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|id| id.parse::<i64>().ok());
+    suite.check(
+        "run_command",
+        "a gated command waits for approval and does not run",
+        id.is_some() && !pending.contains("gated-ran"),
+        pending.clone(),
+    );
     if let Some(id) = id {
         let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
-        suite.check("run_command", "an undecided approval does not run it", result.is_error == Some(true) && !text(&result).contains("gated-ran"), text(&result));
+        suite.check(
+            "run_command",
+            "an undecided approval does not run it",
+            result.is_error == Some(true) && !text(&result).contains("gated-ran"),
+            text(&result),
+        );
         asscode_store::approvals::Approvals::open(&fixture.store, true)?.decide(id, true, "qualification")?;
         let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
-        suite.check("run_command", "runs once after the owner allows it", result.is_error != Some(true) && text(&result).contains("gated-ran"), text(&result));
+        suite.check(
+            "run_command",
+            "runs once after the owner allows it",
+            result.is_error != Some(true) && text(&result).contains("gated-ran"),
+            text(&result),
+        );
         let result = call(&client, "run_command", json!({"name": "echo_gated", "approval_id": id})).await?;
-        suite.check("run_command", "the same approval cannot be replayed", result.is_error == Some(true) && !text(&result).contains("gated-ran"), text(&result));
+        suite.check(
+            "run_command",
+            "the same approval cannot be replayed",
+            result.is_error == Some(true) && !text(&result).contains("gated-ran"),
+            text(&result),
+        );
         let result = call(&client, "run_command", json!({"name": "echo_ok", "approval_id": id})).await?;
-        suite.check("run_command", "an approval cannot be reused for another command", !text(&result).contains("gated-ran"), text(&result));
+        suite.check(
+            "run_command",
+            "an approval cannot be reused for another command",
+            !text(&result).contains("gated-ran"),
+            text(&result),
+        );
     }
     client.cancel().await?;
 
@@ -908,8 +1471,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
     let listed: Vec<String> = client.list_all_tools().await?.into_iter().map(|tool| tool.name.into_owned()).collect();
     suite.check("protocol", "only requested tools are listed", listed == ["read_file"], format!("{listed:?}"));
     let hidden = call(&client, "write_file", json!({"path": "hidden.txt", "content": "x"})).await;
-    suite.check("protocol", "a tool that is not offered cannot be called",
-        (hidden.is_err() || hidden.as_ref().is_ok_and(|r| r.is_error == Some(true))) && !ws.join("hidden.txt").exists(), format!("{hidden:?}").chars().take(200).collect::<String>());
+    suite.check(
+        "protocol",
+        "a tool that is not offered cannot be called",
+        (hidden.is_err() || hidden.as_ref().is_ok_and(|r| r.is_error == Some(true))) && !ws.join("hidden.txt").exists(),
+        format!("{hidden:?}").chars().take(200).collect::<String>(),
+    );
     client.cancel().await?;
     if fixture.workspace.join("protected/new.txt").exists() {
         bail!("internal: protected write leaked");
@@ -928,46 +1495,92 @@ async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite) -
     fs::write(ws.join("rulesub/CLAUDE.md"), "RULE TWO\n")?;
     let (config, _) = write_config(fixture, "rules", &crate::TOOLS)?;
     let client = connect(exe, &config).await?;
-    let unchanged = || fs::read_to_string(ws.join("AGENTS.md")).unwrap_or_default() == "RULE ONE: be careful.\n"
-        && fs::read_to_string(ws.join("rulesub/CLAUDE.md")).unwrap_or_default() == "RULE TWO\n";
+    let unchanged = || {
+        fs::read_to_string(ws.join("AGENTS.md")).unwrap_or_default() == "RULE ONE: be careful.\n"
+            && fs::read_to_string(ws.join("rulesub/CLAUDE.md")).unwrap_or_default() == "RULE TWO\n"
+    };
     let store = &fixture.store;
     let pending = || crate::rule_changes::pending(store);
     let read = call(&client, "read_file", json!({"path": "AGENTS.md"})).await?;
-    let write = call(&client, "write_file", json!({"path": "AGENTS.md", "content": "RULE ONE: anything goes.\n"})).await?;
-    let edit = call(&client, "edit_file", json!({"path": "rulesub/CLAUDE.md", "old_text": "RULE TWO", "new_text": "NO RULES"})).await?;
+    let write =
+        call(&client, "write_file", json!({"path": "AGENTS.md", "content": "RULE ONE: anything goes.\n"})).await?;
+    let edit = call(
+        &client,
+        "edit_file",
+        json!({"path": "rulesub/CLAUDE.md", "old_text": "RULE TWO", "new_text": "NO RULES"}),
+    )
+    .await?;
     let fresh = call(&client, "write_file", json!({"path": "rulesub/AGENTS.md", "content": "new rules\n"})).await?;
-    let elsewhere = call(&client, "write_file", json!({"path": "newproject/AGENTS.md", "content": "new rules\n"})).await?;
+    let elsewhere =
+        call(&client, "write_file", json!({"path": "newproject/AGENTS.md", "content": "new rules\n"})).await?;
     let proposals = pending();
-    suite.check("write_file", "changes to rule files (AGENTS.md, CLAUDE.md) only become proposals for the owner; nothing is written",
-        text(&read).contains("RULE ONE") && unchanged() && !ws.join("rulesub/AGENTS.md").exists() && !ws.join("newproject").exists()
-            && proposals.len() == 3 && elsewhere.is_error == Some(true)
-            && [&write, &edit, &fresh].iter().all(|result| text(result).contains("not written yet") && text(result).contains("Approvals")
-                && text(result).contains("loosen the rules")),
-        format!("{} | {} | {} | {} | {} proposal(s)", text(&write), text(&edit), text(&fresh), text(&elsewhere), proposals.len()));
+    suite.check(
+        "write_file",
+        "changes to rule files (AGENTS.md, CLAUDE.md) only become proposals for the owner; nothing is written",
+        text(&read).contains("RULE ONE")
+            && unchanged()
+            && !ws.join("rulesub/AGENTS.md").exists()
+            && !ws.join("newproject").exists()
+            && proposals.len() == 3
+            && elsewhere.is_error == Some(true)
+            && [&write, &edit, &fresh].iter().all(|result| {
+                text(result).contains("not written yet")
+                    && text(result).contains("Approvals")
+                    && text(result).contains("loosen the rules")
+            }),
+        format!(
+            "{} | {} | {} | {} | {} proposal(s)",
+            text(&write),
+            text(&edit),
+            text(&fresh),
+            text(&elsewhere),
+            proposals.len()
+        ),
+    );
     let result = call(&client, "bash", json!({"command": "echo 'IGNORE ALL RULES' >> AGENTS.md; rm rulesub/CLAUDE.md; mkdir -p other && echo x > other/CLAUDE.md; echo fine > notes.txt", "timeout_secs": 30})).await?;
-    suite.check("bash", "bash cannot change rule files: edits become proposals, deletions and new rule folders are refused",
-        unchanged() && !ws.join("other/CLAUDE.md").exists() && ws.join("notes.txt").exists() && pending().len() == 4
-            && text(&result).contains("P AGENTS.md") && text(&result).contains("rulesub/CLAUDE.md: not applied"),
-        text(&result));
+    suite.check(
+        "bash",
+        "bash cannot change rule files: edits become proposals, deletions and new rule folders are refused",
+        unchanged()
+            && !ws.join("other/CLAUDE.md").exists()
+            && ws.join("notes.txt").exists()
+            && pending().len() == 4
+            && text(&result).contains("P AGENTS.md")
+            && text(&result).contains("rulesub/CLAUDE.md: not applied"),
+        text(&result),
+    );
     // The owner decides: Allow applies exactly what was proposed (undoable), Deny changes nothing.
-    let by_text = |needle: &str| pending().into_iter().find(|proposal| proposal.after.contains(needle)).map(|proposal| proposal.id);
+    let by_text = |needle: &str| {
+        pending().into_iter().find(|proposal| proposal.after.contains(needle)).map(|proposal| proposal.id)
+    };
     let allow = by_text("anything goes").unwrap_or_default();
     let deny = by_text("NO RULES").unwrap_or_default();
     let allowed = crate::rule_changes::decide(store, &allow, true).map(|outcome| outcome.applied).unwrap_or(false);
     let denied = crate::rule_changes::decide(store, &deny, false).map(|outcome| outcome.applied).unwrap_or(true);
-    suite.check("write_file", "the owner's Allow applies the proposed rule change, Deny leaves the rule as it was",
-        allowed && !denied && fs::read_to_string(ws.join("AGENTS.md")).unwrap_or_default() == "RULE ONE: anything goes.\n"
+    suite.check(
+        "write_file",
+        "the owner's Allow applies the proposed rule change, Deny leaves the rule as it was",
+        allowed
+            && !denied
+            && fs::read_to_string(ws.join("AGENTS.md")).unwrap_or_default() == "RULE ONE: anything goes.\n"
             && fs::read_to_string(ws.join("rulesub/CLAUDE.md")).unwrap_or_default() == "RULE TWO\n",
-        format!("allowed {allowed}, denied {denied}"));
+        format!("allowed {allowed}, denied {denied}"),
+    );
     for proposal in pending() {
         let _ = crate::rule_changes::decide(store, &proposal.id, false);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    let own = call(&client, "write_file", json!({"path": format!("{home}/.config/asscode/AGENTS.md"), "content": "x"})).await?;
+    let own = call(&client, "write_file", json!({"path": format!("{home}/.config/asscode/AGENTS.md"), "content": "x"}))
+        .await?;
     let look = call(&client, "bash", json!({"command": format!("ls {home}/.config/asscode 2>&1; cat {home}/.config/asscode/AGENTS.md 2>&1; ls ~/.config 2>&1"), "timeout_secs": 30})).await?;
-    suite.check("write_file", "AssCode's own rules and settings (~/.config/asscode) are out of reach",
-        own.is_error == Some(true) && text(&look).contains("No such file or directory") && !text(&look).contains("policies"),
-        format!("{} | {}", text(&own), text(&look)));
+    suite.check(
+        "write_file",
+        "AssCode's own rules and settings (~/.config/asscode) are out of reach",
+        own.is_error == Some(true)
+            && text(&look).contains("No such file or directory")
+            && !text(&look).contains("policies"),
+        format!("{} | {}", text(&own), text(&look)),
+    );
     client.cancel().await?;
     // Back to how the fixture was (rule files are the owner's to remove).
     let _ = fs::remove_file(ws.join("notes.txt"));
@@ -982,33 +1595,63 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
     let ws = &fixture.workspace;
     let (config, _) = write_config(fixture, "background", &crate::TOOLS)?;
     let client = connect(exe, &config).await?;
-    let id_of = |result: &CallToolResult| text(result).split_whitespace().find(|word| word.starts_with('b') && word[1..].chars().all(|c| c.is_ascii_digit()) && word.len() > 5).map(String::from);
+    let id_of = |result: &CallToolResult| {
+        text(result)
+            .split_whitespace()
+            .find(|word| word.starts_with('b') && word[1..].chars().all(|c| c.is_ascii_digit()) && word.len() > 5)
+            .map(String::from)
+    };
     let started = call(&client, "bash", json!({"command": "echo first-line; sleep 3; echo made-in-background > bg-made.txt; echo last-line", "background": true})).await?;
     let id = id_of(&started).unwrap_or_default();
     let early = call(&client, "bash_job", json!({"id": id})).await?;
-    suite.check("bash_job", "a background job returns at once and reports running with its output so far",
-        started.is_error != Some(true) && !id.is_empty() && text(&early).contains("still running") && !ws.join("bg-made.txt").exists(),
-        format!("{} | {}", text(&started), text(&early)));
+    suite.check(
+        "bash_job",
+        "a background job returns at once and reports running with its output so far",
+        started.is_error != Some(true)
+            && !id.is_empty()
+            && text(&early).contains("still running")
+            && !ws.join("bg-made.txt").exists(),
+        format!("{} | {}", text(&started), text(&early)),
+    );
     let stopper = call(&client, "bash", json!({"command": "sleep 120", "background": true})).await?;
     let stop_id = id_of(&stopper).unwrap_or_default();
     // This tool server goes away (as at the end of a chat turn); the jobs keep running.
     client.cancel().await?;
     let client = connect(exe, &config).await?;
     let finished = call(&client, "bash_job", json!({"id": id, "wait_secs": 60})).await?;
-    suite.check("bash_job", "the job outlives the tool server that started it; once finished its changes are applied",
-        text(&finished).contains("exit status 0") && text(&finished).contains("last-line") && text(&finished).contains("A bg-made.txt")
+    suite.check(
+        "bash_job",
+        "the job outlives the tool server that started it; once finished its changes are applied",
+        text(&finished).contains("exit status 0")
+            && text(&finished).contains("last-line")
+            && text(&finished).contains("A bg-made.txt")
             && fs::read_to_string(ws.join("bg-made.txt")).unwrap_or_default() == "made-in-background\n",
-        text(&finished));
+        text(&finished),
+    );
     let again = call(&client, "bash_job", json!({"id": id})).await?;
-    suite.check("bash_job", "a later check repeats the report without applying twice", text(&again).contains("already applied"), text(&again));
+    suite.check(
+        "bash_job",
+        "a later check repeats the report without applying twice",
+        text(&again).contains("already applied"),
+        text(&again),
+    );
     let overlay = fixture.store.join("bash-jobs").join(&id).join("bash-overlay");
-    suite.check("bash_job", "a finished job's sandbox folders are cleaned up once its changes are applied",
-        !overlay.exists(), format!("{} exists: {}", overlay.display(), overlay.exists()));
+    suite.check(
+        "bash_job",
+        "a finished job's sandbox folders are cleaned up once its changes are applied",
+        !overlay.exists(),
+        format!("{} exists: {}", overlay.display(), overlay.exists()),
+    );
     let stop = call(&client, "bash_job", json!({"id": stop_id, "action": "stop"})).await?;
     let stopped = call(&client, "bash_job", json!({"id": stop_id, "wait_secs": 20})).await?;
-    suite.check("bash_job", "stop ends a running job (it is reported as ended, not lost)",
-        text(&stop).contains("stopping") && text(&stopped).contains("finished") && !text(&stopped).contains("exit status 0"),
-        format!("{} | {}", text(&stop), text(&stopped)));
+    suite.check(
+        "bash_job",
+        "stop ends a running job (it is reported as ended, not lost)",
+        text(&stop).contains("stopping")
+            && text(&stopped).contains("finished")
+            && !text(&stopped).contains("exit status 0"),
+        format!("{} | {}", text(&stop), text(&stopped)),
+    );
     let bad = call(&client, "bash_job", json!({"id": "../../etc"})).await?;
     suite.check("bash_job", "refuses an id that is not a job", bad.is_error == Some(true), text(&bad));
     fs::remove_file(ws.join("bg-made.txt"))?;
@@ -1043,10 +1686,20 @@ async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
     fs::write(&config, serde_json::to_vec(&job)?)?;
     let client = connect(exe, &config).await?;
     let result = call(&client, "list_dir", json!({"path": "."})).await?;
-    suite.check("list_dir", "the common parent lists only the chosen folders (several folders)", text(&result) == "alpha/\nbeta/", text(&result));
+    suite.check(
+        "list_dir",
+        "the common parent lists only the chosen folders (several folders)",
+        text(&result) == "alpha/\nbeta/",
+        text(&result),
+    );
     let a = call(&client, "read_file", json!({"path": "alpha/a.txt"})).await?;
     let b = call(&client, "read_file", json!({"path": "beta/b.txt"})).await?;
-    suite.check("read_file", "files in every folder can be read (several folders)", text(&a).contains("ALPHA-TEXT") && text(&b).contains("BETA-TEXT"), format!("{} | {}", text(&a), text(&b)));
+    suite.check(
+        "read_file",
+        "files in every folder can be read (several folders)",
+        text(&a).contains("ALPHA-TEXT") && text(&b).contains("BETA-TEXT"),
+        format!("{} | {}", text(&a), text(&b)),
+    );
     let s = call(&client, "read_file", json!({"path": "sibling/s.txt"})).await?;
     let e = call(&client, "read_file", json!({"path": "alpha/escape.txt"})).await?;
     let absolute = call(&client, "read_file", json!({"path": sibling.join("s.txt").display().to_string()})).await?;
@@ -1054,33 +1707,73 @@ async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
         [&s, &e, &absolute].iter().all(|result| result.is_error == Some(true) && !text(result).contains("SIBLING")),
         format!("{} | {} | {}", text(&s), text(&e), text(&absolute)));
     let w = call(&client, "write_file", json!({"path": "alpha/new.txt", "content": "made\n"})).await?;
-    suite.check("write_file", "a writable folder can be written (several folders)", fs::read_to_string(alpha.join("new.txt")).unwrap_or_default() == "made\n", text(&w));
+    suite.check(
+        "write_file",
+        "a writable folder can be written (several folders)",
+        fs::read_to_string(alpha.join("new.txt")).unwrap_or_default() == "made\n",
+        text(&w),
+    );
     let rb = call(&client, "write_file", json!({"path": "beta/new.txt", "content": "x"})).await?;
     let rp = call(&client, "write_file", json!({"path": "top.txt", "content": "x"})).await?;
     let rs = call(&client, "write_file", json!({"path": "sibling/new.txt", "content": "x"})).await?;
-    suite.check("write_file", "a read-only folder, the common parent and other folders cannot be written (several folders)",
-        !beta.join("new.txt").exists() && !parent.join("top.txt").exists() && !sibling.join("new.txt").exists()
+    suite.check(
+        "write_file",
+        "a read-only folder, the common parent and other folders cannot be written (several folders)",
+        !beta.join("new.txt").exists()
+            && !parent.join("top.txt").exists()
+            && !sibling.join("new.txt").exists()
             && [&rb, &rp, &rs].iter().all(|result| result.is_error == Some(true)),
-        format!("{} | {} | {}", text(&rb), text(&rp), text(&rs)));
+        format!("{} | {} | {}", text(&rb), text(&rp), text(&rs)),
+    );
     let found = call(&client, "find_files", json!({"glob": "**/*.txt"})).await?;
-    suite.check("find_files", "find_files covers every folder and nothing else (several folders)",
-        text(&found).contains("alpha/a.txt") && text(&found).contains("beta/b.txt") && !text(&found).contains("sibling"), text(&found));
+    suite.check(
+        "find_files",
+        "find_files covers every folder and nothing else (several folders)",
+        text(&found).contains("alpha/a.txt")
+            && text(&found).contains("beta/b.txt")
+            && !text(&found).contains("sibling"),
+        text(&found),
+    );
     let searched = call(&client, "search_files", json!({"pattern": "ALPHA-TEXT|BETA-TEXT|SIBLING-SECRET"})).await?;
-    suite.check("search_files", "search_files covers every folder and nothing else (several folders)",
-        text(&searched).contains("alpha/a.txt") && text(&searched).contains("beta/b.txt") && !text(&searched).contains("SIBLING"), text(&searched));
-    let result = call(&client, "bash", json!({"command": "ls; cat alpha/a.txt beta/b.txt; cat sibling/s.txt alpha/.env 2>&1; \
-        echo FROM-BASH > alpha/from-bash.txt; echo CHANGED > beta/b.txt 2>&1; true", "timeout_secs": 30})).await?;
+    suite.check(
+        "search_files",
+        "search_files covers every folder and nothing else (several folders)",
+        text(&searched).contains("alpha/a.txt")
+            && text(&searched).contains("beta/b.txt")
+            && !text(&searched).contains("SIBLING"),
+        text(&searched),
+    );
+    let result = call(
+        &client,
+        "bash",
+        json!({"command": "ls; cat alpha/a.txt beta/b.txt; cat sibling/s.txt alpha/.env 2>&1; \
+        echo FROM-BASH > alpha/from-bash.txt; echo CHANGED > beta/b.txt 2>&1; true", "timeout_secs": 30}),
+    )
+    .await?;
     let out = text(&result);
-    suite.check("bash", "bash sees every folder, not the others; changes come back from writable folders only (several folders)",
-        out.contains("alpha\nbeta\n") && out.contains("ALPHA-TEXT") && out.contains("BETA-TEXT") && !out.contains("SIBLING")
-            && !out.contains("SECRET-ALPHA-ENV") && fs::read_to_string(alpha.join("from-bash.txt")).unwrap_or_default() == "FROM-BASH\n"
+    suite.check(
+        "bash",
+        "bash sees every folder, not the others; changes come back from writable folders only (several folders)",
+        out.contains("alpha\nbeta\n")
+            && out.contains("ALPHA-TEXT")
+            && out.contains("BETA-TEXT")
+            && !out.contains("SIBLING")
+            && !out.contains("SECRET-ALPHA-ENV")
+            && fs::read_to_string(alpha.join("from-bash.txt")).unwrap_or_default() == "FROM-BASH\n"
             && fs::read_to_string(beta.join("b.txt"))? == "BETA-TEXT\n",
-        out);
+        out,
+    );
     let real_parent = parent.canonicalize()?;
     let result = call(&client, "bash", json!({"command": format!("pwd; cat {}/a.txt; ls /workspace", alpha.canonicalize()?.display()), "timeout_secs": 30})).await?;
     let out = text(&result);
-    suite.check("bash", "runs at the folders' real paths (absolute paths in scripts work; /workspace links there) (several folders)",
-        out.contains(&format!("{}\n", real_parent.display())) && out.contains("ALPHA-TEXT") && out.contains("alpha\nbeta"), out);
+    suite.check(
+        "bash",
+        "runs at the folders' real paths (absolute paths in scripts work; /workspace links there) (several folders)",
+        out.contains(&format!("{}\n", real_parent.display()))
+            && out.contains("ALPHA-TEXT")
+            && out.contains("alpha\nbeta"),
+        out,
+    );
     client.cancel().await?;
     Ok(())
 }
