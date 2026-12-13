@@ -254,10 +254,16 @@ fn open(store: &Path, target: &Target, token: Option<&str>) {
     let _ = app.launch(&[], Some(&context));
 }
 
-/// The owner's own store (notifications are for it; test stores stay quiet unless ASSCODE_NOTIFY=1).
+/// The owner's own store (notifications are for it; test stores stay quiet). ASSCODE_NOTIFY decides when set:
+/// `1` notifies, any other value (`0`) never does. It once counted as "on" whatever its value, so a test that set
+/// ASSCODE_NOTIFY=0 sent the owner a real notification, and clicking it opened the app on the test's store.
 fn is_owners_store(store: &Path) -> bool {
-    if std::env::var_os("ASSCODE_NOTIFY").is_some() {
-        return true;
+    notify_allowed(std::env::var_os("ASSCODE_NOTIFY").as_deref(), store)
+}
+
+fn notify_allowed(setting: Option<&std::ffi::OsStr>, store: &Path) -> bool {
+    if let Some(setting) = setting {
+        return setting == "1";
     }
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -340,6 +346,20 @@ pub fn watch(store: PathBuf) {
     });
     if let Err(error) = outcome {
         eprintln!("notifications are off: {error}");
+    }
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::*;
+
+    #[test]
+    fn the_notify_setting_means_what_it_says() {
+        let store = tempfile::tempdir().unwrap();
+        assert!(notify_allowed(Some(std::ffi::OsStr::new("1")), store.path()));
+        assert!(!notify_allowed(Some(std::ffi::OsStr::new("0")), store.path()), "0 is off, never on");
+        assert!(!notify_allowed(Some(std::ffi::OsStr::new("")), store.path()));
+        assert!(!notify_allowed(None, store.path()), "a store that is not the owner's stays quiet");
     }
 }
 

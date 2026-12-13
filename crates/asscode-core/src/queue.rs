@@ -417,7 +417,11 @@ impl Queue {
             (_, Outcome::Complete) => ("queued", "step succeeded; next step ready", true),
             (_, Outcome::Blocked) => ("blocked", "shared worker guard refused admission", false),
             (_, Outcome::Failed) => ("failed", "worker did not produce a valid successful result", false),
-            (_, Outcome::TimedOut) => ("failed", "worker exceeded its time budget", false),
+            (_, Outcome::TimedOut) => (
+                "failed",
+                "time limit reached (model jobs: no sign of work for that long, or the 6-hour ceiling)",
+                false,
+            ),
             (_, Outcome::Stopped) => ("paused", "supervisor stopped; confirm before retrying", false),
         };
         tx.execute(

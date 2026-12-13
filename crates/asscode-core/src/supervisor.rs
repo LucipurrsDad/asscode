@@ -17,6 +17,10 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_secs(20);
+/// A model job's limit is time without any sign of work (its step's timeout); this ceiling ends even a busy one.
+const JOB_CEILING: Duration = Duration::from_secs(6 * 3600);
+/// How often a model job's activity is sampled.
+const ACTIVITY_EVERY: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: u64 = 1024 * 1024;
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -150,8 +154,87 @@ struct Worker {
     child: Child,
     artifact: Option<PathBuf>,
     deadline: Instant,
+    /// Model jobs: the step's timeout counts from the last sign of work, not from the start.
+    activity: Option<Activity>,
     termination: Option<(Instant, Outcome)>,
     reaped: bool,
+}
+
+/// A model job's activity clock.
+struct Activity {
+    idle_limit: Duration,
+    ceiling: Instant,
+    last_seen: Instant,
+    last_probe: Instant,
+    sample: Sample,
+}
+
+/// What a job's processes and logs had done by one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sample {
+    /// CPU time of every process in the worker's tree, in clock ticks.
+    cpu_ticks: u64,
+    /// Bytes read and written by those processes.
+    io_bytes: u64,
+    /// Size of the live transcript and the tool log.
+    log_bytes: u64,
+}
+
+/// Between two samples ACTIVITY_EVERY apart: real work, or only the background noise an idle CLI makes (measured with
+/// Claude's CLI waiting on a tool call: at most 8 ticks and about 1.2 KB per 5 s). Work is a growing transcript or tool
+/// log, at least a tenth of a core, or at least 4 KiB of I/O (a model streaming its answer, a build).
+fn worked(before: Sample, after: Sample) -> bool {
+    let ticks_per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(100).max(1);
+    let cpu_floor = ticks_per_second * ACTIVITY_EVERY.as_secs() / 10;
+    after.log_bytes != before.log_bytes
+        || after.cpu_ticks.saturating_sub(before.cpu_ticks) >= cpu_floor
+        || after.io_bytes.saturating_sub(before.io_bytes) >= 4096
+}
+
+/// What the job has done so far: CPU time and bytes read or written by every process in the worker's tree (the model
+/// CLI receiving a long answer, a build in bash, the tool server), plus the size of its live transcript and tool log.
+fn activity_sample(root: u32, dir: Option<&Path>) -> Sample {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
+            let Some(after) = stat.rfind(')').map(|at| &stat[at + 2..]) else { continue };
+            if let Some(ppid) = after.split_whitespace().nth(1).and_then(|value| value.parse().ok()) {
+                parents.push((pid, ppid));
+            }
+        }
+    }
+    let mut tree = vec![root];
+    let mut index = 0;
+    while index < tree.len() {
+        let parent = tree[index];
+        tree.extend(parents.iter().filter(|(_, ppid)| *ppid == parent).map(|(pid, _)| *pid));
+        index += 1;
+    }
+    let mut sample = Sample::default();
+    for pid in tree {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after) = stat.rfind(')').map(|at| &stat[at + 2..])
+        {
+            // Fields 14 and 15 (utime, stime) are the 12th and 13th after the command name.
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            for index in [11, 12] {
+                sample.cpu_ticks += fields.get(index).and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+            }
+        }
+        if let Ok(io) = fs::read_to_string(format!("/proc/{pid}/io")) {
+            for line in io.lines().filter(|line| line.starts_with("rchar:") || line.starts_with("wchar:")) {
+                sample.io_bytes += line[6..].trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    if let Some(dir) = dir {
+        for name in ["stream.txt", "tools.jsonl"] {
+            sample.log_bytes += fs::metadata(dir.join(name)).map(|meta| meta.len()).unwrap_or(0);
+        }
+    }
+    sample
 }
 
 impl Worker {
@@ -238,6 +321,13 @@ impl Worker {
             child,
             artifact,
             deadline: Instant::now() + timeout,
+            activity: matches!(claim.step, Step::Provider { .. }).then(|| Activity {
+                idle_limit: timeout,
+                ceiling: Instant::now() + JOB_CEILING.max(timeout),
+                last_seen: Instant::now(),
+                last_probe: Instant::now(),
+                sample: Sample::default(),
+            }),
             termination: None,
             reaped: false,
         })
@@ -260,6 +350,36 @@ impl Worker {
         }
         let reason = if stopping || queue.cancel_requested(&self.key)? {
             Some(Outcome::Stopped)
+        } else if let Some(activity) = &mut self.activity {
+            let dir = self.artifact.as_deref().and_then(Path::parent);
+            if activity.last_probe.elapsed() >= ACTIVITY_EVERY {
+                activity.last_probe = Instant::now();
+                let sample = activity_sample(self.child.id(), dir);
+                if worked(activity.sample, sample) {
+                    activity.last_seen = Instant::now();
+                }
+                activity.sample = sample;
+            }
+            let why = if Instant::now() >= activity.ceiling {
+                Some(format!(
+                    "Stopped at the {} h ceiling for one job, although it was still working.",
+                    JOB_CEILING.as_secs() / 3600
+                ))
+            } else if activity.last_seen.elapsed() >= activity.idle_limit {
+                Some(format!(
+                    "Stopped: no sign of work for {} min (no model output, no tool call, no command using the CPU, \
+                     nothing received from the model).",
+                    activity.idle_limit.as_secs() / 60
+                ))
+            } else {
+                None
+            };
+            why.map(|why| {
+                if let Some(dir) = dir {
+                    let _ = fs::write(dir.join("reason.txt"), why);
+                }
+                Outcome::TimedOut
+            })
         } else if Instant::now() >= self.deadline {
             Some(Outcome::TimedOut)
         } else {
@@ -385,5 +505,80 @@ mod stop_tests {
         request_stop(&store).unwrap();
         writer.join().unwrap();
         assert!(store.join("stop-1234-5").is_file());
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// Run `script` in its own process group; the guard kills exactly that group.
+    struct Group(Child);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+    fn group(script: &str) -> Group {
+        Group(Command::new("/bin/sh").arg("-c").arg(script).process_group(0).spawn().unwrap())
+    }
+    /// Two samples ACTIVITY_EVERY apart, as the supervisor takes them.
+    fn works(root: u32) -> bool {
+        let first = activity_sample(root, None);
+        std::thread::sleep(ACTIVITY_EVERY);
+        worked(first, activity_sample(root, None))
+    }
+
+    #[test]
+    fn a_waiting_job_reads_as_idle() {
+        let job = group("sleep 30 & wait");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!works(job.0.id()), "sleeping processes do no work");
+    }
+
+    /// An idle model CLI is never perfectly still (timers, small log writes): that noise is not work.
+    #[test]
+    fn background_noise_is_not_work() {
+        // One long-lived process, like the CLI (a new process per read would count its own start-up).
+        let job = group(
+            r#"exec python3 -c 'import time
+f = open("/dev/zero", "rb")
+while True:
+    f.read(300); time.sleep(1)'"#,
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!works(job.0.id()), "a few hundred bytes a second is noise");
+    }
+
+    /// A build deep in the tree (model CLI > tool server > bash > compiler) keeps the job alive.
+    #[test]
+    fn work_in_a_grandchild_counts() {
+        let job = group("sh -c 'while :; do :; done' & wait");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(works(job.0.id()), "a busy grandchild is activity");
+    }
+
+    /// A model streaming its answer (many KB) counts.
+    #[test]
+    fn streaming_data_counts() {
+        let job = group(
+            r#"exec python3 -c 'import time
+f = open("/dev/zero", "rb")
+while True:
+    f.read(65536); time.sleep(0.5)'"#,
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(works(job.0.id()), "tens of KB per second is work");
+    }
+
+    #[test]
+    fn a_growing_transcript_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = group("sleep 30 & wait");
+        let before = activity_sample(job.0.id(), Some(dir.path()));
+        fs::write(dir.path().join("stream.txt"), "the model said something").unwrap();
+        assert!(worked(before, activity_sample(job.0.id(), Some(dir.path()))));
     }
 }
