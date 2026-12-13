@@ -1,5 +1,10 @@
 name: Build and red team
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Public repository, GitHub-hosted standard runner: no cost.
 
 permissions:
   contents: read
@@ -7,9 +12,12 @@ permissions:
 jobs:
   native-and-compatibility:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Rust (stable)
+        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Install fixture dependencies on disposable runner
         run: |
           sudo apt-get update

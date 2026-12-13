@@ -1,0 +1,39 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+# Public repository, GitHub-hosted standard runner: no cost.
+permissions:
+  contents: write       # create the release
+  id-token: write       # sign the build provenance (Sigstore, keyless)
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libsqlite3-dev libwayland-dev pkg-config
+          rustup update stable && rustup default stable
+      - name: The tag matches the version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - name: Tarball
+        run: scripts/package-tarball.sh dist
+      - name: Sign the build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="packaging/release-notes/$GITHUB_REF_NAME.md"
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --title "AssCode ${GITHUB_REF_NAME#v}" \
+            --notes-file "$notes" --verify-tag
