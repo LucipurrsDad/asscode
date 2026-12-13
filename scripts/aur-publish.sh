@@ -11,7 +11,8 @@ export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecki
 
 cd "$repo_root/packaging/aur"
 version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-url="https://github.com/LucipurrsDad/asscode/archive/refs/tags/v$version.tar.gz"
+revision="$(sed -n 's/^pkgrel=//p' PKGBUILD)"
+url="https://github.com/TheAssFoundation/asscode/archive/refs/tags/v$version.tar.gz"
 sum="$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)"
 sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
 makepkg --printsrcinfo > .SRCINFO
@@ -23,6 +24,6 @@ cp PKGBUILD .SRCINFO asscode.install "$work/asscode/"
 cd "$work/asscode"
 git add PKGBUILD .SRCINFO asscode.install
 if git diff --cached --quiet; then echo "AUR already up to date"; exit 0; fi
-git -c user.name="LucipurrsDad" -c user.email="LucipurrsDad@users.noreply.github.com" commit -q -m "asscode $version"
+git -c user.name="TheAssFoundation" -c user.email="356856693+TheAssFoundation@users.noreply.github.com" commit -q -m "asscode $version-$revision"
 git push -q origin HEAD:master
-echo "published: https://aur.archlinux.org/packages/asscode ($version)"
+echo "published: https://aur.archlinux.org/packages/asscode ($version-$revision)"

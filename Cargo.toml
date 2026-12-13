@@ -15,7 +15,7 @@ members = [
 version = "1.0.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/LucipurrsDad/asscode"
+repository = "https://github.com/TheAssFoundation/asscode"
 rust-version = "1.89"
 
 [workspace.dependencies]

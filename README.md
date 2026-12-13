@@ -20,20 +20,30 @@ translated or copied OpenCode source.
 **Arch / CachyOS:** from the AUR, `paru -S asscode` (or `yay -S asscode`), or build the package in this repository:
 
 ```sh
-git clone https://github.com/LucipurrsDad/asscode && cd asscode/packaging/aur && makepkg -si
+git clone https://github.com/TheAssFoundation/asscode && cd asscode/packaging/aur && makepkg -si
 ```
 
 **Any x86_64 Linux** with GTK 4.10+, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
 but its bash tools stay off): download `asscode-<version>-x86_64-linux.tar.gz` from the
-[releases](https://github.com/LucipurrsDad/asscode/releases), then
+[releases](https://github.com/TheAssFoundation/asscode/releases), then
 
 ```sh
 tar xf asscode-*-x86_64-linux.tar.gz && asscode-*-x86_64-linux/install.sh    # installs to ~/.local
 ```
 
-Verify a download: `sha256sum -c asscode-*.tar.gz.sha256`, and
-`gh attestation verify asscode-*.tar.gz --repo LucipurrsDad/asscode` (a Sigstore signature from this repository's
-release workflow: it proves the file was built by GitHub Actions from the tagged source).
+Verify a download with `sha256sum -c asscode-*.tar.gz.sha256`. For releases signed after the account rename, verify
+the GitHub Actions provenance with `gh attestation verify asscode-*.tar.gz --repo TheAssFoundation/asscode`.
+
+Releases v1.0.0 through v1.0.2 were signed before the rename. Download their attestation from the current repository
+and verify it against the original signer recorded in the certificate. For v1.0.2:
+
+```sh
+asset=asscode-1.0.2-x86_64-linux.tar.gz
+gh attestation download "$asset" --repo TheAssFoundation/asscode
+gh attestation verify "$asset" --bundle "sha256:$(sha256sum "$asset" | cut -d' ' -f1).jsonl" \
+  --repo LucipurrsDad/asscode --signer-workflow LucipurrsDad/asscode/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.0.2
+```
 
 Then, once per user and after every update: `asscode qualify --tools-only` (checks the tools against this build), sign
 in to the CLIs you use (`claude`, `codex`) and run `asscode qualify`.
