@@ -8,7 +8,7 @@ asscode/
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
-│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass
+│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision; chats that keep CLI sessions (chat.rs), evidence pages (evidence.rs)
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, parallel workspace scan (scan.rs), web helper (web/asscode_web.py), qualification suite, client of its own server for local models (client.rs)

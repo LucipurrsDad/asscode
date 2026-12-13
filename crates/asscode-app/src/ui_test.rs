@@ -97,8 +97,34 @@ fn desktop_commits_real_operator_actions() {
     open(&app, store.clone(), None).unwrap();
     let window = app.active_window().unwrap();
     let root = window.clone().upcast::<gtk::Widget>();
+    // The side-panel button's logo is a picture built into the program, never an icon-theme lookup (a stale icon
+    // cache once left it blank).
+    let logo = widget::<gtk::Button>(&root, "toggle-side-panel").child().unwrap().downcast::<gtk::Image>().unwrap();
+    assert!(
+        logo.paintable().is_some_and(|picture| picture.intrinsic_width() > 0),
+        "the logo button shows the built-in logo"
+    );
     let notice = widget::<gtk::Label>(&root, "notice");
     let detail = widget::<gtk::TextView>(&root, "record-detail");
+    // While a chat answer (or a job) runs, a moving bar shows in the title bar; it goes away when the work ends.
+    {
+        let working = widget::<gtk::ProgressBar>(&root, "working");
+        assert!(!working.is_visible(), "no bar while nothing runs");
+        let chat = asscode_core::chat::create(&store, asscode_providers::Provider::Ollama, None, None).unwrap();
+        let running = store.join("chats").join(&chat.id).join("running");
+        fs::write(&running, std::process::id().to_string()).unwrap();
+        wait_for(|| working.is_visible());
+        assert_eq!(working.tooltip_text().as_deref(), Some("1 chat answer in progress"));
+        if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_WORKING") {
+            let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+            let shown = std::time::Instant::now();
+            wait_for(|| shown.elapsed() > Duration::from_millis(600));
+            wait_for(|| capture_view(&app_window, &app_window, std::path::Path::new(&path)).is_ok());
+        }
+        fs::remove_file(&running).unwrap();
+        wait_for(|| !working.is_visible());
+        asscode_core::chat::delete(&store, &chat.id).unwrap();
+    }
     let records = widget::<gtk::ListBox>(&root, "records");
 
     wait_for(|| {
@@ -287,7 +313,16 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| widget::<gtk::Button>(&root, "queue-brief").is_visible());
     widget::<gtk::Button>(&root, "queue-brief").emit_clicked();
     assert_eq!(widget::<gtk::Entry>(&root, "job-title").text(), "Brief");
-    assert!(edit_text(&widget::<gtk::TextView>(&root, "job-input")).contains("write a concrete plan"));
+    // A queued brief is worked on by default; "Plan only" switches the instruction to a plan, and back.
+    let job_input = widget::<gtk::TextView>(&root, "job-input");
+    let plan_only = widget::<gtk::CheckButton>(&root, "plan-only");
+    assert!(plan_only.is_visible() && !plan_only.is_active(), "Plan only is offered and off by default");
+    assert!(edit_text(&job_input).starts_with("Do the work in the handoff brief"), "{}", edit_text(&job_input));
+    assert!(edit_text(&job_input).contains("brief body"), "the brief's text follows the instruction");
+    plan_only.set_active(true);
+    assert!(edit_text(&job_input).contains("write a concrete plan") && edit_text(&job_input).contains("brief body"));
+    plan_only.set_active(false);
+    assert!(edit_text(&job_input).starts_with("Do the work in the handoff brief"));
     assert!(widget::<gtk::Label>(&root, "linked-brief").text().contains("Brief.md"));
     widget::<gtk::Button>(&root, "submit-job").emit_clicked();
     wait_for(|| notice.text().contains("Task queued"));

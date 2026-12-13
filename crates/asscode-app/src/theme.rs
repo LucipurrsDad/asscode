@@ -117,6 +117,11 @@ pub fn install(display: &gdk::Display) -> gtk::CssProvider {
 }
 
 pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance, composited: bool) {
+    provider.load_from_data(&stylesheet(appearance, composited));
+}
+
+/// AssCode's stylesheet for an appearance.
+pub fn stylesheet(appearance: &Appearance, composited: bool) -> String {
     let material = &MATERIALS[appearance.material];
     let light = match appearance.contrast {
         1 => false,
@@ -142,7 +147,8 @@ pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance, composited: b
         material.highlight, accent
     );
     let blur = if composited && appearance.glass { "backdrop-filter: blur(16px);" } else { "" };
-    provider.load_from_data(&format!(r#"
+    format!(
+        r#"
 window.asscode, window.asscode decoration {{ background-color: transparent; color: {ink}; }}
 window.asscode {{
     background-image: {sheen};
@@ -158,15 +164,24 @@ window.asscode {{
 .asscode list row:hover {{ background: alpha({accent}, 0.12); }}
 .asscode list row:selected {{ background: alpha({accent}, 0.24); color: {ink}; }}
 .asscode entry, .asscode spinbutton, .asscode dropdown button, .asscode button {{
-    color: {ink}; background: alpha({neutral}, 0.52);
+    color: {ink}; background-color: alpha({neutral}, 0.52);
     border: 1px solid alpha({edge}, 0.30); border-radius: 8px;
 }}
 .asscode button:checked, .asscode button.suggested-action {{
-    background: alpha({accent}, 0.22); border-color: alpha({accent}, 0.60); color: {ink};
+    background-color: alpha({accent}, 0.22); border-color: alpha({accent}, 0.60); color: {ink};
 }}
 .asscode button:hover {{ border-color: alpha({accent}, 0.74); }}
 .asscode entry:focus-visible, .asscode button:focus-visible {{ outline: 2px solid {accent}; outline-offset: -2px; }}
 .asscode button:disabled {{ opacity: 0.45; }}
+/* Minimize, maximize and close belong to the desktop theme (some draw them as background images and hide the
+   icon): no AssCode colour, border or shadow on them, and never the `background` shorthand above, which would wipe
+   the theme's images and leave blank boxes. */
+.asscode windowcontrols button, .asscode windowcontrols button:hover, .asscode windowcontrols button:checked {{
+    background-color: transparent; border-color: transparent; box-shadow: none; outline: none;
+}}
+/* The title bar's "work in progress" bar. */
+.asscode progressbar#working trough {{ min-height: 6px; background-color: alpha({edge}, 0.22); border-radius: 3px; }}
+.asscode progressbar#working progress {{ min-height: 6px; background-color: {accent}; border-radius: 3px; }}
 .asscode button.logo-button {{ padding: 3px 7px; min-height: 0; border: 1px solid alpha({edge}, 0.55); }}
 .asscode popover > contents {{ color: {ink}; background: {surface}; border: 1px solid alpha({edge}, 0.50); }}
 .asscode textview text selection, .asscode entry selection {{ background: alpha({accent}, 0.35); color: {ink}; }}
@@ -178,5 +193,34 @@ window.asscode {{
 .asscode .eyebrow {{ font-size: 11px; font-weight: 700; letter-spacing: 0.10em; color: {secondary}; }}
 .asscode .detail-title {{ font-size: 16px; font-weight: 700; }}
 .asscode .error-notice {{ color: {}; font-weight: 700; }}
-"#, if light { "#912e32" } else { "#ffb5bc" }));
+"#,
+        if light { "#912e32" } else { "#ffb5bc" }
+    )
+}
+
+#[cfg(test)]
+mod stylesheet_tests {
+    use super::*;
+
+    /// Desktop themes may draw minimize, maximize and close as background images (MacTahoe does, hiding their icons):
+    /// AssCode never sets the `background` shorthand on buttons (it would wipe those images and leave blank boxes) and
+    /// keeps its colours off the window controls. Checked for every material, light and dark, glass on and off.
+    #[test]
+    fn window_controls_keep_the_desktop_themes_look() {
+        for material in 0..MATERIALS.len() {
+            for contrast in 0..3 {
+                for composited in [false, true] {
+                    let appearance = Appearance { material, contrast, ..Appearance::default() };
+                    let css = stylesheet(&appearance, composited);
+                    for rule in css.split('}') {
+                        let Some((selector, body)) = rule.split_once('{') else { continue };
+                        if selector.contains("button") {
+                            assert!(!body.contains("background:"), "`background` shorthand on buttons: {selector}");
+                        }
+                    }
+                    assert!(css.contains(".asscode windowcontrols button"), "window controls are left to the theme");
+                }
+            }
+        }
+    }
 }

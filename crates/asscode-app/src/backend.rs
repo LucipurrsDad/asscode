@@ -14,6 +14,32 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Work in progress, for the title bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Busy {
+    pub jobs: usize,
+    pub chats: usize,
+}
+
+impl Busy {
+    pub fn any(&self) -> bool {
+        self.jobs + self.chats > 0
+    }
+
+    /// "1 job and 2 chat answers in progress".
+    pub fn describe(&self) -> String {
+        let plural = |count: usize, one: &str, many: &str| format!("{count} {}", if count == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if self.jobs > 0 {
+            parts.push(plural(self.jobs, "job", "jobs"));
+        }
+        if self.chats > 0 {
+            parts.push(plural(self.chats, "chat answer", "chat answers"));
+        }
+        format!("{} in progress", parts.join(" and "))
+    }
+}
+
 pub enum Action {
     Service(bool),
     Local {
@@ -416,7 +442,16 @@ impl Backend {
                     "task selection changed; choose the task again"
                 );
                 Queue::open(&self.store, true)?.change(&key, &decision, &reason)?;
-                Ok(format!("Decision recorded: {decision}."))
+                // Say where the job went, so it does not look like it vanished (the Approvals page is for rule
+                // changes and commands, not jobs).
+                Ok(match decision.as_str() {
+                    "approve" => "Approved. The job is now in History.".to_owned(),
+                    "archive" => "Archived. The job is now in History.".to_owned(),
+                    "cancel" => "Cancel requested. A finished or stopped job goes to History.".to_owned(),
+                    "revise" => "Marked as needing revision; it stays in Review with your note.".to_owned(),
+                    "resume" => "Queued again: the job is back in the Work queue.".to_owned(),
+                    other => format!("Decision recorded: {other}."),
+                })
             }
             Action::Attach { key, path } => {
                 ensure!(
@@ -572,6 +607,20 @@ impl Backend {
             export["info"]["title"].as_str().or_else(|| export["info"]["id"].as_str()).unwrap_or("Saved session");
         self.transcript = Some((format!("Checkpoint {id} · {label}"), transcript(&export)?));
         Ok(())
+    }
+
+    /// What is working right now: jobs being started or run, and chats waiting for an answer (for the title bar's
+    /// progress bar). Cheap enough to ask every refresh.
+    pub fn busy(&self) -> Busy {
+        let jobs = Queue::open(&self.store, false)
+            .and_then(|queue| queue.list(true))
+            .map(|tasks| tasks.iter().filter(|task| matches!(task.state.as_str(), "starting" | "running")).count())
+            .unwrap_or(0);
+        let chats = asscode_core::chat::list(&self.store)
+            .iter()
+            .filter(|chat| asscode_core::chat::running(&self.store, &chat.id).is_some())
+            .count();
+        Busy { jobs, chats }
     }
 
     pub fn view(&self) -> Result<View> {
@@ -1077,6 +1126,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// The title bar's progress bar: a chat waiting for its answer counts as work; a finished one does not.
+    #[test]
+    fn busy_counts_chat_answers_in_progress() {
+        let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let store = sandbox.path().join("store");
+        let backend = Backend::open(store.clone()).unwrap();
+        assert!(!backend.busy().any(), "nothing runs in a new store");
+        let chat = asscode_core::chat::create(&store, asscode_providers::Provider::Ollama, None, None).unwrap();
+        let running = store.join("chats").join(&chat.id).join("running");
+        fs::write(&running, std::process::id().to_string()).unwrap();
+        assert_eq!(backend.busy(), Busy { jobs: 0, chats: 1 });
+        assert_eq!(backend.busy().describe(), "1 chat answer in progress");
+        fs::remove_file(&running).unwrap();
+        assert!(!backend.busy().any());
+        assert_eq!(Busy { jobs: 2, chats: 1 }.describe(), "2 jobs and 1 chat answer in progress");
+    }
 
     #[test]
     fn supervisor_starts_with_the_app_and_stops_when_idle() {

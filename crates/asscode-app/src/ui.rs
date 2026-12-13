@@ -35,6 +35,8 @@ struct Update {
     starting: bool,
     close_composer: bool,
     providers: Option<Vec<asscode_providers::Status>>,
+    /// Work in progress, sent when it changes (the title bar's progress bar).
+    busy: Option<crate::backend::Busy>,
 }
 
 struct Controls {
@@ -56,6 +58,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
     let mut providers = backend.detect_providers().ok().map(|()| backend.providers.clone());
     // What the sidebar last showed (online, starting): any change is sent at once, on every page.
     let mut shown_state = None;
+    let mut shown_busy = None;
     let mut next_restart = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let mut notice = startup.take();
@@ -126,6 +129,9 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 _ => {}
             }
         }
+        let busy_now = backend.busy();
+        let busy = (shown_busy != Some(busy_now)).then_some(busy_now);
+        shown_busy = Some(busy_now);
         let state = (backend.supervisor_online(), backend.starting);
         let state_changed = shown_state != Some(state);
         shown_state = Some(state);
@@ -147,7 +153,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
         } else {
             None
         };
-        if (notice.is_some() || view.is_some() || completed_action || providers.is_some())
+        if (notice.is_some() || view.is_some() || completed_action || providers.is_some() || busy.is_some())
             && updates
                 .send(Update {
                     page: backend.page,
@@ -157,6 +163,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                     starting: backend.starting,
                     close_composer,
                     providers: providers.take(),
+                    busy,
                 })
                 .is_err()
         {
@@ -266,10 +273,33 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let side_toggle = gtk::Button::new();
     side_toggle.set_widget_name("toggle-side-panel");
     side_toggle.add_css_class("logo-button");
-    let toggle_logo = gtk::Image::from_icon_name(APP_ID);
+    // Drawn from the logo built into the program (PNG, which GTK decodes itself): an icon-theme lookup can come back
+    // empty (a stale icon cache, a theme without hicolor fallback).
+    let toggle_logo = gtk::Image::from_paintable(Some(
+        &gtk::gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!("../assets/asscode-128.png")))
+            .expect("the built-in logo is a valid PNG"),
+    ));
     toggle_logo.set_pixel_size(22);
     side_toggle.set_child(Some(&toggle_logo));
     titlebar.pack_start(&side_toggle);
+    // While a job or a chat answer is running, a moving bar in the title bar's free space (hidden when idle).
+    let working = gtk::ProgressBar::new();
+    working.set_widget_name("working");
+    working.set_pulse_step(0.08);
+    working.set_valign(gtk::Align::Center);
+    working.set_width_request(150);
+    working.set_visible(false);
+    titlebar.pack_start(&working);
+    {
+        let bar = working.downgrade();
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            let Some(bar) = bar.upgrade() else { return glib::ControlFlow::Break };
+            if bar.is_visible() {
+                bar.pulse();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
     let supported = glass::supported(&display);
@@ -519,6 +549,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     linked.set_hexpand(true);
     brief_row.append(&open_brief);
     brief_row.append(&linked);
+    // A queued brief is worked on; ticking this asks only for a plan (off by default).
+    let plan_only = gtk::CheckButton::with_label("Plan only");
+    plan_only.set_widget_name("plan-only");
+    plan_only.set_tooltip_text(Some("Ask the model for a plan instead of doing the brief"));
+    plan_only.set_visible(false);
+    brief_row.append(&plan_only);
     composer.append(&brief_row);
     composer.append(&title);
     let brief_path: Rc<RefCell<Option<String>>> = Rc::default();
@@ -1572,19 +1608,35 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     });
 
-    // Fill the composer from a brief: its name, a planning instruction plus its text, and the link.
+    // Fill the composer from a brief: its name, the instruction (do it, or with "Plan only" just plan it) plus its
+    // text, and the link.
+    let brief_text: Rc<RefCell<String>> = Rc::default();
     let load_brief = {
         let title = title.clone();
         let input = input.clone();
         let linked = linked.clone();
         let brief_path = Rc::clone(&brief_path);
+        let brief_text = Rc::clone(&brief_text);
+        let plan_only = plan_only.clone();
         move |path: &str, name: &str, text: &str| {
             title.set_text(name);
-            input.buffer().set_text(&format!("Read the handoff brief below and write a concrete plan for doing it: the steps in order, the files and systems involved, risks and open questions, and how each part will be verified. This is planning only: do not claim anything has been done.\n\n---\n\n{text}"));
+            *brief_text.borrow_mut() = text.to_owned();
+            plan_only.set_visible(true);
+            input.buffer().set_text(&brief_prompt(text, plan_only.is_active()));
             linked.set_text(&format!("Linked brief: {path}"));
             *brief_path.borrow_mut() = Some(path.to_owned());
         }
     };
+    {
+        let input = input.clone();
+        let brief_text = Rc::clone(&brief_text);
+        plan_only.connect_toggled(move |check| {
+            let text = brief_text.borrow();
+            if !text.is_empty() {
+                input.buffer().set_text(&brief_prompt(&text, check.is_active()));
+            }
+        });
+    }
     for (button, json) in [(&local, false), (&task_json, true)] {
         let flags = Rc::clone(&composing_json);
         let stack = stack.clone();
@@ -1595,8 +1647,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let brief_row = brief_row.clone();
         let brief_path = Rc::clone(&brief_path);
         let linked = linked.clone();
+        let plan_only = plan_only.clone();
+        let brief_text = Rc::clone(&brief_text);
         button.connect_clicked(move |_| {
             *brief_path.borrow_mut() = None;
+            brief_text.borrow_mut().clear();
+            plan_only.set_visible(false);
             linked
                 .set_text("Or start from an existing brief: its text becomes the prompt and the task is linked to it.");
             brief_row.set_visible(!json);
@@ -1757,6 +1813,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         };
         for update in receive.try_iter() {
             starting = update.starting;
+            if let Some(busy) = update.busy {
+                working.set_visible(busy.any());
+                working.set_tooltip_text(busy.any().then(|| busy.describe()).as_deref());
+            }
             if let Some(list) = update.providers {
                 let previous_name = provider_pick
                     .selected()
@@ -1905,6 +1965,20 @@ fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
     row.append(&caption);
     row.append(widget);
     parent.append(&row);
+}
+
+/// The prompt for a queued brief: do the work it describes (the default), or only plan it.
+fn brief_prompt(text: &str, plan_only: bool) -> String {
+    let instruction = if plan_only {
+        "Read the handoff brief below and write a concrete plan for doing it: the steps in order, the files and systems \
+         involved, risks and open questions, and how each part will be verified. This is planning only: do not change \
+         anything and do not claim anything has been done."
+    } else {
+        "Do the work in the handoff brief below, using your tools: make the changes, run the checks it asks for and \
+         show their results. When you finish, say plainly what is done, what you verified and how, and what is not \
+         done or still needs the owner (for example a step that needs an action only the owner can take)."
+    };
+    format!("{instruction}\n\n---\n\n{text}")
 }
 
 fn capture_view(window: &impl IsA<gtk::Native>, shell: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<()> {
