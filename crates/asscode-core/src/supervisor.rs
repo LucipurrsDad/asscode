@@ -46,23 +46,23 @@ pub fn online(path: &Path) -> Result<bool> {
 pub fn request_stop(directory: &Path) -> Result<()> {
     asscode_store::storage::private_dir(directory, false)?;
     ensure!(online(directory)?, "the supervisor is not running");
-    let generation = fs::read_to_string(directory.join("supervisor.lock"))?;
-    let generation = generation.trim();
-    ensure!(
-        !generation.is_empty()
-            && generation.len() <= 64
-            && generation
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'-'),
-        "the supervisor is still starting; try again"
-    );
+    // A supervisor holds its lock a moment before it writes its generation; a stop asked in between (the owner's Stop
+    // right after the app started, on a busy machine) waits for it instead of failing.
+    let valid = |text: &str| {
+        !text.is_empty() && text.len() <= 64 && text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+    };
+    let mut generation = String::new();
+    for _ in 0..100 {
+        generation = fs::read_to_string(directory.join("supervisor.lock"))?.trim().to_owned();
+        if valid(&generation) || !online(directory)? {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    ensure!(online(directory)?, "the supervisor is not running");
+    ensure!(valid(&generation), "the supervisor is still starting; try again");
     let request = directory.join(format!("stop-{generation}"));
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&request)
-    {
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&request) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.into()),
@@ -70,15 +70,11 @@ pub fn request_stop(directory: &Path) -> Result<()> {
 }
 
 pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
-    ensure!(
-        (1..=16).contains(&slots),
-        "worker slots must be between 1 and 16"
-    );
+    ensure!((1..=16).contains(&slots), "worker slots must be between 1 and 16");
     asscode_store::storage::private_dir(directory, true)?;
     let directory = directory.canonicalize()?;
     let mut lock = lock_file(&directory)?;
-    lock.try_lock()
-        .context("an AssCode supervisor already owns this store")?;
+    lock.try_lock().context("an AssCode supervisor already owns this store")?;
     let attempts = directory.join("attempts");
     asscode_store::storage::private_dir(&attempts, true)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -87,11 +83,7 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
     }
     let mut queue = Queue::open(&directory, true)?;
     queue.recover()?;
-    let generation = format!(
-        "{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    );
+    let generation = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
     lock.set_len(0)?;
     lock.write_all(generation.as_bytes())?;
     lock.sync_data()?;
@@ -143,10 +135,7 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                         workers.push(worker);
                     }
                     Err(error) => {
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"task": key, "error": error.to_string()})
-                        );
+                        eprintln!("{}", serde_json::json!({"task": key, "error": error.to_string()}));
                         queue.finish(&key, Outcome::Failed, None)?;
                     }
                 }
@@ -184,21 +173,11 @@ impl Worker {
                 ]);
                 timeout = Duration::from_millis(millis) + Duration::from_secs(5);
             }
-            Step::Intern {
-                model,
-                category,
-                prompt,
-                schema,
-                input,
-                timeout_secs,
-            } => {
-                let home = PathBuf::from(
-                    env::var_os("HOME").context("HOME is required for the shared intern guard")?,
-                );
+            Step::Intern { model, category, prompt, schema, input, timeout_secs } => {
+                let home = PathBuf::from(env::var_os("HOME").context("HOME is required for the shared intern guard")?);
                 ensure!(home.is_absolute(), "HOME must be absolute");
                 let attempt = attempts.join(claim.attempt.to_string());
-                fs::create_dir(&attempt)
-                    .context("cannot create unique worker attempt directory")?;
+                fs::create_dir(&attempt).context("cannot create unique worker attempt directory")?;
                 let output = attempt.join("result.json");
                 command = Command::new(home.join(".config/agent-rules/bin/intern"));
                 command
@@ -225,14 +204,10 @@ impl Worker {
             }
             Step::Provider { timeout_secs, .. } => {
                 let attempt = attempts.join(claim.attempt.to_string());
-                fs::create_dir(&attempt)
-                    .context("cannot create unique worker attempt directory")?;
+                fs::create_dir(&attempt).context("cannot create unique worker attempt directory")?;
                 write_new(&attempt.join("task"), claim.key.as_bytes())?;
                 command = Command::new(env::current_exe()?);
-                command
-                    .arg("_provider")
-                    .arg(&attempt)
-                    .arg(serde_json::to_string(&claim.step)?);
+                command.arg("_provider").arg(&attempt).arg(serde_json::to_string(&claim.step)?);
                 artifact = Some(attempt.join("result.json"));
                 timeout = Duration::from_secs(timeout_secs);
             }
@@ -257,9 +232,7 @@ impl Worker {
                 Ok(())
             });
         }
-        let child = command
-            .spawn()
-            .with_context(|| format!("could not start worker for step {}", claim.step_index))?;
+        let child = command.spawn().with_context(|| format!("could not start worker for step {}", claim.step_index))?;
         Ok(Self {
             key: claim.key,
             child,
@@ -315,9 +288,7 @@ impl Worker {
 
     fn check_result(&self, status: ExitStatus) -> Outcome {
         match status.code() {
-            Some(0) if self.artifact.as_ref().is_none_or(|path| valid_result(path)) => {
-                Outcome::Complete
-            }
+            Some(0) if self.artifact.as_ref().is_none_or(|path| valid_result(path)) => Outcome::Complete,
             Some(3) => Outcome::Blocked,
             _ => Outcome::Failed,
         }
@@ -378,23 +349,41 @@ pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
 }
 
 fn valid_result(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    else {
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else {
         return false;
     };
-    if !file
-        .metadata()
-        .is_ok_and(|data| data.is_file() && data.len() <= MAX_RESULT_BYTES)
-    {
+    if !file.metadata().is_ok_and(|data| data.is_file() && data.len() <= MAX_RESULT_BYTES) {
         return false;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_RESULT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_ok()
+    file.take(MAX_RESULT_BYTES + 1).read_to_end(&mut bytes).is_ok()
         && bytes.len() as u64 <= MAX_RESULT_BYTES
         && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// The lock is held before the generation is written: a stop asked in that gap waits for it.
+    #[test]
+    fn a_stop_right_after_start_waits_for_the_generation() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let store = sandbox.path().join("store");
+        asscode_store::storage::private_dir(&store, true).unwrap();
+        let lock =
+            OpenOptions::new().create(true).truncate(true).write(true).open(store.join("supervisor.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(online(&store).unwrap());
+        let writer = {
+            let path = store.join("supervisor.lock");
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                fs::write(path, "1234-5").unwrap();
+            })
+        };
+        request_stop(&store).unwrap();
+        writer.join().unwrap();
+        assert!(store.join("stop-1234-5").is_file());
+    }
 }
