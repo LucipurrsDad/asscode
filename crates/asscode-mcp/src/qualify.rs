@@ -1655,7 +1655,8 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
     );
     let bad = call(&client, "bash_job", json!({"id": "../../etc"})).await?;
     suite.check("bash_job", "refuses an id that is not a job", bad.is_error == Some(true), text(&bad));
-    fs::remove_file(ws.join("bg-made.txt"))?;
+    // Clean-up only: a case that failed above must be reported, not end the suite.
+    let _ = fs::remove_file(ws.join("bg-made.txt"));
     client.cancel().await?;
     Ok(())
 }
