@@ -201,10 +201,9 @@ panel away and brings it back; the window remembers it.
 *Review* holds what needs you: answers waiting for approval, and blocked,
 paused or failed tasks. *History* keeps approved, archived and cancelled tasks.
 *Handoffs* browses a folder of brief files; **Queue this brief** (or **Open a
-handoff…** in New job) turns a brief into a job linked to its handoff. For now
-a job is one model answer: the brief becomes a planning request and the plan
-lands in Review. Agents doing the brief themselves in the sandbox is the next
-milestone.
+handoff…** in New job) turns a brief into a job linked to its handoff. The
+model works on the brief with your tools and the result lands in Review; tick
+**Plan only** to get just a plan.
 
 The supervisor starts with the desktop. When you close the window it stops,
 unless queued or running work is left; then it keeps working and the next
