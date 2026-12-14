@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Publish packaging/aur to the AUR package "asscode" (first upload creates it).
-# Needs: an AUR account with the public key of ~/.ssh/aur (or $AUR_KEY) added (My Account -> SSH Public Key), and the
-# release tag pushed (the PKGBUILD's checksum is taken from GitHub's archive of that tag).
+# Needs: an AUR account with the public key of ~/.ssh/aur (or $AUR_KEY) added (My Account -> SSH Public Key), makepkg,
+# the release key's public part in your keyring (gpg --import KEYS.asc), and the signed release tag v<pkgver> pushed.
+# The PKGBUILD builds from that tag and makepkg checks its signature (validpgpkeys); this script refuses to publish
+# unless that check passes here first.
 # Usage: scripts/aur-publish.sh
 set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -12,13 +14,18 @@ export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecki
 cd "$repo_root/packaging/aur"
 version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
 revision="$(sed -n 's/^pkgrel=//p' PKGBUILD)"
-url="https://github.com/TheAssFoundation/asscode/archive/refs/tags/v$version.tar.gz"
-sum="$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)"
-sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
+fpr="$(sed -n "s/^validpgpkeys=('\([0-9A-F]\{40\}\)').*/\1/p" PKGBUILD)"
+[[ -n "$fpr" ]] || { echo "PKGBUILD has no release key fingerprint in validpgpkeys" >&2; exit 1; }
+grep -q "?signed\")" PKGBUILD || { echo "PKGBUILD source is not the signed tag" >&2; exit 1; }
+# Fetch the tag and check its signature exactly as an AUR user's makepkg will.
+check="$(mktemp -d)"
+trap 'rm -rf -- "$check"' EXIT
+SRCDEST="$check" BUILDDIR="$check" makepkg --verifysource -f \
+    || { echo "v$version is not signed by $fpr (or the key is not in your keyring); not published" >&2; exit 1; }
 makepkg --printsrcinfo > .SRCINFO
 
 work="$(mktemp -d)"
-trap 'rm -rf -- "$work"' EXIT
+trap 'rm -rf -- "$work" "$check"' EXIT
 git clone -q ssh://aur@aur.archlinux.org/asscode.git "$work/asscode"
 cp PKGBUILD .SRCINFO asscode.install "$work/asscode/"
 cd "$work/asscode"

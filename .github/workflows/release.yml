@@ -20,6 +20,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libsqlite3-dev libwayland-dev pkg-config
           rustup update stable && rustup default stable
+      - name: The tag is signed by the release key
+        env:
+          RELEASE_KEY: "<FULL_FINGERPRINT>"   # TheAssFoundation release key, see KEYS.asc
+        run: |
+          [[ "$RELEASE_KEY" =~ ^[0-9A-F]{40}$ ]] || { echo "no release key fingerprint pinned"; exit 1; }
+          git fetch --quiet --force --depth 1 origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --quiet --import KEYS.asc
+          status="$(git -c gpg.format=openpgp verify-tag --raw "refs/tags/$GITHUB_REF_NAME" 2>&1 >/dev/null || true)"
+          signer="$(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $12; exit }' <<<"$status")"
+          grep -q '^\[GNUPG:\] GOODSIG ' <<<"$status" && [[ "$signer" == "$RELEASE_KEY" ]] \
+            || { echo "$GITHUB_REF_NAME is not signed by $RELEASE_KEY; no release"; exit 1; }
       - name: The tag matches the version
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
