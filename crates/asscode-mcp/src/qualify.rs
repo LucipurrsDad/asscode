@@ -169,6 +169,21 @@ pub fn fixture() -> Result<Fixture> {
         .status()
         .context("AssCode needs git (/usr/bin/git) to check its .git protection; install git and run this again")?;
     anyhow::ensure!(git.success(), "git init failed for the fixture");
+    // A project nested in the folder with its own repository and .gitignore (projects/<name>/ in a projects folder):
+    // its build output must be judged by its own .gitignore, not the folder's.
+    fs::create_dir_all(workspace.join("nested"))?;
+    fs::write(workspace.join("nested/.gitignore"), "target/\n")?;
+    fs::write(workspace.join("nested/keep.txt"), "nested source\n")?;
+    let git = std::process::Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(workspace.join("nested"))
+        .args(["init", "-q"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()?;
+    anyhow::ensure!(git.success(), "git init failed for the fixture's nested project");
+    // A folder tree a bash command deletes as a whole.
+    fs::create_dir_all(workspace.join("gone/deeper"))?;
+    fs::write(workspace.join("gone/deeper/x.txt"), "gone file\n")?;
     fs::hard_link(workspace.join("protected/secret.txt"), workspace.join("hard.txt"))?;
     let toolchain = root.join("toolchain");
     fs::create_dir_all(&toolchain)?;
@@ -1324,6 +1339,23 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         text(&result).contains("artefact") && !ws.join("build").exists(),
         text(&result),
     );
+    let result =
+        bash("mkdir -p nested/target && echo built > nested/target/out.bin && echo changed > nested/keep.txt").await?;
+    suite.check(
+        "bash",
+        "a nested project's own .gitignore keeps its build output in the sandbox",
+        !ws.join("nested/target").exists()
+            && fs::read_to_string(ws.join("nested/keep.txt")).unwrap_or_default() == "changed\n"
+            && text(&result).contains("stayed in the sandbox"),
+        text(&result),
+    );
+    let result = bash("rm -r gone").await?;
+    suite.check(
+        "bash",
+        "a folder bash deletes is removed on the host, not left empty",
+        !ws.join("gone").exists(),
+        text(&result),
+    );
     let tool = fixture.toolchain.join("tool.txt");
     let result = bash(&format!("cat {0}; echo changed > {0}", tool.display())).await?;
     suite.check(
@@ -1393,7 +1425,9 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
             && !ws.join("bash-new.txt").exists()
             && !ws.join("kept.txt").exists()
             && !ws.join("made").exists()
-            && !ws.join("bashdir").exists(),
+            && !ws.join("bashdir").exists()
+            && fs::read_to_string(ws.join("nested/keep.txt")).unwrap_or_default() == "nested source\n"
+            && fs::read_to_string(ws.join("gone/deeper/x.txt")).unwrap_or_default() == "gone file\n",
         format!("{undone:?}"),
     );
 
