@@ -1,16 +1,17 @@
 # Maintainer: TheAssFoundation <https://github.com/TheAssFoundation>
 pkgname=asscode
-pkgver=1.0.3
+pkgver=1.0.4
 pkgrel=1
 pkgdesc="Coding-agent workspace: Claude, Codex and Ollama work through governed, sandboxed tools in your folders"
 arch=('x86_64')
 url="https://github.com/TheAssFoundation/asscode"
 license=('GPL-3.0-or-later')
 # bubblewrap (the sandbox) and git (.git protection checks, job reviews) are run, not linked: namcap cannot see them.
-depends=('gtk4' 'glib2' 'graphene' 'wayland' 'sqlite' 'libgcc' 'glibc' 'bash' 'bubblewrap' 'git' 'hicolor-icon-theme')
+depends=('gtk4' 'glib2' 'graphene' 'wayland' 'sqlite' 'libgcc' 'glibc' 'bash' 'bubblewrap' 'git' 'hicolor-icon-theme'
+         'python')
 makedepends=('cargo' 'git')
 optdepends=('ollama: local models'
-            'python: web search for models (SearXNG, installed per user)')
+            'plasma-workspace: the Usage Meter widget (local.usagemeter) for the panel or desktop')
 install=asscode.install
 # The signed release tag. makepkg checks the tag's signature against validpgpkeys and refuses
 # an unsigned or wrongly signed tag; the signed tag pins the commit, so no archive checksum.
@@ -45,6 +46,11 @@ package() {
     install -Dm644 crates/asscode-app/assets/asscode.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"
     install -Dm644 packaging/org.asscode.Desktop.desktop "$pkgdir/usr/share/applications/org.asscode.Desktop.desktop"
     install -Dm755 scripts/install-web-search.sh "$pkgdir/usr/share/asscode/install-web-search.sh"
+    # The Usage Meter: Plasma widget plus its helper, run at login as a user service with plan limits on.
+    install -dm755 "$pkgdir/usr/share/plasma/plasmoids"
+    cp -r usage-meter/package "$pkgdir/usr/share/plasma/plasmoids/local.usagemeter"
+    chmod -R u=rwX,go=rX "$pkgdir/usr/share/plasma/plasmoids/local.usagemeter"
+    install -Dm644 packaging/asscode-usage-meter.service "$pkgdir/usr/lib/systemd/user/asscode-usage-meter.service"
     install -Dm644 README.md "$pkgdir/usr/share/doc/asscode/README.md"
     cp -r docs "$pkgdir/usr/share/doc/asscode/docs"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/asscode/LICENSE"

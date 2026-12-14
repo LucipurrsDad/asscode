@@ -1,0 +1,13 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "local.usagemeter",
+    "Name": "Usage Meter",
+    "Description": "AI token usage, system load and AMD GPU detail in one glass pane",
+    "Icon": "utilities-system-monitor",
+    "Category": "System Information",
+    "License": "GPL-3.0-or-later",
+    "Version": "1.0"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

@@ -35,7 +35,7 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 16] = [
+pub const TOOLS: [&str; 18] = [
     "read_file",
     "list_dir",
     "find_files",
@@ -52,6 +52,8 @@ pub const TOOLS: [&str; 16] = [
     "open_path",
     "view_image",
     "bash_job",
+    "job_status",
+    "lsp",
 ];
 
 /// view_image: images larger than this (pixels on the long side, or bytes) are scaled down before they are returned.
@@ -1763,8 +1765,90 @@ impl AssCodeTools {
     }
 }
 
+#[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub struct LspArgs {
+    path: String,
+    operation: String,
+    #[serde(default)]
+    line: u32,
+    #[serde(default)]
+    character: u32,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub struct PlanStep {
+    step: String,
+    status: String,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StatusArgs {
+    plan: Option<Vec<PlanStep>>,
+}
+
+fn checked_plan(steps: &[PlanStep]) -> bool {
+    (1..=40).contains(&steps.len())
+        && steps.iter().all(|s| {
+            !s.step.trim().is_empty()
+                && s.step.len() <= 250
+                && !s.step.contains(char::is_control)
+                && matches!(s.status.as_str(), "pending" | "active" | "done" | "blocked")
+        })
+}
+
 #[tool_router]
 impl AssCodeTools {
+    #[tool(
+        description = "Read current plan allowance and durable steps. Optionally replace the full plan with step/status pairs (pending, active, done, blocked). No secrets."
+    )]
+    fn job_status(&self, Parameters(args): Parameters<StatusArgs>) -> Result<CallToolResult, McpError> {
+        let result = (|| -> anyhow::Result<String> {
+            let dir = self.state.undo.parent().context("no attempt")?;
+            let path = dir.join("plan.json");
+            if let Some(steps) = args.plan {
+                anyhow::ensure!(checked_plan(&steps), "expected 1–40 short steps with valid status");
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                serde_json::to_writer_pretty(&mut tmp, &steps)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&path)?;
+            }
+            let usage = fs::read_to_string(dir.join("usage.txt")).unwrap_or_else(|_| "Usage unavailable".into());
+            Ok(format!("{usage}\nPlan: {}", if path.exists() { fs::read_to_string(path)? } else { "[]".into() }))
+        })();
+        self.finish("job_status", json!({}), result.map_err(|e| e.to_string()))
+    }
+
+    #[tool(
+        description = "Query rust-analyzer in the sandbox. operation is diagnostics, definition or references. Give a Rust file path and zero-based line and UTF-16 character."
+    )]
+    fn lsp(&self, Parameters(args): Parameters<LspArgs>) -> Result<CallToolResult, McpError> {
+        let result = (|| -> std::result::Result<String, String> {
+            let relative = self.relative(&args.path)?;
+            if self.hidden(&relative)
+                || self.existing(&relative)? != self.workspace().join(&relative)
+                || !args.path.ends_with(".rs")
+                || !matches!(args.operation.as_str(), "diagnostics" | "definition" | "references")
+            {
+                return Err("expected a visible Rust source and diagnostics, definition or references".into());
+            }
+            let quote = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
+            let command =
+                format!("/usr/bin/python3 -I -c {} {}", quote(include_str!("lsp.py")), quote(&json!(args).to_string()));
+            let tmp =
+                tempfile::tempdir_in(self.state.undo.parent().ok_or("no job folder")?).map_err(|e| e.to_string())?;
+            let plan = self.sandbox_plan(tmp.path())?;
+            let out = plan.run(&command, Duration::from_secs(90), None).map_err(|e| e.to_string())?;
+            if out.timed_out || out.code != Some(0) || out.output_truncated {
+                return Err(format!(
+                    "rust-analyzer request failed (timeout {}, exit {:?}, truncated {}): {}",
+                    out.timed_out, out.code, out.output_truncated, out.stderr
+                ));
+            }
+            serde_json::from_str::<Value>(&out.stdout).map_err(|e| e.to_string())?;
+            Ok(out.stdout)
+        })();
+        self.finish("lsp", json!({"operation":args.operation}), result)
+    }
+
     #[tool(description = "Read a UTF-8 text file in the workspace (up to 256 KiB).")]
     fn read_file(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
@@ -2623,6 +2707,32 @@ mod bash_apply {
             record: None,
         };
         AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    #[test]
+    fn plan_survives_restart_and_invalid_updates() {
+        let text_of = |reply: &CallToolResult| reply.content[0].as_text().unwrap().text.clone();
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let tools = tools_over(ws.path(), store.path());
+        let update = |status: &str| {
+            Parameters(StatusArgs { plan: Some(vec![PlanStep { step: "Check output".into(), status: status.into() }]) })
+        };
+        assert!(text_of(&tools.job_status(update("active")).unwrap()).contains("Check output"));
+        assert_eq!(tools.job_status(update("unknown")).unwrap().is_error, Some(true));
+        drop(tools);
+        let tools = tools_over(ws.path(), store.path());
+        let saved = tools.job_status(Parameters(StatusArgs { plan: None })).unwrap();
+        assert!(text_of(&saved).contains("active"));
+        let invalid = tools
+            .lsp(Parameters(LspArgs {
+                path: "../outside.rs".into(),
+                operation: "definition".into(),
+                line: 0,
+                character: 0,
+            }))
+            .unwrap();
+        assert_eq!(invalid.is_error, Some(true));
     }
 
     fn git(dir: &Path, args: &[&str]) {

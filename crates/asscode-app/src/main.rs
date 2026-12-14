@@ -68,6 +68,10 @@ fn run() -> Result<()> {
         None => glib::user_data_dir().join("asscode"),
     };
     let flags = if testing { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
+    if !testing {
+        // The sidebar's plan-limit bars need a Usage Meter that queries plan limits.
+        std::thread::spawn(asscode_providers::admission::ensure_meter);
+    }
     let application = gtk::Application::new(Some(APP_ID), flags);
     let startup_error = Rc::new(RefCell::new(None));
     let error_slot = Rc::clone(&startup_error);

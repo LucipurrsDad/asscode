@@ -109,8 +109,8 @@ answer yes when a model asks).
 glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
 
-After installing (below), run `asscode qualify` once. It tests every tool and checks each CLI you have, and
-AssCode only offers what passed. Run it again after updating `claude` or `codex`.
+Installing (below) runs `asscode qualify` for you: it tests every tool and checks each CLI you have, and AssCode
+only offers what passed. Run it again after updating `claude` or `codex`.
 
 ## Build and verify
 
@@ -216,6 +216,17 @@ paused or failed tasks. *History* keeps approved, archived and cancelled tasks.
 handoff…** in New job) turns a brief into a job linked to its handoff. The
 model works on the brief with your tools and the result lands in Review; tick
 **Plan only** to get just a plan.
+
+### Agent features (1.0.4)
+
+[The review page](docs/gate5-review.html) lists what the tests establish and what still needs real jobs.
+
+- In **New job**, enable tools and optionally enter the absolute path of a clean Git root in a writable folder. Tool paths are relative to a separate worktree. Its policy omits registered commands and external servers. In **Review**, inspect the branch diff and choose **Merge** or **Discard**. Both retain the branch. A dirty destination, changed branch or overlapping paths can block a merge. Approval remains a separate owner action.
+- Choose a different cloud provider for an optional advisory review. The reviewer receives up to 48,000 characters of diff without tools. This sends project changes to that provider and uses its allowance. The option defaults to off.
+- **Usage** shows a bar for every plan window (Claude 5 h and week, model-scoped limits such as Claude Fable, ChatGPT) with the time to its reset, and whether jobs are admitted; the sidebar shows the same bars on every page. The Usage Meter ships with AssCode: its helper runs at login as `asscode-usage-meter.service` with plan limits on, and the Plasma widget (`local.usagemeter`) reads the same readings. For strict admission, set `admission = "usage-meter"` in `providers.toml`. The supervisor polls every three seconds. Meter latency and requests already in flight can affect how soon it stops a job.
+- With qualified tools, `job_status` reads the allowance and updates the stored plan. Each step has a `step` and a `status` of `pending`, `active`, `done` or `blocked`. A retry copies the latest plan. The model must update it. A retry does not restore a discarded checkout.
+- `lsp` needs `/usr/bin/rust-analyzer` and successful qualification. Positions use zero-based lines and UTF-16 columns. The available operations are `diagnostics`, `definition` and `references`.
+- Provider jobs must end with a raw JSON line such as `{"status":"blocked","detail":"Missing project fixture"}`. Other statuses are `done` and `failed`. Review warns when a completion lacks recognized check evidence. Inspect the actual tool results before approval.
 
 The supervisor starts with the desktop. When you close the window it stops,
 unless queued or running work is left; then it keeps working and the next

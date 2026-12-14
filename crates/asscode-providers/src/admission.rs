@@ -8,9 +8,17 @@
 use crate::{Config, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{env, fs, path::PathBuf, time::SystemTime};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, SystemTime},
+};
 
 const FRESH_SECS: f64 = 15.0 * 60.0;
+/// AssCode's own Usage Meter writer: the helper with plan limits on, started at login (packaging/).
+pub const METER_SERVICE: &str = "asscode-usage-meter.service";
 
 pub fn meter_state() -> Option<PathBuf> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")?;
@@ -18,10 +26,45 @@ pub fn meter_state() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+fn read_state() -> Option<Value> {
+    meter_state().and_then(|path| fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+/// True when the helper writing the state queries plan limits and has reported at least one.
+fn publishing_limits(state: &Value) -> bool {
+    state["live_limits"] == true && state["ai"]["limits"]["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+}
+
+/// When no helper publishes plan limits (no Usage Meter running, or only a widget with them switched off), start
+/// AssCode's Usage Meter service and wait up to 30 s for its first answer. A widget's helper without plan limits
+/// hands the state file over to it. Does nothing when the service is not installed.
+pub fn ensure_meter() {
+    if read_state().is_some_and(|state| publishing_limits(&state)) {
+        return;
+    }
+    let started = Command::new("systemctl")
+        .args(["--user", "start", METER_SERVICE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !started {
+        return;
+    }
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(500));
+        if read_state().is_some_and(|state| publishing_limits(&state)) {
+            return;
+        }
+    }
+}
+
 pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result<()> {
     if provider == Provider::Ollama || config.admission == "none" {
         return Ok(());
     }
+    ensure_meter();
     let Some(path) = meter_state() else {
         ensure!(
             config.admission != "usage-meter",
@@ -32,6 +75,21 @@ pub fn admit(config: &Config, provider: Provider, model: Option<&str>) -> Result
     let state: Value = serde_json::from_slice(&fs::read(&path)?).context("unreadable Usage Meter state")?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs_f64();
     admit_reading(&state, now, config.min_remaining_percent, provider, model)
+}
+
+/// The verdict `admit` would give right now with the saved configuration, without starting the Usage Meter (for
+/// display; never blocks).
+pub fn admit_quietly(provider: Provider) -> Result<()> {
+    let config = Config::load()?;
+    if provider == Provider::Ollama || config.admission == "none" {
+        return Ok(());
+    }
+    let Some(state) = read_state() else {
+        ensure!(config.admission != "usage-meter", "no Usage Meter reading is available");
+        return Ok(());
+    };
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs_f64();
+    admit_reading(&state, now, config.min_remaining_percent, provider, None)
 }
 
 /// The admission verdict for one Usage Meter reading.
@@ -48,10 +106,15 @@ fn admit_reading(
         Provider::OpenAi => "codex",
         Provider::Ollama => unreachable!(),
     };
-    let entry = tools
-        .iter()
-        .find(|tool| tool["key"] == key)
-        .with_context(|| format!("the Usage Meter has no {} plan-limit reading; nothing was sent", provider.label()))?;
+    let entry = tools.iter().find(|tool| tool["key"] == key).with_context(|| {
+        let why = state["ai"]["limits"]["why"].as_str().unwrap_or_default();
+        let hint = if state["live_limits"] == true {
+            String::new()
+        } else {
+            format!(" (the running Usage Meter does not query plan limits; start {METER_SERVICE})")
+        };
+        format!("the Usage Meter has no {} plan-limit reading{hint}; nothing was sent. {why}", provider.label())
+    })?;
     check(entry, provider.label(), now, min_remaining_percent)?;
     if provider == Provider::Claude {
         match entry["credits_enabled"].as_bool() {
@@ -81,18 +144,166 @@ fn check(entry: &Value, name: &str, now: f64, min_remaining: f64) -> Result<()> 
     }
     ensure!(entry["stale"] != true, "the {name} plan-limit reading is stale; nothing was sent");
     let updated = entry["updated"].as_f64().unwrap_or(0.0);
+    ensure!(updated <= now, "{name} reading is dated in the future");
     ensure!(now - updated <= FRESH_SECS, "the {name} plan-limit reading is older than 15 minutes; nothing was sent");
     let windows = entry["windows"].as_array().filter(|windows| !windows.is_empty());
     let windows = windows.with_context(|| format!("no {name} plan windows were reported; nothing was sent"))?;
     for window in windows {
         let remaining = window["remaining"].as_f64().context("plan window without a remaining share")?;
         ensure!(
-            remaining >= min_remaining,
+            remaining > 0.0 && remaining <= 100.0 && remaining >= min_remaining,
             "{name} {} window has {remaining:.1}% left (needs {min_remaining}%); nothing was sent",
             window["label"].as_str().unwrap_or("plan")
         );
     }
     Ok(())
+}
+
+/// One plan-limit bar: `remaining` is the share left in percent, `None` when no figure is available.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meter {
+    pub name: String,
+    pub window: String,
+    pub remaining: Option<f64>,
+    pub note: String,
+}
+
+fn clean(text: &str, max: usize) -> String {
+    text.chars().filter(|c| c.is_alphanumeric() || " ·()-.,%:'".contains(*c)).take(max).collect()
+}
+
+fn until(resets: Option<f64>, now: f64) -> String {
+    let Some(left) = resets.map(|at| at - now).filter(|left| *left > 0.0) else {
+        return String::new();
+    };
+    let minutes = (left / 60.0).round() as u64;
+    match minutes {
+        m if m >= 48 * 60 => format!("resets in {} d", m / 1440),
+        m if m >= 60 => format!("resets in {} h {} min", m / 60, m % 60),
+        m => format!("resets in {m} min"),
+    }
+}
+
+/// The plan-limit bars for every provider the Usage Meter reports, for AssCode's own window.
+pub fn meters() -> Vec<Meter> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    match read_state() {
+        Some(state) => meters_from(&state, now),
+        None => vec![Meter {
+            name: "Plan limits".into(),
+            note: format!("Usage Meter not running (start {METER_SERVICE})"),
+            ..Meter::default()
+        }],
+    }
+}
+
+fn meters_from(state: &Value, now: f64) -> Vec<Meter> {
+    let mut rows = Vec::new();
+    for tool in state["ai"]["limits"]["tools"].as_array().into_iter().flatten() {
+        let name = clean(tool["name"].as_str().or(tool["key"].as_str()).unwrap_or("Plan"), 32);
+        let fresh = (0.0..=FRESH_SECS).contains(&(now - tool["updated"].as_f64().unwrap_or_default()));
+        let windows: Vec<&Value> = tool["windows"].as_array().into_iter().flatten().collect();
+        if windows.is_empty() {
+            let why = tool["error"].as_str().or(tool["unavailable"].as_str()).unwrap_or("no figure reported");
+            rows.push(Meter { name, window: "limit".into(), remaining: None, note: clean(why, 80) });
+            continue;
+        }
+        for window in windows {
+            let remaining = window["remaining"].as_f64().filter(|n| (0.0..=100.0).contains(n));
+            let mut note = until(window["resets_at"].as_f64(), now);
+            if tool["stale"] == true || !fresh {
+                note = format!("stale reading{}{note}", if note.is_empty() { "" } else { " · " });
+            }
+            rows.push(Meter {
+                name: name.clone(),
+                window: clean(window["label"].as_str().unwrap_or("plan"), 24),
+                remaining,
+                note,
+            });
+        }
+    }
+    if rows.is_empty() {
+        let why = state["ai"]["limits"]["why"].as_str().unwrap_or("no plan limits reported yet");
+        let note =
+            if state["live_limits"] == true { clean(why, 120) } else { format!("not queried (start {METER_SERVICE})") };
+        rows.push(Meter { name: "Plan limits".into(), note, ..Meter::default() });
+    }
+    rows
+}
+
+#[test]
+fn meters_name_each_window_and_explain_missing_limits() {
+    let state = serde_json::json!({"live_limits": true, "ai": {"limits": {"tools": [
+        {"key": "claude", "name": "Claude", "updated": 100, "windows": [
+            {"label": "5 h", "remaining": 94.0, "resets_at": 100.0 + 3.0 * 3600.0},
+            {"label": "Week", "remaining": 40.0, "resets_at": null}]},
+        {"key": "claude_fable", "name": "Claude Fable", "updated": 100, "windows": [], "error": "unavailable"}]}}});
+    let rows = meters_from(&state, 100.0);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].remaining, Some(94.0));
+    assert_eq!(rows[0].note, "resets in 3 h 0 min");
+    assert_eq!(rows[2].remaining, None);
+    let off = serde_json::json!({"live_limits": false, "ai": {"limits": {"tools": [], "why": "x"}}});
+    assert!(meters_from(&off, 0.0)[0].note.contains(METER_SERVICE));
+    assert!(meters_from(&state, 100.0 + 2.0 * FRESH_SECS)[0].note.starts_with("stale"));
+}
+
+/// Display only validated numeric readings. Do not forward arbitrary meter text to the model.
+pub fn usage(provider: Provider, model: Option<&str>) -> String {
+    if provider == Provider::Ollama {
+        return "Local model · no cloud allowance".into();
+    }
+    let Some(state) =
+        meter_state().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return "Usage Meter unavailable".into();
+    };
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    display(&state, now, provider, model)
+}
+fn display(state: &Value, now: f64, provider: Provider, model: Option<&str>) -> String {
+    let key = if provider == Provider::Claude { "claude" } else { "codex" };
+    let mut rows = Vec::new();
+    for tool in state["ai"]["limits"]["tools"].as_array().into_iter().flatten() {
+        let id = tool["key"].as_str().unwrap_or_default();
+        if id != key
+            && !(provider == Provider::Claude
+                && id.strip_prefix("claude_").is_some_and(|name| model.is_none_or(|m| m.to_lowercase().contains(name))))
+        {
+            continue;
+        }
+        if tool["stale"] == true
+            || tool["error"].is_string()
+            || !(0.0..=FRESH_SECS).contains(&(now - tool["updated"].as_f64().unwrap_or_default()))
+        {
+            rows.push(format!("{id} unavailable or stale"));
+            continue;
+        }
+        for w in tool["windows"].as_array().into_iter().flatten() {
+            if let Some(n) = w["remaining"].as_f64().filter(|n| (0.0..=100.0).contains(n)) {
+                let label: String = w["label"]
+                    .as_str()
+                    .unwrap_or("plan")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                    .take(24)
+                    .collect();
+                rows.push(format!("{id} {label} · {n:.1}% left"));
+            }
+        }
+    }
+    if rows.is_empty() { "Usage unavailable".into() } else { rows.join(" | ") }
+}
+#[test]
+fn changing_window_stops_at_reserve() {
+    let mut state =
+        serde_json::json!({"ai":{"limits":{"tools":[{"key":"codex","updated":100,"windows":[{"remaining":23}]}]}}});
+    assert!(admit_reading(&state, 99., 5., Provider::OpenAi, None).is_err());
+    assert!(display(&state, 101., Provider::OpenAi, None).contains("23.0%"));
+    assert!(admit_reading(&state, 101., 5., Provider::OpenAi, None).is_ok());
+    state["ai"]["limits"]["tools"][0]["windows"][0]["remaining"] = 0.into();
+    assert!(admit_reading(&state, 101., 0., Provider::OpenAi, None).is_err());
+    assert!(!display(&state, 1200., Provider::OpenAi, None).contains('%'));
 }
 
 #[cfg(test)]

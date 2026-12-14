@@ -90,6 +90,10 @@ pub enum Step {
         /// Operator policy whose workspace the model may work in through AssCode's MCP tools; None = no tools.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewer: Option<asscode_providers::Provider>,
     },
 }
 
@@ -212,7 +216,15 @@ impl Queue {
                 Step::Fixture { millis, .. } => {
                     ensure!(*millis <= 120_000, "invalid fixture runtime");
                 }
-                Step::Provider { model, prompt, timeout_secs, policy, .. } => {
+                Step::Provider { provider, model, prompt, timeout_secs, policy, repository, reviewer } => {
+                    ensure!(reviewer.as_ref() != Some(provider), "review must use another provider");
+                    ensure!(reviewer.is_none() || policy.is_some(), "diff review requires tools");
+                    if let Some(repo) = repository {
+                        ensure!(
+                            repo.is_absolute() && policy.is_some() && spec.steps.len() == 1,
+                            "isolation requires one tool job and an absolute Git root"
+                        );
+                    }
                     if let Some(policy) = policy {
                         ensure!(policy.is_absolute(), "a tool policy requires an absolute path");
                     }

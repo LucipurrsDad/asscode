@@ -48,6 +48,8 @@ pub enum Action {
         provider: String,
         model: String,
         priority: i32,
+        repository: Option<PathBuf>,
+        reviewer: Option<asscode_providers::Provider>,
         /// Brief file the job was made from; links the task to its handoff when the brief is registered.
         brief: Option<String>,
         /// Give the model AssCode's qualified tools in the open policy's workspace.
@@ -107,6 +109,7 @@ pub const PAGE_HISTORY: i32 = 6;
 pub const PAGE_SETTINGS: i32 = 7;
 pub const PAGE_CHAT: i32 = 8;
 pub const PAGE_MEMORY: i32 = 9;
+pub const PAGE_USAGE: i32 = 10;
 
 pub fn is_task_page(page: i32) -> bool {
     matches!(page, PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY)
@@ -161,6 +164,7 @@ pub struct View {
     pub queued: i32,
     pub review: i32,
     pub can_review: bool,
+    pub branch: bool,
     pub can_archive: bool,
     pub can_resume: bool,
     pub can_cancel: bool,
@@ -179,6 +183,8 @@ pub struct View {
     pub workspace: String,
     /// The owner's last choice for "Let it use AssCode tools".
     pub use_tools: bool,
+    /// Plan-limit bars from the Usage Meter, shown in the sidebar and on the Usage page.
+    pub meters: Vec<asscode_providers::admission::Meter>,
     /// The selected task has file changes that can still be undone (count).
     pub undoable: usize,
     /// A finished model job that can be continued as a chat.
@@ -389,7 +395,7 @@ impl Backend {
                 supervisor::request_stop(&self.store)?;
                 Ok("Graceful shutdown requested.".into())
             }
-            Action::Local { title, prompt, provider, model, priority, brief, use_tools } => {
+            Action::Local { title, prompt, provider, model, priority, brief, use_tools, repository, reviewer } => {
                 let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
                 let policy = if use_tools {
                     let path = self
@@ -401,14 +407,25 @@ impl Backend {
                 } else {
                     None
                 };
-                self.local(title, prompt, provider, model, priority, handoff, policy)
+                self.local(title, prompt, provider, model, priority, repository, reviewer, handoff, policy)
             }
             Action::Undo { key } => {
                 ensure!(
                     is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
+                let attempts = asscode_mcp::changes::task_attempts(&self.store, &key);
+                ensure!(
+                    !attempts.iter().any(|d| d.join("decision").is_file()),
+                    "checkout was closed. Use the retained Git history for recovery"
+                );
                 let report = asscode_mcp::changes::undo_task(&self.store, &key)?;
+                for dir in attempts {
+                    fs::write(dir.join("undo-after-review"), [])?;
+                    if dir.join("branch.diff").exists() {
+                        asscode_core::isolation::Review::seal(&dir)?;
+                    }
+                }
                 let (restored, removed) = (report.restored.len(), report.removed.len());
                 Ok(format!("Undone: {restored} file(s) restored, {removed} created file(s) removed."))
             }
@@ -441,6 +458,23 @@ impl Backend {
                     is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
+                if matches!(decision.as_str(), "merge" | "discard") {
+                    let queue = Queue::open(&self.store, false)?;
+                    ensure!(
+                        self.page == PAGE_REVIEW
+                            && queue.list(true)?.iter().any(|t| t.key == key
+                                && matches!(t.state.as_str(), "waiting_review" | "failed" | "blocked" | "paused")),
+                        "select a finished job in Review"
+                    );
+                    let dir = asscode_mcp::changes::task_attempts(&self.store, &key).pop().context("no attempt")?;
+                    ensure!(
+                        decision != "merge"
+                            || dir.join("exit.json").is_file()
+                                && queue.list(true)?.iter().any(|t| t.key == key && t.state == "waiting_review"),
+                        "only successful jobs can merge"
+                    );
+                    return asscode_core::isolation::Review::load(&dir)?.decide(&dir, decision == "merge");
+                }
                 Queue::open(&self.store, true)?.change(&key, &decision, &reason)?;
                 // Say where the job went, so it does not look like it vanished (the Approvals page is for rule
                 // changes and commands, not jobs).
@@ -539,6 +573,8 @@ impl Backend {
         provider: String,
         model: String,
         priority: i32,
+        repository: Option<PathBuf>,
+        reviewer: Option<asscode_providers::Provider>,
         handoff_key: Option<String>,
         policy: Option<PathBuf>,
     ) -> Result<String> {
@@ -577,6 +613,8 @@ impl Backend {
                     model: (model != "default").then_some(model),
                     prompt: prompt_file.clone(),
                     timeout_secs: 900,
+                    repository,
+                    reviewer,
                     policy,
                 }],
                 kind: TaskKind::General,
@@ -637,6 +675,7 @@ impl Backend {
                 .map(|(profile, _)| profile.describe())
                 .unwrap_or_default(),
             use_tools: !self.settings.tools_off,
+            meters: asscode_providers::admission::meters(),
             ..View::default()
         };
         match self.page {
@@ -645,6 +684,21 @@ impl Backend {
             2 => self.approval_view(&mut view)?,
             3 => view.title = "Folders".into(),
             4 => view.title = "Appearance".into(),
+            PAGE_USAGE => {
+                view.title = "Usage".into();
+                view.subtitle = "Included plan allowance, as each provider reports it · Usage Meter".into();
+                for p in [asscode_providers::Provider::Claude, asscode_providers::Provider::OpenAi] {
+                    let verdict = match asscode_providers::admission::admit_quietly(p) {
+                        Ok(()) => "jobs are admitted".to_string(),
+                        Err(reason) => format!("jobs are refused: {reason:#}"),
+                    };
+                    view.detail.push_str(&format!("{}: {verdict}\n", p.label()));
+                }
+                view.detail.push_str(&format!(
+                    "\nReserve: a job starts only while every window has at least {}% left.\n",
+                    asscode_providers::Config::load()?.min_remaining_percent
+                ));
+            }
             PAGE_SETTINGS => view.title = "Settings".into(),
             PAGE_CHAT => view.title = "Chat".into(),
             PAGE_MEMORY => view.title = "Memory".into(),
@@ -724,6 +778,39 @@ impl Backend {
             .rev()
             .find(|dir| fs::read_to_string(dir.join("task")).is_ok_and(|key| key == task.key))
         {
+            for (file, label) in [
+                ("usage.txt", "Usage"),
+                ("review/usage.txt", "Review usage"),
+                ("plan.json", "Plan"),
+                ("exit.json", "Job result"),
+                ("review.txt", "Independent review"),
+                ("decision", "Branch decision"),
+                ("branch-error.txt", "Branch recovery"),
+                ("branch.diff", "Branch diff"),
+            ] {
+                if file == "review.txt" && attempt.join("undo-after-review").exists() {
+                    view.detail.push_str("Earlier review predates Undo. Inspect the current diff.\n");
+                }
+                if let Ok(text) = fs::read_to_string(attempt.join(file)) {
+                    view.detail.push_str(&format!("{label}\n{text}\n\n"));
+                }
+            }
+            view.branch = self.page == PAGE_REVIEW
+                && attempt.join("branch.diff").exists()
+                && !attempt.join("decision").exists()
+                && matches!(state, "waiting_review" | "failed" | "blocked" | "paused");
+            if view.can_review
+                && (attempt.join("undo-after-review").exists()
+                    || !fs::read(attempt.join("contract.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|v| v["passing_check"] == true))
+            {
+                view.detail.insert_str(
+                    0,
+                    "⚠ Done without a verified passing check. Inspect the evidence before approval.\n\n",
+                );
+            }
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
             }
@@ -740,7 +827,8 @@ impl Backend {
                 ));
             }
             view.videos = asscode_core::evidence::videos(&self.store, &task.key).len();
-            view.can_continue = !matches!(task.state.as_str(), "queued" | "starting" | "running")
+            view.can_continue = !attempt.join("isolation.json").exists()
+                && !matches!(task.state.as_str(), "queued" | "starting" | "running")
                 && asscode_mcp::changes::task_attempts(&self.store, &task.key)
                     .iter()
                     .any(|dir| dir.join("result.json").is_file());
@@ -752,7 +840,9 @@ impl Backend {
                 );
             }
             if !changes.is_empty() {
-                view.undoable = changes.iter().filter(|change| !change.undone).count();
+                if !attempt.join("decision").exists() {
+                    view.undoable = changes.iter().filter(|change| !change.undone).count();
+                }
                 view.detail.push_str(&format!("File changes ({}, {} can be undone):\n", changes.len(), view.undoable));
                 for change in &changes {
                     let state = if change.undone {
@@ -1205,11 +1295,17 @@ mod tests {
                 provider: "claude".into(),
                 model: "default".into(),
                 priority: 1,
+                repository: None,
+                reviewer: None,
                 brief: None,
                 use_tools: false,
             })
             .unwrap();
         let key = backend.selection.clone();
+        backend.navigate(PAGE_USAGE);
+        let usage = backend.view().unwrap();
+        assert!(usage.detail.contains("Claude") && usage.detail.contains("OpenAI"));
+        backend.select(key.clone());
         let attempt = backend.store.join("attempts/1");
         fs::create_dir_all(&attempt).unwrap();
         fs::write(attempt.join("task"), &key).unwrap();
@@ -1237,6 +1333,15 @@ mod tests {
         assert_eq!(view.undoable, 2);
         assert!(view.detail.contains("-original line") && view.detail.contains("+changed line"));
         assert!(view.detail.contains("new.txt (new file)") && view.detail.contains("+brand new"));
+        fs::write(attempt.join("plan.json"), r#"[{"step":"Build","status":"active"}]"#).unwrap();
+        let mut queue = Queue::open(&store, true).unwrap();
+        queue.claim(false).unwrap().unwrap();
+        queue.finish(&key, asscode_core::queue::Outcome::Complete, None).unwrap();
+        backend.page = PAGE_REVIEW;
+        fs::write(attempt.join("review.txt"), "Advisory note from reviewer").unwrap();
+        let view = backend.view().unwrap();
+        assert!(view.detail.contains("Advisory note from reviewer") && view.can_review);
+        assert!(view.detail.contains("without a verified passing check") && view.detail.contains("Build"));
         // Undo puts both back; a second undo has nothing left.
         let message = backend.apply(Action::Undo { key: key.clone() }).unwrap();
         assert!(message.contains("1 file(s) restored") && message.contains("1 created file(s) removed"), "{message}");
@@ -1310,6 +1415,8 @@ mod tests {
                 provider: "ollama".into(),
                 model: "tiny".into(),
                 priority: 1,
+                repository: None,
+                reviewer: None,
                 brief: Some(brief_path),
                 use_tools: false,
             })

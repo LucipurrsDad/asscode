@@ -1,8 +1,8 @@
 use crate::{
     APP_ID,
     backend::{
-        Action, Backend, PAGE_CHAT, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, Row, View,
-        is_task_page,
+        Action, Backend, PAGE_CHAT, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, PAGE_USAGE, Row,
+        View, is_task_page,
     },
     glass,
     theme::{self, Appearance, MATERIALS},
@@ -188,6 +188,43 @@ fn label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
+/// One plan-limit bar: name and window, share left, and the reset time or why there is no figure.
+fn meter_row(meter: &asscode_providers::admission::Meter, wide: bool) -> gtk::Box {
+    let row = vertical(2);
+    let top = horizontal(6);
+    let name = label(&format!("{} · {}", meter.name, meter.window), if wide { "meter-name" } else { "muted" });
+    name.set_hexpand(true);
+    name.set_wrap(false);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let value = label(&meter.remaining.map_or_else(|| "–".to_string(), |left| format!("{left:.0}% left")), "muted");
+    value.set_wrap(false);
+    top.append(&name);
+    top.append(&value);
+    row.append(&top);
+    let bar = gtk::LevelBar::for_interval(0.0, 100.0);
+    bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_LOW, 15.0);
+    bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_HIGH, 50.0);
+    bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_FULL, 100.0);
+    bar.set_value(meter.remaining.unwrap_or(0.0));
+    bar.set_sensitive(meter.remaining.is_some());
+    row.append(&bar);
+    if wide && !meter.note.is_empty() {
+        row.append(&label(&meter.note, "muted"));
+    } else if !meter.note.is_empty() {
+        row.set_tooltip_text(Some(&meter.note));
+    }
+    row
+}
+
+fn fill_meters(target: &gtk::Box, meters: &[asscode_providers::admission::Meter], wide: bool) {
+    while let Some(child) = target.first_child() {
+        target.remove(&child);
+    }
+    for meter in meters {
+        target.append(&meter_row(meter, wide));
+    }
+}
+
 fn margins(widget: &impl IsA<gtk::Widget>, amount: i32) {
     widget.set_margin_top(amount);
     widget.set_margin_bottom(amount);
@@ -328,6 +365,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (2, "Approvals"),
         (3, "Folders"),
         (PAGE_MEMORY, "Memory"),
+        (PAGE_USAGE, "Usage"),
         (4, "Appearance"),
         (PAGE_SETTINGS, "Settings"),
     ] {
@@ -350,6 +388,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let provider_summary = label("Finding providers…", "muted");
     provider_summary.set_widget_name("provider-summary");
     side.append(&provider_summary);
+    let side_meters = vertical(6);
+    side_meters.set_widget_name("side-meters");
+    side_meters.set_margin_top(6);
+    side.append(&side_meters);
     shell.append(&sidebar);
     {
         let show = {
@@ -451,6 +493,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     details.append(&detail_title);
     details.append(&detail_status);
     details.append(&progress);
+    let usage_meters = vertical(10);
+    usage_meters.set_widget_name("usage-meters");
+    details.append(&usage_meters);
 
     // No typed paths: folders and files come from the standard GTK dialogs, everything else from the selection.
     let files = vertical(6);
@@ -489,6 +534,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     details.append(&reason);
     let decisions = horizontal(6);
     details.append(&decisions);
+    let merge = gtk::Button::with_label("Merge");
+    let discard = gtk::Button::with_label("Discard");
     let approve = gtk::Button::with_label("Approve");
     let revise = gtk::Button::with_label("Request revision");
     let archive = gtk::Button::with_label("Archive");
@@ -516,6 +563,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     allow.set_widget_name("allow-command");
     let deny = gtk::Button::with_label("Deny");
     for button in [
+        &merge,
+        &discard,
         &approve,
         &revise,
         &archive,
@@ -590,6 +639,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          Only tools that passed `asscode qualify` for this build are offered.",
     ));
     composer.append(&use_tools);
+    let repository = gtk::Entry::new();
+    repository.set_placeholder_text(Some("Optional isolation · absolute path to a clean Git repository"));
+    composer.append(&repository);
+    let reviewer = gtk::DropDown::from_strings(&["Independent review off", "Review with Claude", "Review with OpenAI"]);
+    composer.append(&reviewer);
     // Set while AssCode itself changes the box (so only the owner's clicks are remembered).
     let remembering_tools = Rc::new(Cell::new(false));
     let seen_tools: Rc<Cell<Option<bool>>> = Rc::default();
@@ -1522,9 +1576,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let online = state.borrow().view.online;
         send_action(Action::Service(!online));
     });
-    for (button, decision) in
-        [(&approve, "approve"), (&revise, "revise"), (&archive, "archive"), (&retry, "resume"), (&cancel, "cancel")]
-    {
+    for (button, decision) in [
+        (&merge, "merge"),
+        (&discard, "discard"),
+        (&approve, "approve"),
+        (&revise, "revise"),
+        (&archive, "archive"),
+        (&retry, "resume"),
+        (&cancel, "cancel"),
+    ] {
         let send_action = dispatch.clone();
         let reason = reason.clone();
         let state = Rc::clone(&controls);
@@ -1757,11 +1817,20 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 prompt: content,
                 provider,
                 model: model_name,
+                repository: (!repository.text().trim().is_empty())
+                    .then(|| std::path::PathBuf::from(repository.text().trim())),
+                reviewer: match reviewer.selected() {
+                    1 => Some(asscode_providers::Provider::Claude),
+                    2 => Some(asscode_providers::Provider::OpenAi),
+                    _ => None,
+                },
                 priority: priority.selected().min(2) as i32,
                 brief: submit_brief.borrow().clone(),
                 use_tools: submit_tools.is_active(),
             }
         });
+        reviewer.set_selected(0);
+        repository.set_text("");
     });
     win.set_child(Some(&shell));
 
@@ -1772,6 +1841,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         detail_status,
         progress,
         output_view,
+        side_meters,
+        usage_meters,
         service_state,
         service,
         notice,
@@ -1781,6 +1852,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         reason,
         attach,
         import,
+        merge,
+        discard,
         approve,
         revise,
         archive,
@@ -2001,6 +2074,8 @@ struct Widgets {
     detail_status: gtk::Label,
     progress: gtk::ProgressBar,
     output_view: gtk::TextView,
+    side_meters: gtk::Box,
+    usage_meters: gtk::Box,
     service_state: gtk::Label,
     service: gtk::Button,
     notice: gtk::Label,
@@ -2010,6 +2085,8 @@ struct Widgets {
     reason: gtk::Entry,
     attach: gtk::Button,
     import: gtk::Button,
+    merge: gtk::Button,
+    discard: gtk::Button,
     approve: gtk::Button,
     revise: gtk::Button,
     archive: gtk::Button,
@@ -2049,11 +2126,13 @@ impl Widgets {
         self.import.set_visible(page == 1);
         self.sessions.set_visible(page == 1);
         self.attach.set_visible(queue && view.can_attach);
-        self.approve.set_visible(queue && view.can_review);
-        self.revise.set_visible(queue && view.can_review);
+        self.merge.set_visible(view.branch && view.can_review);
+        self.discard.set_visible(view.branch);
+        self.approve.set_visible(queue && view.can_review && !view.branch);
+        self.revise.set_visible(queue && view.can_review && !view.branch);
         self.archive.set_visible(queue && view.can_archive);
-        self.retry.set_visible(queue && view.can_resume);
-        self.cancel.set_visible(queue && view.can_cancel);
+        self.retry.set_visible(queue && view.can_resume && !view.branch);
+        self.cancel.set_visible(queue && view.can_cancel && !view.branch);
         self.undo.set_visible(queue && view.undoable > 0);
         self.continue_chat.set_visible(queue && view.can_continue);
         self.evidence.set_visible(queue && !view.selection.is_empty());
@@ -2101,6 +2180,11 @@ impl Widgets {
             control = controller.borrow_mut();
             control.render_selection = false;
         }
+        if control.view.meters != view.meters || self.side_meters.first_child().is_none() {
+            fill_meters(&self.side_meters, &view.meters, false);
+            fill_meters(&self.usage_meters, &view.meters, true);
+        }
+        self.usage_meters.set_visible(control.page == PAGE_USAGE);
         self.detail_title.set_text(&view.title);
         self.detail_status.set_text(&view.subtitle);
         if control.view.detail != view.detail {
@@ -2125,6 +2209,7 @@ impl Widgets {
             3 => "The folders models may work in. Nothing else on your computer is visible to them.".into(),
             PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
+            PAGE_USAGE => "Usage Meter readings for Claude and OpenAI.".into(),
             PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),
             _ => "App-wide palettes, contrast, and GTK translucency.".into(),
         };

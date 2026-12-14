@@ -108,6 +108,40 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                 } else {
                     None
                 };
+                if worker.budget.is_some()
+                    && let Some(dir) = worker.artifact.as_deref().and_then(Path::parent)
+                {
+                    // A signal can stop a worker before it publishes the worktree for review.
+                    if dir.join("isolation.json").is_file()
+                        && !dir.join("branch.diff").exists()
+                        && let Err(err) = crate::isolation::Review::seal(dir)
+                    {
+                        fs::write(
+                            dir.join("branch-error.txt"),
+                            format!("Worktree retained for manual recovery: {err:#}"),
+                        )?;
+                    }
+                    let (status, default) = match outcome {
+                        Outcome::Complete => ("done", "provider returned a structured result"),
+                        Outcome::Blocked => ("blocked", "admission denied"),
+                        Outcome::TimedOut => ("failed", "worker exceeded timeout"),
+                        Outcome::Stopped => ("blocked", "supervisor stopped or cancelled"),
+                        Outcome::Failed => ("failed", "worker exited without valid success"),
+                    };
+                    let detail = if matches!(outcome, Outcome::Complete) {
+                        fs::read(dir.join("contract.json"))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                            .and_then(|v| v["detail"].as_str().map(str::to_owned))
+                    } else {
+                        fs::read_to_string(dir.join("reason.txt")).ok()
+                    }
+                    .unwrap_or_else(|| default.into());
+                    fs::write(
+                        dir.join("exit.json"),
+                        serde_json::to_vec(&serde_json::json!({"status":status,"detail":detail}))?,
+                    )?;
+                }
                 queue.finish(&worker.key, outcome, artifact)?;
                 workers.swap_remove(index);
             } else {
@@ -158,6 +192,7 @@ struct Worker {
     activity: Option<Activity>,
     termination: Option<(Instant, Outcome)>,
     reaped: bool,
+    budget: Option<(asscode_providers::Provider, Option<String>, Instant)>,
 }
 
 /// A model job's activity clock.
@@ -330,6 +365,10 @@ impl Worker {
             }),
             termination: None,
             reaped: false,
+            budget: match claim.step {
+                Step::Provider { provider, model, .. } => Some((provider, model, Instant::now())),
+                _ => None,
+            },
         })
     }
 
@@ -348,7 +387,28 @@ impl Worker {
             }
             return Ok(None);
         }
-        let reason = if stopping || queue.cancel_requested(&self.key)? {
+        let mut exhausted = false;
+        if let Some((provider, model, last)) = &mut self.budget
+            && last.elapsed() >= Duration::from_secs(3)
+            && let Some(dir) = self.artifact.as_deref().and_then(Path::parent)
+        {
+            *last = Instant::now();
+            let result = if let Ok(id) = fs::read_to_string(dir.join("reviewing")) {
+                asscode_providers::Provider::parse(&id).and_then(|p| crate::job::usage(&dir.join("review"), p, None))
+            } else {
+                crate::job::usage(dir, *provider, model.as_deref())
+            };
+            if let Err(e) = result {
+                exhausted = true;
+                fs::write(
+                    dir.join("reason.txt"),
+                    format!("Usage guard stopped job: {}", e.to_string().replace("; nothing was sent", "")),
+                )?;
+            }
+        }
+        let reason = if exhausted {
+            Some(Outcome::Blocked)
+        } else if stopping || queue.cancel_requested(&self.key)? {
             Some(Outcome::Stopped)
         } else if let Some(activity) = &mut self.activity {
             let dir = self.artifact.as_deref().and_then(Path::parent);
@@ -445,7 +505,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
     let outcome = (|| -> std::result::Result<(), asscode_providers::Stop> {
         let step: Step = serde_json::from_str(step)?;
-        let Step::Provider { provider, model, prompt, policy, .. } = step else {
+        let Step::Provider { provider, model, prompt, policy, repository, reviewer, .. } = step else {
             return Err(asscode_providers::Stop::Failed(anyhow::anyhow!("not a provider step")));
         };
         let mut text = String::new();
@@ -457,7 +517,7 @@ pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
             _ => None,
         };
         let job = asscode_providers::Job { provider, model, prompt: text, tools };
-        asscode_providers::run(&job, attempt).map(|_| ())
+        crate::job::execute(job, attempt, repository.as_deref(), reviewer)
     })();
     let (code, reason) = match outcome {
         Ok(()) => return 0,

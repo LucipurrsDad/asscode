@@ -5,9 +5,11 @@ use asscode_policy::profile::Profile;
 use asscode_store::approvals::Approvals;
 use asscode_store::{handoffs, sessions};
 use serde_json::{Value, json};
+mod progress;
+
 use std::{
     env,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::Path,
     thread,
     time::Duration,
@@ -42,7 +44,7 @@ fn run() -> Result<()> {
   asscode serve STORE [SLOTS] [--fixtures]
   asscode stop STORE
   asscode providers                                # Claude, OpenAI and Ollama: login, models, admission
-  asscode qualify [--tools-only]                   # conformance suite: MCP tools and provider CLIs
+  asscode qualify [--tools-only] [--json|--rows]   # conformance suite: MCP tools and provider CLIs
   asscode changes STORE TASK                       # the files a task's model changed, as diffs
   asscode evidence STORE TASK|CHAT                 # a self-contained HTML evidence page for a job or chat
   asscode undo STORE TASK                          # undo them (refuses if a file was edited since)
@@ -112,9 +114,16 @@ fn run() -> Result<()> {
             return asscode_mcp::qualify::serve_candidate(Path::new(config));
         }
         [action, options @ ..] if action == "qualify" => {
-            let tools_only = matches!(options, [flag] if flag == "--tools-only");
-            anyhow::ensure!(tools_only || options.is_empty(), "usage: asscode qualify [--tools-only]");
-            return qualify(tools_only);
+            let tools_only = options.iter().any(|flag| flag == "--tools-only");
+            let json_out = options.iter().any(|flag| flag == "--json");
+            let rows = options.iter().any(|flag| flag == "--rows");
+            anyhow::ensure!(
+                options
+                    .iter()
+                    .all(|flag| ["--tools-only", "--json", "--rows"].contains(&flag.to_str().unwrap_or_default())),
+                "usage: asscode qualify [--tools-only] [--json | --rows]"
+            );
+            return qualify(tools_only, json_out, rows);
         }
         [action, attempt, step] if action == "_provider" => {
             std::process::exit(supervisor::provider_worker(Path::new(attempt), text(step)?));
@@ -190,9 +199,61 @@ fn run() -> Result<()> {
 
 /// Run the MCP tool conformance suite against this binary, then (unless --tools-only) the provider CLI
 /// built-in-tools check, and save the qualification record. Exit 1 if anything required failed.
-fn qualify(tools_only: bool) -> Result<()> {
+/// Rows with progress bars on a terminal; JSON when asked for or when the output goes to a program.
+fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
+    let terminal = io::stdout().is_terminal();
+    let pretty = !json_out && (terminal || rows);
+    progress::set_live(terminal);
     let exe = env::current_exe()?;
-    let mut record = asscode_mcp::qualify::run(&exe)?;
+    let mut record = if pretty {
+        println!(
+            "{}",
+            progress::bold(&format!(
+                "AssCode {} · checking this build's tools and your CLIs",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+        // The bar's length comes from the last run; a first run assumes about a hundred checks.
+        let expected = asscode_mcp::qualify::last_check_count().max(1);
+        let expected = if expected == 1 { 100 } else { expected };
+        let mut failures = 0;
+        let mut on_check = |tool: &str, passed: bool, done: usize| {
+            failures += usize::from(!passed);
+            let failed = if failures > 0 { format!(" · {failures} failed") } else { String::new() };
+            progress::draw(
+                "AssCode tools",
+                (done as f64 / expected as f64).min(0.99),
+                &format!("{done} checks · {tool}{failed}"),
+            );
+        };
+        let record = asscode_mcp::qualify::run_with_progress(&exe, Some(&mut on_check));
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                progress::finish("AssCode tools", false, &format!("{error:#}"));
+                return Err(error);
+            }
+        };
+        let total = record.protocol.cases.len() + record.tools.values().map(|r| r.cases.len()).sum::<usize>();
+        let all = record.protocol.passed && record.tools.values().all(|r| r.passed);
+        progress::finish("AssCode tools", all, &format!("{total} checks"));
+        let protocol = &record.protocol;
+        let row = |name: &str, report: &asscode_mcp::qualify::ToolReport| {
+            let ok = report.cases.iter().filter(|case| case.passed).count();
+            progress::finish(
+                &format!("  {name}"),
+                report.passed,
+                &progress::dim(&format!("{ok}/{} checks", report.cases.len())),
+            );
+        };
+        row("protocol", protocol);
+        for (name, report) in &record.tools {
+            row(name, report);
+        }
+        record
+    } else {
+        asscode_mcp::qualify::run(&exe)?
+    };
     let mut summary = json!({"binary": record.binary, "protocol": record.protocol.passed,
         "tools": record.tools.iter().map(|(name, report)| (name.clone(), json!(report.passed))).collect::<serde_json::Map<_, _>>()});
     asscode_mcp::qualify::save(&record)?;
@@ -219,14 +280,47 @@ fn qualify(tools_only: bool) -> Result<()> {
                     // The model skipped writing its tool list (step 0 of the check prompt): not a verdict on the CLI.
                     || text.contains("listed []")
             };
-            let mut report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+            let row = format!("{} CLI", provider.label());
+            let probe = || {
+                let busy = pretty.then(|| progress::Busy::start(&row, "one small request on your plan"));
+                let report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+                if let Some(busy) = busy {
+                    busy.stop();
+                }
+                report
+            };
+            let mut report = probe();
             for wait in [30, 90] {
                 if !transient(&report) {
                     break;
                 }
-                eprintln!("{} had temporary trouble on its side; trying again in {wait} s", provider.label());
+                if pretty {
+                    progress::finish(
+                        &row,
+                        false,
+                        &format!("temporary trouble on {}'s side; trying again in {wait} s", provider.label()),
+                    );
+                } else {
+                    eprintln!("{} had temporary trouble on its side; trying again in {wait} s", provider.label());
+                }
                 std::thread::sleep(std::time::Duration::from_secs(wait));
-                report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
+                report = probe();
+            }
+            if pretty {
+                match &report {
+                    Ok(report) => progress::finish(
+                        &row,
+                        report.passed,
+                        &if report.passed {
+                            report.version.clone()
+                        } else {
+                            let failed: Vec<_> =
+                                report.checks.iter().filter(|c| !c.passed).map(|c| c.name.as_str()).collect();
+                            format!("{} · failed: {}", report.version, failed.join(", "))
+                        },
+                    ),
+                    Err(error) => progress::finish(&row, false, &format!("{error:#}")),
+                }
             }
             let value = match &report {
                 Ok(report) => {
@@ -259,6 +353,22 @@ fn qualify(tools_only: bool) -> Result<()> {
         .collect();
     summary["failed_cases"] = json!(failed);
     summary["record"] = json!(asscode_mcp::qualify::record_path());
+    if pretty {
+        let clis_ok = summary["clis"].as_object().is_none_or(|clis| clis.values().all(|cli| cli["passed"] == true));
+        println!();
+        if failed.is_empty() && clis_ok {
+            println!(" {} AssCode is ready to use.", progress::good("Qualified."));
+        } else {
+            println!(" {} Tools or CLIs that failed stay off until they pass:", progress::bad("Not qualified."));
+            for case in &failed {
+                println!("   {} {case}", progress::bad("✗"));
+            }
+        }
+        if let Some(path) = asscode_mcp::qualify::record_path() {
+            println!(" {}", progress::dim(&format!("Record: {}", path.display())));
+        }
+        std::process::exit(if failed.is_empty() { 0 } else { 1 });
+    }
     print_and_exit(&summary, if failed.is_empty() { 0 } else { 1 })
 }
 

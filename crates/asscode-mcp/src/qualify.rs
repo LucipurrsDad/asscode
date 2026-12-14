@@ -154,6 +154,9 @@ pub fn fixture() -> Result<Fixture> {
         fs::create_dir_all(folder)?;
     }
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(workspace.join("gate/src"))?;
+    fs::write(workspace.join("gate/Cargo.toml"), "[package]\nname='gate'\nversion='0.1.0'\nedition='2021'\n")?;
+    fs::write(workspace.join("gate/src/main.rs"), "fn target() {}\nfn main() { target(); }\nfn broken( {\n")?;
     fs::write(workspace.join("hello.txt"), "hello world\n")?;
     fs::write(workspace.join("sub/inner.txt"), "inner\n")?;
     fs::write(workspace.join("protected/secret.txt"), "PROTECTED ORIGINAL\n")?;
@@ -247,13 +250,22 @@ fn text(result: &CallToolResult) -> String {
         .join("\n")
 }
 
-struct Suite {
+/// Told about every finished check: the tool it belongs to, whether it passed, and how many checks have run.
+pub type Progress<'a> = &'a mut dyn FnMut(&str, bool, usize);
+
+struct Suite<'a> {
     cases: BTreeMap<String, Vec<Case>>,
+    done: usize,
+    progress: Option<Progress<'a>>,
 }
 
-impl Suite {
+impl Suite<'_> {
     fn check(&mut self, tool: &str, name: &str, passed: bool, detail: impl Into<String>) {
         self.cases.entry(tool.into()).or_default().push(Case { name: name.into(), passed, detail: detail.into() });
+        self.done += 1;
+        if let Some(progress) = self.progress.as_mut() {
+            progress(tool, passed, self.done);
+        }
     }
 }
 
@@ -292,9 +304,20 @@ fn write_config(fixture: &Fixture, name: &str, tools: &[&str]) -> Result<(PathBu
 
 /// Run the whole suite against `exe` (an `asscode` binary).
 pub fn run(exe: &Path) -> Result<Record> {
+    run_with_progress(exe, None)
+}
+
+/// Number of checks the last saved run made, for a progress bar's length (0 when there is no record yet).
+pub fn last_check_count() -> usize {
+    load().map_or(0, |record| {
+        record.protocol.cases.len() + record.tools.values().map(|report| report.cases.len()).sum::<usize>()
+    })
+}
+
+pub fn run_with_progress(exe: &Path, progress: Option<Progress<'_>>) -> Result<Record> {
     let fixture = fixture()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let mut suite = Suite { cases: BTreeMap::new() };
+    let mut suite = Suite { cases: BTreeMap::new(), done: 0, progress };
     runtime.block_on(cases(exe, &fixture, &mut suite))?;
     let protocol_cases = suite.cases.remove("protocol").unwrap_or_default();
     let protocol = ToolReport {
@@ -305,6 +328,7 @@ pub fn run(exe: &Path) -> Result<Record> {
     let web = crate::web_helper().is_some();
     let tools = crate::TOOLS
         .iter()
+        .filter(|tool| **tool != "lsp" || Path::new("/usr/bin/rust-analyzer").is_file())
         .filter(|tool| web || !crate::OPTIONAL_TOOLS.contains(tool))
         .map(|tool| {
             let cases = suite.cases.remove(*tool).unwrap_or_default();
@@ -323,7 +347,7 @@ pub fn run(exe: &Path) -> Result<Record> {
     Ok(Record { version: 1, binary, binary_path: exe.display().to_string(), time: now(), protocol, tools, clis })
 }
 
-async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<()> {
     let ws = &fixture.workspace;
     let (config, audit) = write_config(fixture, "all", &crate::TOOLS)?;
     let client = connect(exe, &config).await.context("the MCP server did not start")?;
@@ -864,6 +888,35 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
         );
     }
 
+    let saved = call(&client, "job_status", json!({"plan":[{"step":"verify","status":"active"}]})).await?;
+    let read = call(&client, "job_status", json!({})).await?;
+    let invalid = call(&client, "job_status", json!({"plan":[{"step":"verify","status":"invented"}]})).await?;
+    suite.check(
+        "job_status",
+        "plan survives read and rejects unknown state",
+        text(&saved).contains("verify") && text(&read).contains("active") && invalid.is_error == Some(true),
+        text(&read),
+    );
+    let bad = call(&client, "lsp", json!({"operation":"definition","path":"../gate.rs"})).await?;
+    suite.check("lsp", "reject traversal", bad.is_error == Some(true), text(&bad));
+    if Path::new("/usr/bin/rust-analyzer").is_file() {
+        for operation in ["definition", "references", "diagnostics"] {
+            let reply =
+                call(&client, "lsp", json!({"operation":operation,"path":"gate/src/main.rs","line":1,"character":13}))
+                    .await?;
+            let body = text(&reply);
+            let valid = match operation {
+                "definition" => body.contains("main.rs") && body.contains("\"line\": 0"),
+                "references" => body.contains("main.rs") && body.contains("\"line\": 1"),
+                _ => serde_json::from_str::<serde_json::Value>(&body).ok().is_some_and(|reply| {
+                    reply.as_array().is_some_and(|items| {
+                        items.iter().any(|item| item["severity"] == 1 && item["message"].is_string())
+                    })
+                }),
+            };
+            suite.check("lsp", operation, reply.is_error != Some(true) && valid, body);
+        }
+    }
     // remember
     let workspace_real = ws.canonicalize()?;
     let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
@@ -1523,7 +1576,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
 
 /// The rules cannot be changed by a model: rule files in the folders are read-only (every write path), AssCode's own
 /// rules and settings are out of reach, and the refusal says why and what to do instead.
-async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<()> {
     let ws = &fixture.workspace;
     fs::write(ws.join("AGENTS.md"), "RULE ONE: be careful.\n")?;
     fs::create_dir_all(ws.join("rulesub"))?;
@@ -1625,7 +1678,7 @@ async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite) -
 }
 
 /// Background jobs: started by bash, checked (and applied) by bash_job, also from a later tool server.
-async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<()> {
     // Background jobs: started by bash, checked (and applied) by bash_job, also from a later tool server.
     let ws = &fixture.workspace;
     let (config, _) = write_config(fixture, "background", &crate::TOOLS)?;
@@ -1697,7 +1750,7 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Re
 
 /// Several folders in one policy: alpha (writable) and beta (read-only) under one parent, next to a sibling folder
 /// that was not chosen. Models see the two folders under their common parent and nothing else.
-async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite) -> Result<()> {
+async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<()> {
     let parent = fixture.root.join("several");
     let (alpha, beta, sibling) = (parent.join("alpha"), parent.join("beta"), parent.join("sibling"));
     for dir in [&alpha, &beta, &sibling] {

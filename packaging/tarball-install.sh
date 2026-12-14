@@ -48,5 +48,8 @@ elif [ -n "$off" ]; then
 else
     printf 'AssCode tools qualified for this build.\n'
 fi
-printf 'Next: sign in to the claude / codex CLIs you use, then run: asscode qualify\n'
+printf ':: Checking your claude / codex CLIs (asscode qualify; one small request on each plan you are signed in to)\n'
+if ! "$prefix/bin/asscode" qualify; then
+    printf 'Some checks failed or a CLI is not signed in yet; what failed stays off. Sign in, then run: asscode qualify\n' >&2
+fi
 printf 'Optional web search for models: %s/share/asscode/install-web-search.sh\n' "$prefix"

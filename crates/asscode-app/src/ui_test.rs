@@ -125,6 +125,17 @@ fn desktop_commits_real_operator_actions() {
         wait_for(|| !working.is_visible());
         asscode_core::chat::delete(&store, &chat.id).unwrap();
     }
+    widget::<gtk::ToggleButton>(&root, "nav-10").set_active(true);
+    wait_for(|| {
+        let text = edit_text(&detail);
+        text.contains("Claude") && text.contains("OpenAI") && text.contains("Reserve")
+    });
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_USAGE") {
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        wait_for(|| capture_view(&app_window, &app_window, std::path::Path::new(&path)).is_ok());
+    }
+    widget::<gtk::ToggleButton>(&root, "nav-0").set_active(true);
+    wait_for(|| !edit_text(&detail).contains("Reserve"));
     let records = widget::<gtk::ListBox>(&root, "records");
 
     wait_for(|| {

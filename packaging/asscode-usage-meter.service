@@ -1,0 +1,17 @@
+[Unit]
+Description=AssCode Usage Meter: plan limits and system readings for AssCode and the Usage Meter widget
+Documentation=https://github.com/TheAssFoundation/asscode
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Plan limits come from Anthropic's usage answer (Claude Code's
+# login, read at query time) and `codex app-server` (Codex's own login). A widget started first hands over to it.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /usr/share/plasma/plasmoids/local.usagemeter/contents/helper/usage_meter_helper.py --daemon --live-limits
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target
