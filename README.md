@@ -45,6 +45,18 @@ gh attestation verify "$asset" --bundle "sha256:$(sha256sum "$asset" | cut -d' '
   --source-ref refs/tags/v1.0.2
 ```
 
+### Verifying releases
+
+From the first signed release on, every release tag `vX.Y.Z` is signed with the TheAssFoundation release key:
+
+- Fingerprint: `<FULL_FINGERPRINT>`
+- Public key: [`KEYS.asc`](KEYS.asc), also at `https://github.com/TheAssFoundation.gpg` and on `keys.openpgp.org`.
+
+Compare the fingerprint from two of those places, then `gpg --import KEYS.asc` and `git verify-tag vX.Y.Z`. The AUR
+package builds from the signed tag and makepkg refuses it unless the signature is by that key (`validpgpkeys`), and
+the release workflow refuses to publish a tag that is not signed by it. Earlier releases are covered by the checksum
+and provenance checks above only.
+
 Then, once per user and after every update: `asscode qualify --tools-only` (checks the tools against this build), sign
 in to the CLIs you use (`claude`, `codex`) and run `asscode qualify`.
 

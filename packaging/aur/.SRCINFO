@@ -7,6 +7,7 @@ pkgbase = asscode
 	arch = x86_64
 	license = GPL-3.0-or-later
 	makedepends = cargo
+	makedepends = git
 	depends = gtk4
 	depends = glib2
 	depends = graphene
@@ -21,7 +22,8 @@ pkgbase = asscode
 	optdepends = ollama: local models
 	optdepends = python: web search for models (SearXNG, installed per user)
 	options = !lto
-	source = asscode-1.0.3.tar.gz::https://github.com/TheAssFoundation/asscode/archive/refs/tags/v1.0.3.tar.gz
-	sha256sums = 85df45fe8d72ad14fd7a53403be379e67b7dada9122780cd540284340ba8b054
+	source = asscode::git+https://github.com/TheAssFoundation/asscode.git#tag=v1.0.3?signed
+	validpgpkeys = <FULL_FINGERPRINT>
+	sha256sums = SKIP
 
 pkgname = asscode
