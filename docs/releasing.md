@@ -26,8 +26,7 @@ git push origin vX.Y.Z
 
 ## AUR PKGBUILD
 
-The AUR `PKGBUILD` is kept on the AUR, not in this repository. Switch its
-source from the GitHub archive to the signed tag:
+`packaging/aur/PKGBUILD` builds from the signed tag:
 
 ```sh
 makedepends+=('git')
