@@ -1026,8 +1026,8 @@ def read_limits(now):
     if tools:
         return {"ok": True, "tools": tools}
     return {"ok": False, "tools": [],
-            "why": "No tool is reporting plan limits. Claude Code reports them only to a status-line command "
-                   "(see claude_statusline.py in this widget's helper folder); OpenCode and Codex store none locally."}
+            "why": "Plan limits are not queried by this helper (it runs without --live-limits). AssCode's "
+                   "asscode-usage-meter service, or live plan limits switched on in the widget's settings, queries them."}
 
 
 def _bucket():

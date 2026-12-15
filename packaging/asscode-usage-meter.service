@@ -7,9 +7,10 @@ After=graphical-session.target
 Type=simple
 # Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Plan limits come from Anthropic's usage answer (Claude Code's
 # login, read at query time) and `codex app-server` (Codex's own login). A widget started first hands over to it.
+# The packaged widget's helper is used when installed, otherwise a copy installed in the home folder.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 /usr/share/plasma/plasmoids/local.usagemeter/contents/helper/usage_meter_helper.py --daemon --live-limits
-Restart=on-failure
+ExecStart=/bin/sh -c 'h=/usr/share/plasma/plasmoids/local.usagemeter; [ -d "$$h" ] || h="$$HOME/.local/share/plasma/plasmoids/local.usagemeter"; exec /usr/bin/python3 "$$h/contents/helper/usage_meter_helper.py" --daemon --live-limits'
+Restart=always
 RestartSec=10
 Nice=5
 

@@ -228,6 +228,23 @@ fn target(workspace: &Path, relative: &str) -> Result<PathBuf> {
     Ok(parent.join(full.file_name().context("bad path")?))
 }
 
+/// The file's folder no longer exists, and the nearest folder above it that does is inside the workspace.
+fn folder_gone_inside(workspace: &Path, relative: &str) -> bool {
+    let relative = Path::new(relative);
+    if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let mut folder = workspace.join(relative);
+    while folder.pop() {
+        match fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => return folder.canonicalize().is_ok_and(|real| real.starts_with(workspace)),
+            Ok(_) => return false,
+            Err(_) => continue,
+        }
+    }
+    false
+}
+
 fn current_sha(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -253,10 +270,16 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
     let mut expected: std::collections::HashMap<String, Option<String>> = Default::default();
     for change in &pending {
         let checkpoint = &change.checkpoint;
-        let path = target(&workspace, &checkpoint.path).with_context(|| format!("cannot undo {}", checkpoint.path))?;
-        let now = match expected.get(&checkpoint.path) {
-            Some(state) => state.clone(),
-            None => current_sha(&path).with_context(|| format!("cannot undo {}", checkpoint.path))?,
+        // A file whose folder was deleted with it (bash `rm -r`) is simply absent; its folder is recreated below.
+        let path = match target(&workspace, &checkpoint.path) {
+            Ok(path) => Some(path),
+            Err(_) if folder_gone_inside(&workspace, &checkpoint.path) => None,
+            Err(error) => return Err(error.context(format!("cannot undo {}", checkpoint.path))),
+        };
+        let now = match (expected.get(&checkpoint.path), &path) {
+            (Some(state), _) => state.clone(),
+            (None, Some(path)) => current_sha(path).with_context(|| format!("cannot undo {}", checkpoint.path))?,
+            (None, None) => None,
         };
         let wanted = (!checkpoint.deleted).then(|| checkpoint.after_sha.clone());
         if now != wanted {

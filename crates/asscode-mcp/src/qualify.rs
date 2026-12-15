@@ -1469,19 +1469,30 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         text(&result),
     );
     let undone = crate::changes::undo_all(&undo, ws);
+    // Each expectation separately, so a failure names what was not restored.
+    let read = |path: &str| fs::read_to_string(ws.join(path)).unwrap_or_else(|error| format!("<{error}>"));
+    let mut wrong = Vec::new();
+    for (path, want) in [
+        ("hello.txt", "hello world\n"),
+        ("sub/inner.txt", "inner\n"),
+        ("nested/keep.txt", "nested source\n"),
+        ("gone/deeper/x.txt", "gone file\n"),
+    ] {
+        let got = read(path);
+        if got != want {
+            wrong.push(format!("{path}: {got:?}, expected {want:?}"));
+        }
+    }
+    for path in ["bash-new.txt", "kept.txt", "made", "bashdir"] {
+        if ws.join(path).exists() {
+            wrong.push(format!("{path} still exists"));
+        }
+    }
     suite.check(
         "bash",
         "every bash change can be undone (edits, new files, deletions)",
-        undone.is_ok()
-            && fs::read_to_string(ws.join("hello.txt"))? == "hello world\n"
-            && fs::read_to_string(ws.join("sub/inner.txt")).unwrap_or_default() == "inner\n"
-            && !ws.join("bash-new.txt").exists()
-            && !ws.join("kept.txt").exists()
-            && !ws.join("made").exists()
-            && !ws.join("bashdir").exists()
-            && fs::read_to_string(ws.join("nested/keep.txt")).unwrap_or_default() == "nested source\n"
-            && fs::read_to_string(ws.join("gone/deeper/x.txt")).unwrap_or_default() == "gone file\n",
-        format!("{undone:?}"),
+        undone.is_ok() && wrong.is_empty(),
+        format!("{undone:?} {}", wrong.join("; ")),
     );
 
     // run_command

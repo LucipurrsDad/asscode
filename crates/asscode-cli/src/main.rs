@@ -319,6 +319,13 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
                             format!("{} · failed: {}", report.version, failed.join(", "))
                         },
                     ),
+                    Err(error) if format!("{error:#}").contains("plan admission refused") => progress::skip(
+                        &row,
+                        "not checked: no plan-limit reading (the Usage Meter is not querying plan limits; nothing was sent)",
+                    ),
+                    Err(error) if optional_miss(error) => {
+                        progress::skip(&row, &format!("skipped, optional: {error:#}"))
+                    }
                     Err(error) => progress::finish(&row, false, &format!("{error:#}")),
                 }
             }
@@ -354,14 +361,49 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
     summary["failed_cases"] = json!(failed);
     summary["record"] = json!(asscode_mcp::qualify::record_path());
     if pretty {
-        let clis_ok = summary["clis"].as_object().is_none_or(|clis| clis.values().all(|cli| cli["passed"] == true));
+        // Every provider is optional: a CLI that is missing, signed out or failing is simply not used.
+        let mut usable = Vec::new();
+        let mut unused = Vec::new();
+        for (id, cli) in summary["clis"].as_object().into_iter().flatten() {
+            let name = if id == "claude" { "Claude CLI" } else { "OpenAI CLI" };
+            if cli["passed"] == true {
+                usable.push(name.to_string());
+            } else if let Some(error) = cli["error"].as_str() {
+                let error = if error.contains("plan admission refused") {
+                    "not checked: no plan-limit reading, so nothing was sent (start asscode-usage-meter.service)"
+                } else {
+                    error
+                };
+                unused.push(format!("{name}: {error}"));
+            } else {
+                unused.push(format!("{name}: did not pass its check, so it is not used until a version passes"));
+            }
+        }
         println!();
-        if failed.is_empty() && clis_ok {
-            println!(" {} AssCode is ready to use.", progress::good("Qualified."));
+        if failed.is_empty() {
+            let with = if usable.is_empty() {
+                "with local models only; no cloud CLI passed here (why below)".to_string()
+            } else {
+                format!("with {}", usable.join(" and "))
+            };
+            println!(" {} AssCode is ready to use {with}.", progress::good("Qualified."));
+            for line in &unused {
+                println!("   {} {}", progress::dim("–"), progress::dim(line));
+            }
         } else {
-            println!(" {} Tools or CLIs that failed stay off until they pass:", progress::bad("Not qualified."));
-            for case in &failed {
-                println!("   {} {case}", progress::bad("✗"));
+            println!(" {} These tools failed and stay off until they pass:", progress::bad("Not qualified."));
+            let cases = record
+                .tools
+                .iter()
+                .flat_map(|(tool, report)| report.cases.iter().map(move |case| (tool.as_str(), case)))
+                .chain(record.protocol.cases.iter().map(|case| ("protocol", case)))
+                .filter(|(_, case)| !case.passed);
+            for (tool, case) in cases {
+                println!("   {} {tool}: {}", progress::bad("✗"), case.name);
+                let detail: String = case.detail.chars().take(400).collect();
+                if !detail.trim().is_empty() {
+                    println!("     {}", progress::dim(detail.trim()));
+                }
             }
         }
         if let Some(path) = asscode_mcp::qualify::record_path() {
@@ -370,6 +412,14 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
         std::process::exit(if failed.is_empty() { 0 } else { 1 });
     }
     print_and_exit(&summary, if failed.is_empty() { 0 } else { 1 })
+}
+
+/// A CLI check that could not run because the CLI is not set up: an optional provider, not a failure.
+fn optional_miss(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    ["not installed", "not signed in", "not logged in", "log in", "login", "sign in"]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 fn sandbox(profile: &Profile, command: &policy::profile::ApprovedCommand) -> Result<()> {

@@ -535,6 +535,31 @@ pub fn cli_version(provider: Provider) -> Result<String> {
     Ok(process::run_captured(&exe, &["--version"], Duration::from_secs(15))?.trim().to_owned())
 }
 
+/// Run `asscode qualify` for this build and the installed CLIs, once at a time across jobs (a lock next to the
+/// record); a job that waited for another job's run uses its result. Errors leave the record as it was.
+fn qualify_now() {
+    let Some(exe) = asscode_exe() else { return };
+    let Some(record) = asscode_mcp::qualify::record_path() else { return };
+    let _ = record.parent().map(fs::create_dir_all);
+    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(record.with_extension("lock"));
+    let Ok(lock) = lock else { return };
+    if lock.lock().is_err() {
+        return;
+    }
+    let before = fs::metadata(&record).and_then(|meta| meta.modified()).ok();
+    let started = std::time::SystemTime::now();
+    // Another job may have finished a run while this one waited for the lock.
+    if before.is_some_and(|time| started.duration_since(time).is_ok_and(|age| age < Duration::from_secs(60))) {
+        return;
+    }
+    let _ = std::process::Command::new(exe)
+        .args(["qualify", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// This CLI version must have passed AssCode's built-in-tools check (`asscode qualify`).
 fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<(), Stop> {
     let version = cli_version(provider).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
@@ -579,7 +604,15 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
     let config = Config::load().map_err(Stop::Failed)?;
     let model = job.model.as_deref().filter(|model| !model.is_empty() && *model != "default");
     if job.provider != Provider::Ollama {
-        cli_qualified(job.provider, job.tools.is_some())?;
+        match cli_qualified(job.provider, job.tools.is_some()) {
+            // A CLI that updated itself, or a new AssCode build: check it now instead of refusing (one small request
+            // on each plan), then decide again on the new record.
+            Err(Stop::Blocked(reason)) if reason.contains("has not been checked yet") => {
+                qualify_now();
+                cli_qualified(job.provider, job.tools.is_some())?;
+            }
+            other => other?,
+        }
     }
     if let Err(reason) = admission::admit(&config, job.provider, model) {
         return Err(Stop::Blocked(format!("{reason:#}")));

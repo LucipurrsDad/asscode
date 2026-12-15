@@ -83,6 +83,14 @@ pub fn finish(label: &str, passed: bool, status: &str) {
     let _ = out.flush();
 }
 
+/// End the current row for an optional step that did not apply (a CLI that is not installed or signed in).
+pub fn skip(label: &str, status: &str) {
+    let clear = if live() { "\r\x1b[2K" } else { "" };
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{clear} {}  {} {}  {}", dim("–"), fit(label), dim(&bar(0.0)), dim(status));
+    let _ = out.flush();
+}
+
 /// A row for a step of unknown length: a block bounces inside the bar until `stop`.
 pub struct Busy {
     stop: Arc<AtomicBool>,
