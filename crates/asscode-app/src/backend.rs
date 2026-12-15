@@ -1,3 +1,4 @@
+mod automatic;
 use anyhow::{Context, Result, bail, ensure};
 use asscode_core::{
     queue::{Priority, Queue, Step, Task, TaskKind, TaskSpec},
@@ -72,6 +73,8 @@ pub enum Action {
     },
     /// Add a handoff root chosen in a folder dialog (remembered) and import it.
     Import(String),
+    /// Some(provider, model, displayed folder) enables automatic pickup for this desktop session.
+    AutoHandoffs(Option<(String, String, PathBuf)>),
     Capture {
         key: String,
         path: String,
@@ -174,6 +177,9 @@ pub struct View {
     pub checkpoints: Vec<(String, String)>,
     /// Ledger key of the selected brief when it is registered (conversations are saved under it).
     pub handoff_key: String,
+    pub shown_folder: PathBuf,
+    pub auto_on: bool,
+    pub auto_status: String,
     /// Text and name of the selected brief file, also while one of its conversations is shown.
     pub brief_text: String,
     pub brief_name: String,
@@ -206,6 +212,8 @@ pub struct Backend {
     transcript: Option<(String, String)>,
     policy: Option<(String, String)>,
     settings: Settings,
+    automatic: Option<automatic::Assignment>,
+    auto_status: String,
     pub providers: Vec<asscode_providers::Status>,
     /// Off only for tests that queue real jobs (ASSCODE_DESKTOP_NO_AUTOSTART), read once when the window opens.
     pub(crate) autostart_enabled: bool,
@@ -233,6 +241,8 @@ impl Backend {
             policy: None,
             settings,
             providers: Vec::new(),
+            automatic: None,
+            auto_status: String::new(),
             autostart_enabled: std::env::var_os("ASSCODE_DESKTOP_NO_AUTOSTART").is_none(),
         };
         if backend.settings.handoff_roots.is_empty()
@@ -396,7 +406,9 @@ impl Backend {
                 Ok("Graceful shutdown requested.".into())
             }
             Action::Local { title, prompt, provider, model, priority, brief, use_tools, repository, reviewer } => {
-                let handoff = brief.as_deref().and_then(|path| self.registered(Path::new(path))).map(|(key, ..)| key);
+                let handoff = brief.as_deref().map(|path| {
+                    self.registered(Path::new(path)).map(|(key, ..)| key).unwrap_or_else(|| format!("file:{path}"))
+                });
                 let policy = if use_tools {
                     let path = self
                         .settings
@@ -407,7 +419,7 @@ impl Backend {
                 } else {
                     None
                 };
-                self.local(title, prompt, provider, model, priority, repository, reviewer, handoff, policy)
+                self.local(title, prompt, provider, model, priority, repository, reviewer, handoff, policy, false)
             }
             Action::Undo { key } => {
                 ensure!(
@@ -509,6 +521,7 @@ impl Backend {
                 Approvals::open(&self.store, true)?.decide(key.parse()?, allow, &reason)?;
                 Ok(if allow { "One-use approval recorded." } else { "Request denied." }.into())
             }
+            Action::AutoHandoffs(choice) => self.toggle_auto(choice),
             Action::Import(folder) => {
                 let folder = Path::new(&folder).canonicalize().context("cannot open that folder")?;
                 ensure!(folder.is_dir(), "choose a folder");
@@ -577,6 +590,7 @@ impl Backend {
         reviewer: Option<asscode_providers::Provider>,
         handoff_key: Option<String>,
         policy: Option<PathBuf>,
+        automatic: bool,
     ) -> Result<String> {
         ensure!(!title.trim().is_empty() && title.len() <= 512, "enter a job title (up to 512 bytes)");
         ensure!(!prompt.trim().is_empty() && prompt.len() <= 64 * 1024, "enter a job prompt (up to 64 KiB)");
@@ -596,12 +610,13 @@ impl Backend {
         };
         let folder = self.store.join("desktop-inputs");
         asscode_store::storage::private_dir(&folder, true)?;
+        let prefix = if automatic { asscode_core::queue::AUTO_HANDOFF } else { "desktop-" };
         let key =
-            format!("desktop-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+            format!("{prefix}{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
         let prompt_file = folder.join(format!("{key}.txt"));
         let result = (|| {
             private_file(&prompt_file, prompt.as_bytes())?;
-            self.enqueue(TaskSpec {
+            let spec = TaskSpec {
                 key,
                 title: title.trim().to_owned(),
                 priority,
@@ -619,7 +634,14 @@ impl Backend {
                 }],
                 kind: TaskKind::General,
                 gameplay: None,
-            })
+            };
+            if automatic {
+                let key = spec.key.clone();
+                ensure!(Queue::open(&self.store, true)?.add(spec)?, "Already assigned");
+                Ok(key)
+            } else {
+                self.enqueue(spec)
+            }
         })();
         if result.is_err() {
             // These names were generated for this submission, outside model workspaces.
@@ -799,17 +821,9 @@ impl Backend {
                 && attempt.join("branch.diff").exists()
                 && !attempt.join("decision").exists()
                 && matches!(state, "waiting_review" | "failed" | "blocked" | "paused");
-            if view.can_review
-                && (attempt.join("undo-after-review").exists()
-                    || !fs::read(attempt.join("contract.json"))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .is_some_and(|v| v["passing_check"] == true))
-            {
-                view.detail.insert_str(
-                    0,
-                    "⚠ Done without a verified passing check. Inspect the evidence before approval.\n\n",
-                );
+            if view.can_review {
+                let summary = asscode_core::checks::review_message(&attempt);
+                view.detail.insert_str(0, &format!("{summary}\n\n"));
             }
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
                 let prefix = if state == "paused" { "" } else { "Stopped: " };
@@ -925,18 +939,16 @@ the brief itself, or request a revision.\n\n",
     }
 
     fn handoff_view(&self, view: &mut View) -> Result<()> {
-        let folder = self
-            .settings
-            .handoff_folder
-            .clone()
-            .or_else(|| self.settings.handoff_roots.first().cloned())
-            .map(PathBuf::from);
+        view.auto_on = self.automatic.is_some();
+        view.auto_status = self.auto_status.clone();
+        let folder = self.displayed_folder();
         let Some(folder) = folder.filter(|folder| folder.is_dir()) else {
             view.title = "Handoffs".into();
             view.detail =
                 "Choose a folder with “Choose folder…”. Its brief files are listed here; it is remembered.".into();
             return Ok(());
         };
+        view.shown_folder = folder.clone();
         view.subtitle = folder.display().to_string();
         if let Some(parent) = folder.parent() {
             view.rows.push(Row {
@@ -1069,6 +1081,20 @@ fn default_handoff_root() -> Option<String> {
 
 fn glib_documents() -> Option<PathBuf> {
     gtk::glib::user_special_dir(gtk::glib::UserDirectory::Documents)
+}
+
+/// The prompt for a queued brief: do the work it describes (the default), or only plan it.
+pub(crate) fn brief_prompt(text: &str, plan_only: bool) -> String {
+    let instruction = if plan_only {
+        "Read the handoff brief below and write a concrete plan for doing it: the steps in order, the files and systems \
+         involved, risks and open questions, and how each part will be verified. This is planning only: do not change \
+         anything and do not claim anything has been done."
+    } else {
+        "Do the work in the handoff brief below, using your tools: make the changes, run the checks it asks for and \
+         show their results. When you finish, say plainly what is done, what you verified and how, and what is not \
+         done or still needs the owner (for example a step that needs an action only the owner can take)."
+    };
+    format!("{instruction}\n\n---\n\n{text}")
 }
 
 fn task_status(task: &Task) -> String {
@@ -1387,12 +1413,21 @@ mod tests {
         let view = backend.view().unwrap();
         assert!(view.detail.contains("Advisory note from reviewer") && view.can_review);
         assert!(view.detail.contains("without a verified passing check") && view.detail.contains("Build"));
+        let receipt =
+            json!({"status":"done", "passing_check":true, "check_detail":"cargo test exited successfully (0)."});
+        fs::write(attempt.join("contract.json"), receipt.to_string()).unwrap();
+        let checked = backend.view().unwrap();
+        assert!(checked.detail.starts_with("✓ cargo test") && checked.can_review);
+        let evidence = || fs::read_to_string(asscode_core::evidence::task_page(&store, &key).unwrap()).unwrap();
+        assert!(evidence().contains("✓ cargo test exited successfully (0)."));
         // Undo puts both back; a second undo has nothing left.
         let message = backend.apply(Action::Undo { key: key.clone() }).unwrap();
         assert!(message.contains("1 file(s) restored") && message.contains("1 created file(s) removed"), "{message}");
         assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "original line\n");
         assert!(!ws.join("new.txt").exists());
         assert_eq!(backend.view().unwrap().undoable, 0);
+        assert!(backend.view().unwrap().detail.contains("Undo changed the files"));
+        assert!(evidence().contains("Undo changed the files"));
         assert!(backend.apply(Action::Undo { key }).is_err());
     }
 

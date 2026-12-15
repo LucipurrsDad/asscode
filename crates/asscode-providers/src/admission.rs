@@ -92,6 +92,46 @@ pub fn admit_quietly(provider: Provider) -> Result<()> {
     admit_reading(&state, now, config.min_remaining_percent, provider, None)
 }
 
+/// Automatic work always requires live included allowance, even when manual jobs can run without the meter.
+pub fn auto_handoff(provider: Provider, model: Option<&str>) -> Result<f64> {
+    let state = read_state().context("Waiting for the Usage Meter")?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs_f64();
+    auto_reading(&state, now, Config::load()?.min_remaining_percent, provider, model)
+}
+
+fn auto_reading(state: &Value, now: f64, reserve: f64, provider: Provider, model: Option<&str>) -> Result<f64> {
+    ensure!(publishing_limits(state), "Waiting for live plan limits");
+    let key = match provider {
+        Provider::Claude => "claude",
+        Provider::OpenAi => "codex",
+        Provider::Ollama => bail!("Choose a provider with a weekly plan limit"),
+    };
+    admit_reading(state, now, reserve, provider, model)?;
+    let model = model.unwrap_or("default").to_ascii_lowercase();
+    let mut base = false;
+    let mut left = 100.0_f64;
+    for entry in state["ai"]["limits"]["tools"].as_array().context("No live limits")? {
+        let id = entry["key"].as_str().unwrap_or_default();
+        if id != key
+            && !(provider == Provider::Claude && id.strip_prefix("claude_").is_some_and(|name| model.contains(name)))
+        {
+            continue;
+        }
+        check(entry, id, now, reserve)?;
+        ensure!(entry["reached"].is_null(), "A plan limit has been reached");
+        for window in entry["windows"].as_array().context("Missing windows")? {
+            ensure!(!window["resets_at"].as_f64().is_some_and(|t| t <= now), "Waiting for a reading after reset");
+            if window["key"] == "seven_day" || window["label"] == "Week" {
+                base |= id == key;
+                left = left.min(window["remaining"].as_f64().context("Missing weekly allowance")?);
+            }
+        }
+    }
+    ensure!(base, "Waiting for a weekly allowance reading");
+    ensure!(left > 50.0, "Weekly allowance is {left:.1}% left. Waiting for more than 50%.");
+    Ok(left)
+}
+
 /// The admission verdict for one Usage Meter reading.
 fn admit_reading(
     state: &Value,
@@ -310,6 +350,36 @@ fn changing_window_stops_at_reserve() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn automatic_work_requires_fresh_weekly_headroom_and_normal_admission() {
+        let mut state = json!({"live_limits":true,"ai":{"limits":{"tools":[
+            {"key":"claude","credits_enabled":false,"updated":9999,"windows":[{"label":"Week","remaining":50.1},{"label":"5 h","remaining":6}]},
+            {"key":"claude_fable","updated":9999,"windows":[{"key":"seven_day","remaining":49}]},
+            {"key":"codex","updated":9999,"windows":[{"key":"seven_day","remaining":89}]}
+        ]}}});
+        let allowed = |s: &Value| auto_reading(s, 10000., 5., Provider::Claude, None);
+        assert_eq!(allowed(&state).unwrap(), 50.1);
+        assert_eq!(auto_reading(&state, 10000., 5., Provider::OpenAi, None).unwrap(), 89.);
+        assert!(auto_reading(&state, 10000., 5., Provider::Claude, Some("fable")).is_err());
+        assert!(auto_reading(&state, 10000., 5., Provider::Ollama, None).is_err());
+        for (field, value) in [("stale", json!(true)), ("credits_enabled", json!(true)), ("updated", json!(1))] {
+            let mut other = state.clone();
+            other["ai"]["limits"]["tools"][0][field] = value;
+            assert!(allowed(&other).is_err());
+        }
+        let windows = |a, b| json!([{"label":"Week","remaining":a},{"label":"5 h","remaining":b}]);
+        for bad in [
+            windows(50, 90),
+            windows(49, 90),
+            windows(90, 4),
+            json!([{"label":"5 h","remaining":99}]),
+            json!([{"label":"Week","remaining":80,"resets_at":9000}]),
+        ] {
+            state["ai"]["limits"]["tools"][0]["windows"] = bad;
+            assert!(allowed(&state).is_err());
+        }
+    }
 
     fn entry(updated: f64, remaining: f64) -> Value {
         json!({"key":"claude","updated":updated,"credits_enabled":false,"windows":[{"label":"5 h","remaining":remaining}]})

@@ -1,55 +1,40 @@
-# Releasing signed versions
+# Releasing AssCode
 
-Every release of AssCode is a git tag `vX.Y.Z` signed with the release key.
-The AUR package `asscode` builds from that tag and checks the signature, so an
-unsigned or wrongly signed tag fails the build.
+The AUR recipe pins a reviewed GitHub commit and the SHA-256 of its downloaded tarball. GitHub binary releases use separate SHA-256 files and GitHub Actions keyless provenance. Neither workflow requires a personal OpenPGP signing key. Publishing to AUR still requires the maintainer's AUR account and SSH authentication. Source verification works without that login.
 
-The release key belongs to the maintainer. Agents and scripts never create,
-read, copy or use the private key or its passphrase; they only use the public
-fingerprint.
+A checksum detects an unexpected change to the downloaded bytes. It does not identify the author or protect against someone replacing both the recipe and the checksum. Review changes to the repository, recipe and release workflow. Protect the release branch, tags and publishing accounts.
 
-## Release key
+## AUR source preflight
 
-- Fingerprint: `<FULL_FINGERPRINT>`
-- Public key: `KEYS.asc` at the top of this repository, on GitHub
-  (`https://github.com/TheAssFoundation.gpg`) and on `keys.openpgp.org`.
+From the repository root run `scripts/aur-publish.sh --check`. It checks `.SRCINFO`, the full commit and download URL, the SHA-256 pin, makepkg verification and the version inside the archive. It exits before the AUR authentication or upload steps.
 
-## Cutting a release (maintainer)
+To select a new source revision, start with an already pushed, reviewed commit. Keep the subsequent packaging change separate. A commit cannot contain the hash of its own archive.
 
-```sh
-git config user.signingkey <FULL_FINGERPRINT>
-git config tag.gpgSign true
-git tag -s vX.Y.Z -m "AssCode X.Y.Z"
-git verify-tag vX.Y.Z
-git push origin vX.Y.Z
+```bash
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+archive="asscode-$revision.tar.gz"
+curl --fail --location --output "$archive" "https://codeload.github.com/TheAssFoundation/asscode/tar.gz/$revision"
+sha256sum "$archive"
 ```
 
-## AUR PKGBUILD
+Compare the extracted contents with `git archive` of the reviewed commit in separate temporary directories. GitHub can regenerate compressed archives. Investigate mismatches before changing a pin. Update `_commit`, `sha256sums`, `pkgver` and `pkgrel` in `packaging/aur/PKGBUILD`. Increase `pkgrel` for another published build of the same version. Regenerate metadata and test the package in a clean Arch environment.
 
-`packaging/aur/PKGBUILD` builds from the signed tag:
-
-```sh
-makedepends+=('git')
-source=("$pkgname::git+$url.git#tag=v$pkgver?signed")
-sha256sums=('SKIP')
-validpgpkeys=('<FULL_FINGERPRINT>')
+```bash
+(cd packaging/aur && makepkg --printsrcinfo > .SRCINFO)
+scripts/aur-publish.sh --check
+(cd packaging/aur && makepkg --cleanbuild --check)
 ```
 
-`?signed` makes makepkg run `git verify-tag` and reject a tag that is not signed
-by a key in `validpgpkeys`. The checksum is `SKIP` because the source is a git
-checkout; the signature on the tag (which pins the commit) replaces it.
+Keep package tests enabled. The mock Ollama test needs permission to bind an ephemeral loopback port. Test installation, upgrade, qualification, desktop launch, the user service, widget and removal on a disposable system. After owner acceptance only, `scripts/aur-publish.sh` with **no arguments** publishes to AUR. It repeats source verification. It does not run the package or install tests for you.
 
-The in-repo `packaging/aur/PKGBUILD` already has these lines; `scripts/aur-publish.sh` runs `makepkg --verifysource` and refuses to publish if the signature check fails.
+## Optional Vulkan cross-check
 
-## Checks before publishing
+Run `scripts/aur-publish.sh --check-gpu` on a Linux x86_64 machine with a hardware Vulkan compute device, Python 3.10+, `g++`, Vulkan headers and loader, `glslc` and `spirv-val`. It performs the standard source checks first. It compiles the local helper and shader in a temporary directory, then compares the Vulkan SHA-256 result for each regular file, the complete compressed archive and boundary vectors with Python's `hashlib.sha256`. A missing GPU, unsupported input, short result or mismatch fails the optional command. It never publishes.
 
-```sh
-gpg --import KEYS.asc
-makepkg --verifysource -f          # must pass
-GNUPGHOME="$(mktemp -d)" makepkg --verifysource -f   # must FAIL: key not known
-makepkg --printsrcinfo > .SRCINFO
-```
+One invocation processes one message. SHA-256 chains blocks within each message, so large individual files limit parallelism. The optional verifier caps messages at 2 MiB minus 9 bytes, total uncompressed file data at 48 MiB and the batch at 8192 entries including test vectors and the archive. It reads regular files directly from the verified archive in memory. Users installing AssCode need none of the GPU tooling.
 
-Also try a throwaway unsigned tag in a fork or local mirror and confirm
-`makepkg --verifysource` refuses it.
+## GitHub releases
 
+Pushing `vX.Y.Z` triggers publication. Use an ordinary version tag on the reviewed release commit containing the updated workflow. The workflow checks the Cargo version, builds the binary tarball, verifies the generated SHA-256 file and requests a keyless GitHub Actions attestation before publishing. Ensure the release notes exist first. No tag is required for AUR source verification.
+
+After downloading the binary tarball and matching checksum, run `sha256sum --check --strict asscode-*.tar.gz.sha256` and `gh attestation verify asscode-*.tar.gz --repo TheAssFoundation/asscode` before installation. The README covers older releases from before the account rename.

@@ -364,7 +364,8 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
     let queue = Queue::open(store, false)?;
     let task = queue.list(true)?.into_iter().find(|task| task.key == key).context("no such job")?;
     let spec = queue.spec(key).ok();
-    let attempts: Vec<Run> = asscode_mcp::changes::task_attempts(store, key).iter().map(|dir| read_run(dir)).collect();
+    let dirs = asscode_mcp::changes::task_attempts(store, key);
+    let attempts: Vec<Run> = dirs.iter().map(|dir| read_run(dir)).collect();
     let runs: Vec<&Run> = attempts.iter().collect();
     let last = attempts.iter().rev().find_map(|run| run.result.clone());
     let (provider, chosen, used, tools_on) = match &last {
@@ -404,6 +405,12 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
         ("Tool calls", runs.iter().map(|run| run.calls.len()).sum::<usize>().to_string()),
         ("Last update", date(task.updated_at)),
     ]);
+    if task.state == "waiting_review"
+        && let Some(dir) = dirs.last()
+    {
+        let message = crate::checks::review_message(dir);
+        let _ = write!(body, "<section class=\"card\"><h2>Verification</h2><p>{}</p></section>", escape(&message));
+    }
     let notes = caveats(&runs, tools_on);
     let _ = write!(
         body,

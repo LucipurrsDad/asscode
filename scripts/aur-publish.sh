@@ -1,31 +1,48 @@
 #!/usr/bin/env bash
-# Publish packaging/aur to the AUR package "asscode" (first upload creates it).
-# Needs: an AUR account with the public key of ~/.ssh/aur (or $AUR_KEY) added (My Account -> SSH Public Key), makepkg,
-# the release key's public part in your keyring (gpg --import KEYS.asc), and the signed release tag v<pkgver> pushed.
-# The PKGBUILD builds from that tag and makepkg checks its signature (validpgpkeys); this script refuses to publish
-# unless that check passes here first.
-# Usage: scripts/aur-publish.sh
+# With --check, verify without loading AUR credentials or uploading. With no arguments, publish.
 set -euo pipefail
+case "$*" in
+    ''|--check|--check-gpu) ;;
+    *) echo 'usage: aur-publish.sh [--check|--check-gpu]' >&2; exit 2 ;;
+esac
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/source" "$work/build" "$work/recipe"
+cp "$repo_root"/packaging/aur/{PKGBUILD,.SRCINFO,asscode.install} "$work/recipe/"
+cd "$work/recipe"
+makepkg --printsrcinfo > "$work/metadata"
+diff -u .SRCINFO "$work/metadata" || { echo 'Regenerate .SRCINFO before publishing.' >&2; exit 1; }
+field() { awk -v k="$1" '$1 == k { print $3 }' .SRCINFO; }
+version="$(field pkgver)"
+revision="$(field pkgrel)"
+sha="$(field sha256sums)"
+archive="$(field source)"
+commit="${archive##*/}"
+[[ "$commit" =~ ^[0-9a-f]{40}$ && "$sha" =~ ^[0-9a-f]{64}$ &&
+   "$archive" == "asscode-$commit.tar.gz::https://codeload.github.com/TheAssFoundation/asscode/tar.gz/$commit" ]] || {
+    echo 'Expected an immutable AssCode source revision and a SHA-256 digest.' >&2; exit 1;
+}
+SRCDEST="$work/source" BUILDDIR="$work/build" makepkg --verifysource -f
+file="$work/source/asscode-$commit.tar.gz"
+printf '%s  %s\n' "$sha" "$file" | sha256sum --strict --check
+source_version=$(tar -xOzf "$file" "asscode-$commit/Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')
+[[ -n "$version" && "$source_version" == "$version" ]] || {
+    echo "Archive version $source_version differs from recipe $version" >&2; exit 1;
+}
+if [[ ${1:-} == --check-gpu ]]; then
+    python3 "$repo_root/scripts/verify-gpu/check.py" "$file" "$sha"
+fi
+if (( $# )); then
+    echo "Verified AssCode $version-$revision source at $commit. No upload."
+    exit 0
+fi
+
+# AUR transport authentication is separate from archive integrity.
 key="${AUR_KEY:-$HOME/.ssh/aur}"
 [[ -f "$key" ]] || { echo "no AUR key at $key" >&2; exit 1; }
 export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
 
-cd "$repo_root/packaging/aur"
-version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-revision="$(sed -n 's/^pkgrel=//p' PKGBUILD)"
-fpr="$(sed -n "s/^validpgpkeys=('\([0-9A-F]\{40\}\)').*/\1/p" PKGBUILD)"
-[[ -n "$fpr" ]] || { echo "PKGBUILD has no release key fingerprint in validpgpkeys" >&2; exit 1; }
-grep -q "?signed\")" PKGBUILD || { echo "PKGBUILD source is not the signed tag" >&2; exit 1; }
-# Fetch the tag and check its signature exactly as an AUR user's makepkg will.
-check="$(mktemp -d)"
-trap 'rm -rf -- "$check"' EXIT
-SRCDEST="$check" BUILDDIR="$check" makepkg --verifysource -f \
-    || { echo "v$version is not signed by $fpr (or the key is not in your keyring); not published" >&2; exit 1; }
-makepkg --printsrcinfo > .SRCINFO
-
-work="$(mktemp -d)"
-trap 'rm -rf -- "$work" "$check"' EXIT
 git clone -q ssh://aur@aur.archlinux.org/asscode.git "$work/asscode"
 cp PKGBUILD .SRCINFO asscode.install "$work/asscode/"
 cd "$work/asscode"

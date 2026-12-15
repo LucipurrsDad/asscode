@@ -129,6 +129,16 @@ refused. The desktop task view shows every change as a coloured unified diff; **
 first: if any was changed after the model wrote it, nothing is undone and the file is named. `asscode changes STORE
 TASK` prints the diffs.
 
+## Reviewing check evidence
+
+**Done** means the model submitted its result. **Review** and the job evidence page separately report what the tool server observed. A successful command establishes its exit status. Inspect Tool calls to see which project, tests or files it covered. A compile or lint pass alone cannot establish runtime behavior. A registered command may have a different purpose.
+
+For jobs with tools, run a relevant project check after editing. Use a separate command where practical. For example, `cd projects/asscode && cargo test --locked -p asscode-core --lib` is recognized. Other examples include `python3 -m pytest -q`, `npm test`, `make test`, `ctest --output-on-failure` and `go test ./...`. `cargo check` and `cargo clippy` are labeled separately. An owner-registered command records its own exit status. Keep using the project's real checks even if their syntax needs manual review.
+
+Background checks need a matching start and first completed `bash_job` poll in the same attempt. Pending work, changes during a check, incomplete copy-back and Undo can leave the job unverified. Pipelines, arbitrary scripts, truncated lines, help and dry runs cannot supply a recognized Bash pass. Read-only calls such as `read_file` and unchanged `git status --short` preserve an earlier check. A status query alone cannot earn a pass.
+
+If verification is missing, inspect the reason, the diff and the actual output before deciding. A manual check outside AssCode is separate evidence. Approval remains the owner's decision. Earlier attempts retain their recorded outcome and cannot gain a pass from a later rule change.
+
 ## Qualification: nothing reaches production untested
 
 `asscode qualify` (the installer runs `--tools-only` automatically) writes

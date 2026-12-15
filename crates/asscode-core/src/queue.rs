@@ -160,6 +160,9 @@ pub struct Claim {
 
 pub struct Queue(Connection);
 
+/// Reserved desktop key prefix. The automatic gate follows these jobs through queue waits and restarts.
+pub const AUTO_HANDOFF: &str = "auto-handoff-";
+
 impl Queue {
     pub fn open(directory: &Path, write: bool) -> Result<Self> {
         let mut sql = asscode_store::storage::database(directory, "queue.sqlite3", write)?;
@@ -252,6 +255,17 @@ impl Queue {
         if let Some(existing) = existing {
             ensure!(existing == definition, "task key already exists with a different definition");
             return Ok(false);
+        }
+        // Serialize selection with every other writer, even when two windows observed the same open brief.
+        if spec.key.starts_with(AUTO_HANDOFF) {
+            let key = spec.handoff_key.as_deref().context("an automatic job requires a handoff")?;
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task WHERE handoff_key = ?1 OR
+                  (handoff_key IS NOT NULL AND state IN ('queued','starting','running')))",
+                [key],
+                |row| row.get(0),
+            )?;
+            ensure!(!busy, "A handoff is already queued or this brief was previously assigned");
         }
         tx.execute(
             "INSERT INTO task (key, title, priority, handoff_key, step_count, definition)
@@ -363,6 +377,9 @@ impl Queue {
              FROM task t JOIN step s ON s.task_key = t.key AND s.step_index = t.next_step
              WHERE t.state = 'queued'
                AND (s.kind != 'fixture' OR ?1)
+               AND (t.handoff_key IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM task active WHERE active.handoff_key IS NOT NULL
+                     AND active.state IN ('starting','running')))
                AND (s.kind NOT IN ('intern', 'local') OR NOT EXISTS (
                    SELECT 1 FROM task live JOIN step work
                      ON work.task_key = live.key AND work.step_index = live.next_step
@@ -671,6 +688,41 @@ mod finish_tests {
             })
             .unwrap();
         assert_eq!(queue.claim(true).unwrap().unwrap().key, key);
+    }
+
+    #[test]
+    fn handoffs_share_one_slot_and_automatic_assignment_is_unique() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join("store");
+        let mut queue = Queue::open(&store, true)?;
+        let mut other = Queue::open(&store, true)?;
+        let task = |key: &str, brief: Option<&str>| TaskSpec {
+            key: key.into(),
+            title: key.into(),
+            priority: Priority::Normal,
+            handoff_key: brief.map(str::to_owned),
+            resources: vec![],
+            after: vec![],
+            steps: vec![Step::Fixture { millis: 1, outcome: FixtureOutcome::Pass }],
+            kind: TaskKind::General,
+            gameplay: None,
+        };
+        queue.add(task("first", Some("A")))?;
+        assert!(other.add(task("auto-handoff-1", Some("B"))).is_err());
+        queue.add(task("second", Some("B")))?;
+        assert_eq!(queue.claim(true)?.unwrap().key, "first");
+        assert!(other.claim(true)?.is_none());
+        queue.started("first", 123)?;
+        assert!(other.claim(true)?.is_none());
+        other.add(task("independent", None))?;
+        assert_eq!(other.claim(true)?.unwrap().key, "independent");
+        queue.finish("first", Outcome::Complete, None)?;
+        assert_eq!(other.claim(true)?.unwrap().key, "second");
+        other.finish("second", Outcome::Idle, None)?;
+        assert!(queue.add(task("auto-handoff-2", Some("B"))).is_err());
+        queue.add(task("auto-handoff-3", Some("C")))?;
+        assert!(other.add(task("auto-handoff-4", Some("D"))).is_err());
+        Ok(())
     }
 
     #[test]

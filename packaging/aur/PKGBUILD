@@ -9,38 +9,37 @@ license=('GPL-3.0-or-later')
 # bubblewrap (the sandbox) and git (.git protection checks, job reviews) are run, not linked: namcap cannot see them.
 depends=('gtk4' 'glib2' 'graphene' 'wayland' 'sqlite' 'libgcc' 'glibc' 'bash' 'bubblewrap' 'git' 'hicolor-icon-theme'
          'python')
-makedepends=('cargo' 'git')
+makedepends=('cargo')
 optdepends=('ollama: local models'
             'plasma-workspace: the Usage Meter widget (local.usagemeter) for the panel or desktop')
 install=asscode.install
-# The signed release tag. makepkg checks the tag's signature against validpgpkeys and refuses
-# an unsigned or wrongly signed tag; the signed tag pins the commit, so no archive checksum.
-source=("$pkgname::git+$url.git#tag=v$pkgver?signed")
-sha256sums=('SKIP')
-validpgpkeys=('<FULL_FINGERPRINT>') # TheAssFoundation release key, see KEYS.asc
+# Pin the reviewed source independently of moving branches and release tags.
+_commit=6d0109522a801919a1defd601c5bd57033f9cc98
+source=("$pkgname-$_commit.tar.gz::https://codeload.github.com/TheAssFoundation/asscode/tar.gz/$_commit")
+sha256sums=('afbbee079f9999907080ef06f742e84de6921e0982cd9887276cfb867193b99e')
 options=('!lto')
 
 prepare() {
-    cd "$pkgname"
+    cd "$pkgname-$_commit"
     export RUSTUP_TOOLCHAIN=stable
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-    cd "$pkgname"
+    cd "$pkgname-$_commit"
     export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
     cargo build --frozen --release -p asscode-cli -p asscode-app
 }
 
 check() {
-    cd "$pkgname"
+    cd "$pkgname-$_commit"
     export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
     # The parts that need no sandbox, display or model: policy, store and provider logic.
     cargo test --frozen --release -p asscode-policy -p asscode-store -p asscode-providers
 }
 
 package() {
-    cd "$pkgname"
+    cd "$pkgname-$_commit"
     install -Dm755 target/release/asscode "$pkgdir/usr/bin/asscode"
     install -Dm755 target/release/asscode-desktop "$pkgdir/usr/bin/asscode-desktop"
     install -Dm644 crates/asscode-app/assets/asscode.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"

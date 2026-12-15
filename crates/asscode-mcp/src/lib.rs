@@ -821,7 +821,7 @@ impl AssCodeTools {
 
     /// Bring a finished command's changes back into the owner's folders through the write_file checks (each one an
     /// undoable checkpoint; files changed since `started` are left alone). Returns the report's change sections.
-    fn apply_plan(&self, plan: &SandboxPlan, started: SystemTime) -> String {
+    fn apply_plan(&self, plan: &SandboxPlan, started: SystemTime) -> (String, bool) {
         let ws = &plan.root;
         let folders = &plan.folders;
         // Changes per writable folder, as workspace-relative paths (the folder's place in front).
@@ -960,17 +960,18 @@ impl AssCodeTools {
                 odd.join(", ")
             ));
         }
-        text
+        // Do not derive this from command output. A rejected change also makes the tested tree uncertain.
+        (text, applied.is_empty() && skipped.is_empty() && odd.is_empty())
     }
 
     /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
     /// whether the command succeeded.
-    fn run_bash(&self, args: &BashArgs) -> std::result::Result<(String, bool), String> {
+    fn run_bash(&self, args: &BashArgs, audit: &mut Value) -> std::result::Result<(String, bool), String> {
         if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
             return Err("give a command line of at most 64 KiB".into());
         }
         if args.background {
-            return self.start_background(args).map(|text| (text, true));
+            return self.start_background(args, audit).map(|text| (text, true));
         }
         let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
         let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
@@ -988,7 +989,9 @@ impl AssCodeTools {
             output.stderr,
             if output.output_truncated { "\n[output truncated]" } else { "" }
         );
-        text.push_str(&self.apply_plan(&plan, started));
+        let (report, unchanged) = self.apply_plan(&plan, started);
+        audit["workspace_unchanged"] = json!(unchanged);
+        text.push_str(&report);
         if !plan.network && !success && needs_network(&output.stdout, &output.stderr) {
             // Ask the owner (the desktop shows the question) and wait a little for the answer.
             let store = &self.state.store;
@@ -1016,7 +1019,7 @@ impl AssCodeTools {
 
     /// Start a long command as a background job: its own overlay and a detached runner (`asscode _bash-job DIR`), so
     /// it outlives this tool server (a chat turn ends, the job goes on). bash_job checks on it and applies its changes.
-    fn start_background(&self, args: &BashArgs) -> std::result::Result<String, String> {
+    fn start_background(&self, args: &BashArgs, audit: &mut Value) -> std::result::Result<String, String> {
         let store = &self.state.store;
         let jobs = background::jobs_dir(store);
         fs::create_dir_all(&jobs).map_err(|error| error.to_string())?;
@@ -1043,6 +1046,7 @@ impl AssCodeTools {
         fs::write(dir.join("spec.json"), serde_json::to_vec_pretty(&spec).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
         background::launch(&dir).map_err(|error| format!("could not start the background job: {error}"))?;
+        audit["job_id"] = json!(id);
         Ok(format!(
             "started background job {id} (time limit {} min). It keeps running after this turn. Check it with bash_job \
              (id {id}): it shows the latest output while it runs, and once it has finished the first check applies its \
@@ -2133,9 +2137,9 @@ impl AssCodeTools {
         description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: an overlay of the workspace without protected paths, no home folder, read-only system, network only if the owner switched it on. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths, symlinks and links refused; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes."
     )]
     fn bash(&self, Parameters(args): Parameters<BashArgs>) -> Result<CallToolResult, McpError> {
-        let log =
-            json!({"command": args.command.chars().take(500).collect::<String>(), "timeout_secs": args.timeout_secs});
-        let outcome = self.run_bash(&args);
+        let mut log = json!({"command": args.command.chars().take(500).collect::<String>(),
+            "command_truncated": args.command.chars().nth(500).is_some(), "timeout_secs": args.timeout_secs});
+        let outcome = self.run_bash(&args, &mut log);
         match outcome {
             Ok((text, success)) => {
                 let first = text.lines().next().unwrap_or_default().to_owned();
@@ -2225,7 +2229,7 @@ impl AssCodeTools {
         description = "Check on a background job started with bash (background: true): whether it is still running, how long it has run and its latest output; wait_secs waits for it to finish (up to 600). Once it has finished, the first check brings its file changes back (each can be undone) and reports them like bash. action \"stop\" stops it."
     )]
     fn bash_job(&self, Parameters(args): Parameters<JobArgs>) -> Result<CallToolResult, McpError> {
-        let log = json!({"id": args.id, "action": args.action, "wait_secs": args.wait_secs});
+        let mut log = json!({"id": args.id, "action": args.action, "wait_secs": args.wait_secs});
         let result = (|| -> std::result::Result<String, String> {
             if !background::valid_id(&args.id) {
                 return Err("no such background job".into());
@@ -2284,11 +2288,19 @@ impl AssCodeTools {
             text.push_str(&format!("--- output (end) ---\n{}\n", background::output_tail(&dir, 12000)));
             // The first check after it ended applies its changes; later checks repeat that report.
             let applied = dir.join("applied.txt");
+            log["exit_code"] = json!(code);
             let report = match fs::read_to_string(&applied) {
-                Ok(report) => format!("{report}(already applied at an earlier check)\n"),
+                Ok(report) => {
+                    log["repeat"] = json!(true);
+                    format!("{report}(already applied at an earlier check)\n")
+                }
                 Err(_) => {
                     let started = UNIX_EPOCH + Duration::from_secs(spec.started);
-                    let report = self.apply_plan(&spec.plan, started);
+                    let (report, unchanged) = self.apply_plan(&spec.plan, started);
+                    log["workspace_unchanged"] = json!(unchanged);
+                    log["succeeded"] = json!(
+                        done.code == Some(0) && done.signal.is_none() && !done.timed_out && done.error.is_empty()
+                    );
                     fs::write(&applied, &report).map_err(|error| error.to_string())?;
                     // The job's overlays (work/work has no permissions; remove_overlay opens it up first).
                     remove_overlay(&dir);
@@ -2301,7 +2313,12 @@ impl AssCodeTools {
         // The audit keeps the first line (running / finished with its exit status), like bash.
         match result {
             Ok(text) => {
-                self.record("bash_job", log, "ok", text.lines().next().unwrap_or_default());
+                let verdict = if log["exit_code"].as_i64().is_some_and(|code| code != 0) || log["succeeded"] == false {
+                    "failed"
+                } else {
+                    "ok"
+                };
+                self.record("bash_job", log, verdict, text.lines().next().unwrap_or_default());
                 ok(text)
             }
             Err(reason) => {
@@ -2707,6 +2724,40 @@ mod bash_apply {
             record: None,
         };
         AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    #[test]
+    fn background_audit_uses_runner_outcome_and_actual_copyback() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let tools = tools_over(ws.path(), store.path());
+        for (id, code, changed) in [("b11", 0, false), ("b12", 1, false), ("b13", 0, true)] {
+            let dir = background::jobs_dir(store.path()).join(id);
+            fs::create_dir_all(dir.join("log")).unwrap();
+            let plan = tools.sandbox_plan(&dir).unwrap();
+            if changed {
+                fs::write(plan.folders[0].upper.join("generated.txt"), "output").unwrap();
+            }
+            let spec =
+                background::Spec { id: id.into(), command: "cargo test".into(), timeout_secs: 60, started: 1, plan };
+            let done =
+                background::Done { code: Some(code), signal: None, timed_out: false, error: String::new(), ended: 2 };
+            fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+            fs::write(dir.join("done.json"), serde_json::to_vec(&done).unwrap()).unwrap();
+            fs::write(dir.join("log/output.log"), "exit status 0\n--- workspace changes ---\nnone").unwrap();
+            let poll = || {
+                tools.bash_job(Parameters(JobArgs { id: id.into(), action: None, wait_secs: None })).unwrap();
+                let log = fs::read_to_string(store.path().join("audit.jsonl")).unwrap();
+                serde_json::from_str::<Value>(log.lines().last().unwrap()).unwrap()
+            };
+            let row = poll();
+            assert_eq!(row["args"]["exit_code"], code);
+            assert_eq!(row["args"]["succeeded"], code == 0);
+            assert_eq!(row["verdict"] == "ok", code == 0);
+            assert_eq!(row["args"]["workspace_unchanged"], !changed);
+            assert_eq!(poll()["args"]["repeat"], true);
+        }
+        assert_eq!(fs::read_to_string(ws.path().join("generated.txt")).unwrap(), "output");
     }
 
     #[test]

@@ -302,6 +302,22 @@ fn desktop_commits_real_operator_actions() {
     }
     assert!(row_named("/Brief.md").is_some(), "the list walked away from the opened folder");
     records.select_row(row_named("/Brief.md").as_ref());
+    // Auto-assignment requires an explicit model. This fixture has no running supervisor.
+    let auto = widget::<gtk::Button>(&root, "auto-assign-handoffs");
+    let choices = widget::<gtk::DropDown>(&root, "handoff-model");
+    assert_eq!(choices.selected(), 0);
+    assert_eq!(auto.label().as_deref(), Some("Auto-assign · Off"));
+    auto.emit_clicked();
+    wait_for(|| notice.text().contains("Choose a Claude or OpenAI model"));
+    if choices.model().unwrap().n_items() > 1 {
+        let before = Queue::open(&store, false).unwrap().list(false).unwrap().len();
+        choices.set_selected(1);
+        auto.emit_clicked();
+        wait_for(|| auto.label().as_deref() == Some("Auto-assign · On") && !choices.is_sensitive());
+        auto.emit_clicked();
+        wait_for(|| auto.label().as_deref() == Some("Auto-assign · Off") && choices.is_sensitive());
+        assert_eq!(Queue::open(&store, false).unwrap().list(false).unwrap().len(), before);
+    }
     // The brief has a review page in the ledger: one click opens it in the browser.
     wait_for(|| widget::<gtk::Button>(&root, "open-review").is_visible());
     let tip = widget::<gtk::Button>(&root, "open-review").tooltip_text().unwrap_or_default();

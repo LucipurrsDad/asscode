@@ -2,7 +2,7 @@ use crate::{
     APP_ID,
     backend::{
         Action, Backend, PAGE_CHAT, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, PAGE_USAGE, Row,
-        View, is_task_page,
+        View, brief_prompt, is_task_page,
     },
     glass,
     theme::{self, Appearance, MATERIALS},
@@ -59,6 +59,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
     // What the sidebar last showed (online, starting): any change is sent at once, on every page.
     let mut shown_state = None;
     let mut shown_busy = None;
+    let mut next_auto = std::time::Instant::now();
     let mut next_restart = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let mut notice = startup.take();
@@ -103,6 +104,9 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 true
             }
             Ok(Request::Act(action)) => {
+                if matches!(action, Action::AutoHandoffs(_) | Action::Service(true)) {
+                    next_auto = std::time::Instant::now();
+                }
                 let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
                 let result = backend.apply(action);
                 close_composer = composing && result.is_ok();
@@ -129,6 +133,12 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 _ => {}
             }
         }
+        let auto_changed = if std::time::Instant::now() >= next_auto {
+            next_auto = std::time::Instant::now() + Duration::from_secs(15);
+            backend.poll_auto()
+        } else {
+            false
+        };
         let busy_now = backend.busy();
         let busy = (shown_busy != Some(busy_now)).then_some(busy_now);
         shown_busy = Some(busy_now);
@@ -137,7 +147,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
         shown_state = Some(state);
         // Queue and command approvals can change independently of this window; the supervisor's state is shown at
         // once on every page.
-        let force = force || state_changed;
+        let force = force || state_changed || (auto_changed && backend.page == 1);
         let view = if force || backend.page == 2 || is_task_page(backend.page) {
             match backend.view() {
                 Ok(view) if force || previous.as_ref() != Some(&view) => {
@@ -508,6 +518,20 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     files.append(&files_top);
     let sessions = vertical(5);
+    let auto_row = horizontal(6);
+    let auto_names = gtk::StringList::new(&["Choose plan and model…"]);
+    let auto_models = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let auto_pick = gtk::DropDown::builder().model(&auto_names).hexpand(true).build();
+    auto_pick.set_widget_name("handoff-model");
+    let auto_button = gtk::Button::with_label("Auto-assign · Off");
+    auto_button.set_widget_name("auto-assign-handoffs");
+    auto_button.set_tooltip_text(Some("Use tools on open registered briefs in this folder while the window is open. Switching off stops new assignments and keeps existing jobs."));
+    auto_row.append(&auto_pick);
+    auto_row.append(&auto_button);
+    sessions.append(&auto_row);
+    let auto_note = label("", "muted");
+    auto_note.set_max_width_chars(58);
+    sessions.append(&auto_note);
     let capture_row = horizontal(5);
     let capture = gtk::Button::with_label("Save conversation export…");
     capture.set_widget_name("capture-session");
@@ -1570,6 +1594,31 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             }
         });
     }
+    {
+        let choices = Rc::clone(&auto_models);
+        let state = Rc::clone(&controls);
+        let choose = auto_pick.clone();
+        let send_action = dispatch.clone();
+        let message = notice.clone();
+        auto_button.connect_clicked(move |_| {
+            let (enabled, folder) = {
+                let state = state.borrow();
+                (state.view.auto_on, state.view.shown_folder.clone())
+            };
+            if enabled {
+                send_action(Action::AutoHandoffs(None));
+            } else if let Some((id, model)) =
+                choose.selected().checked_sub(1).and_then(|index| choices.borrow().get(index as usize).cloned())
+            {
+                send_action(Action::AutoHandoffs(Some((id, model, folder))));
+            } else {
+                show_notice(
+                    &message,
+                    Err(anyhow::anyhow!("Choose a Claude or OpenAI model for automatic handoffs first.")),
+                );
+            }
+        });
+    }
     let send_action = dispatch.clone();
     let state = Rc::clone(&controls);
     service.connect_clicked(move |_| {
@@ -1900,6 +1949,22 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     .filter(|status| !status.available)
                     .map(|status| format!("{} ({})", status.label, status.note))
                     .collect();
+                let previous =
+                    auto_pick.selected().checked_sub(1).and_then(|i| auto_models.borrow().get(i as usize).cloned());
+                let mut names = vec!["Choose plan and model…".to_owned()];
+                let mut models = Vec::new();
+                for status in list.iter().filter(|s| s.available && matches!(s.provider.as_str(), "claude" | "openai"))
+                {
+                    for (index, model) in status.models.iter().enumerate() {
+                        names.push(format!("{} · {}", status.label, status.model_label(index)));
+                        models.push((status.provider.clone(), model.clone()));
+                    }
+                }
+                let selected =
+                    previous.and_then(|old| models.iter().position(|m| *m == old)).map_or(0, |i| i as u32 + 1);
+                *auto_models.borrow_mut() = models;
+                auto_names.splice(0, auto_names.n_items(), &names.iter().map(String::as_str).collect::<Vec<_>>());
+                auto_pick.set_selected(selected);
                 *providers.borrow_mut() = list.into_iter().filter(|status| status.available).collect();
                 let names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();
                 let mut items = vec![if names.is_empty() { "No provider found" } else { "Choose a provider…" }];
@@ -1967,6 +2032,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     use_tools.set_active(wanted);
                     remembering_tools.set(false);
                 }
+                auto_pick.set_sensitive(!view.auto_on);
+                auto_button.set_label(if view.auto_on { "Auto-assign · On" } else { "Auto-assign · Off" });
+                auto_button.set_sensitive(view.auto_on || !view.shown_folder.as_os_str().is_empty());
+                auto_note.set_text(if view.auto_on {&view.auto_status} else {
+                    "Run open, registered briefs in this folder one at a time with tools when more than 50% of the weekly allowance remains."
+                });
                 widgets.capture.set_sensitive(!view.handoff_key.is_empty());
                 widgets.update(&controls, view, starting);
             }
@@ -2038,20 +2109,6 @@ fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
     row.append(&caption);
     row.append(widget);
     parent.append(&row);
-}
-
-/// The prompt for a queued brief: do the work it describes (the default), or only plan it.
-fn brief_prompt(text: &str, plan_only: bool) -> String {
-    let instruction = if plan_only {
-        "Read the handoff brief below and write a concrete plan for doing it: the steps in order, the files and systems \
-         involved, risks and open questions, and how each part will be verified. This is planning only: do not change \
-         anything and do not claim anything has been done."
-    } else {
-        "Do the work in the handoff brief below, using your tools: make the changes, run the checks it asks for and \
-         show their results. When you finish, say plainly what is done, what you verified and how, and what is not \
-         done or still needs the owner (for example a step that needs an action only the owner can take)."
-    };
-    format!("{instruction}\n\n---\n\n{text}")
 }
 
 fn capture_view(window: &impl IsA<gtk::Native>, shell: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<()> {

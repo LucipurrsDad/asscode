@@ -47,15 +47,10 @@ gh attestation verify "$asset" --bundle "sha256:$(sha256sum "$asset" | cut -d' '
 
 ### Verifying releases
 
-From the first signed release on, every release tag `vX.Y.Z` is signed with the TheAssFoundation release key:
-
-- Fingerprint: `<FULL_FINGERPRINT>`
-- Public key: [`KEYS.asc`](KEYS.asc), also at `https://github.com/TheAssFoundation.gpg` and on `keys.openpgp.org`.
-
-Compare the fingerprint from two of those places, then `gpg --import KEYS.asc` and `git verify-tag vX.Y.Z`. The AUR
-package builds from the signed tag and makepkg refuses it unless the signature is by that key (`validpgpkeys`), and
-the release workflow refuses to publish a tag that is not signed by it. Earlier releases are covered by the checksum
-and provenance checks above only.
+The AUR recipe pins a full Git commit and the SHA-256 of its source archive. `makepkg` checks the download
+before building. Review the recipe and its source revision before installing. The checksum detects changed
+bytes but cannot identify who published the recipe. GitHub release binaries have separate SHA-256 files
+and keyless GitHub Actions provenance. No personal GPG key or GPU is required. See [release checks](docs/releasing.md).
 
 Then, once per user and after every update: `asscode qualify --tools-only` (checks the tools against this build), sign
 in to the CLIs you use (`claude`, `codex`) and run `asscode qualify`.
@@ -216,6 +211,16 @@ paused or failed tasks. *History* keeps approved, archived and cancelled tasks.
 handoff…** in New job) turns a brief into a job linked to its handoff. The
 model works on the brief with your tools and the result lands in Review; tick
 **Plan only** to get just a plan.
+
+### Automatic handoffs
+
+The queue runs one handoff at a time, including manually queued briefs. Unrelated jobs can still use other slots. A handoff releases its slot when work ends, including when the result reaches Review.
+
+In **Handoffs**, open a trusted folder, select a Claude or OpenAI model and click **Auto-assign · Off** to turn it on. This authorizes tool-enabled jobs for open, registered Markdown briefs directly in that folder, including new entries. Browsing elsewhere leaves the selected folder unchanged. The source ledger is read-only. AssCode assigns work in its own queue and never claims it in another app.
+
+- Auto-assign starts off each session. It checks every 15 seconds while the desktop is open. Turning it off stops new assignments and leaves existing jobs alone.
+- More than 50% of the provider's weekly allowance must remain. Applicable model limits and the normal reserve also apply. Missing or stale readings pause pickup. The supervisor rechecks before starting. The 50% threshold does not interrupt running work.
+- Manual handoffs already in the queue go first. Eligible briefs are picked in filename order. Briefs with an existing task are skipped, including cancelled and paused work. Resume or requeue those manually. If the last automatic job needs attention, check Review before continuing.
 
 ### Agent features (1.0.4)
 

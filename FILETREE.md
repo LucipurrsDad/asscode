@@ -9,8 +9,10 @@ asscode/
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
 │   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
+│   │   └── src/backend/automatic.rs # Session-scoped assignment of eligible briefs from one chosen folder
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions; progress.rs (qualify rows)
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision, chats (chat.rs), evidence pages (evidence.rs)
+│   │   ├── src/checks.rs      # Interpret check receipts from the current attempt and explain verification in Review
 │   │   ├── src/supervisor.rs  # Worker lifecycle, activity sampling, idle pause and hard deadlines
 │   │   ├── src/queue.rs       # Durable task states, receipts and manual Resume of the unfinished step
 │   │   ├── src/isolation.rs   # Supervisor-managed Git worktrees, checkpoint diffs and owner decisions
@@ -28,6 +30,10 @@ asscode/
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)
+│   ├── verify-gpu/            # Optional independent SHA-256 cross-check, outside the app and package dependencies
+│   │   ├── check.py           # Verify the archive, batch files and test vectors, compare Vulkan against hashlib
+│   │   ├── batch.cpp          # Dispatch the compute shader on a hardware Vulkan device and return digest words
+│   │   └── sha256.comp        # SHA-256 compression, one padded message per invocation
 └── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions, web helper, fake_ollama.py (CI only)
     ├── gate5_budget.py        # Synthetic depleted meter and two queued provider steps, no model requests
     └── gate5_providers.py     # Opt-in installed desktop test with both plan providers and reciprocal reviews

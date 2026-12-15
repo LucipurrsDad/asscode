@@ -3,11 +3,7 @@ use crate::isolation::Review;
 use anyhow::{Context, Result, ensure};
 use asscode_providers::{Config, Job, Provider, Stop, admission};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{BufRead, BufReader},
-    path::Path,
-};
+use std::{fs, path::Path};
 
 pub fn usage(dir: &Path, provider: Provider, model: Option<&str>) -> Result<String> {
     let reading = admission::usage(provider, model);
@@ -32,43 +28,9 @@ pub fn usage(dir: &Path, provider: Provider, model: Option<&str>) -> Result<Stri
     Ok(message)
 }
 
+#[cfg(test)]
 fn passing_check(dir: &Path) -> Result<bool> {
-    let path = dir.join("tools.jsonl");
-    if !path.exists() {
-        return Ok(false);
-    }
-    let mut passed = false;
-    for line in BufReader::new(fs::File::open(path)?).lines() {
-        let row: Value = serde_json::from_str(&line?)?;
-        let ok = row["verdict"] == "ok";
-        match row["tool"].as_str() {
-            Some("write_file" | "edit_file" | "bash_job") if ok => passed = false,
-            Some("run_command") => passed = ok && row["detail"] == "exit 0",
-            Some("bash") => {
-                let cmd = row["args"]["command"].as_str().unwrap_or_default();
-                // Only recognize complete, simple invocations. A prefix also matches --help,
-                // --no-run, a truncated shell expression or an unrelated script.
-                passed = ok
-                    && row["detail"] == "exit status 0"
-                    && matches!(
-                        cmd,
-                        "cargo test"
-                            | "cargo test --workspace"
-                            | "cargo test --locked --workspace"
-                            | "cargo check"
-                            | "cargo clippy"
-                            | "pytest"
-                            | "python3 -m pytest"
-                            | "npm test"
-                            | "make test"
-                            | "ctest"
-                            | "go test ./..."
-                    );
-            }
-            _ => {}
-        }
-    }
-    Ok(passed)
+    Ok(crate::checks::audit(dir)?.passed)
 }
 
 fn contract(answer: &str, checked: bool) -> Result<Value> {
@@ -132,13 +94,28 @@ pub fn execute(mut job: Job, dir: &Path, repository: Option<&Path>, reviewer: Op
             access.policy = Review::start(dir, &access.policy, repo)?;
         }
         job.prompt.push_str("\nUse job_status to read the allowance and previous plan, save your plan, and update step statuses throughout this job if offered.");
+        job.prompt.push_str(
+            "\nAfter the last edit, run a relevant project check when available. Prefer a separate registered check \
+             or a simple test command in the project directory. Wait for background checks with bash_job until the \
+             final exit status. Report the command, actual result and scope, including failures and untested behavior. \
+             If verification is unavailable or inapplicable, say why. Never substitute a trivial command to clear a warning.",
+        );
     }
     job.prompt.push_str(&format!("\n{meter}\nFinish with one raw JSON line {{\"status\":\"done\",\"detail\":\"evidence\"}}. Use status blocked with the exact blocker or failed with failure evidence where applicable. No code fences."));
     let answer = asscode_providers::run(&job, dir);
     if repository.is_some() {
         Review::seal(dir)?;
     }
-    let result = contract(&answer?, passing_check(dir)?)?;
+    let answer = answer?;
+    let check = if job.tools.is_some() {
+        crate::checks::audit(dir)?
+    } else {
+        crate::checks::Check::missing(
+            "Tools were off for this job. Review the answer manually or run a separate check with tools enabled.",
+        )
+    };
+    let mut result = contract(&answer, check.passed)?;
+    result["check_detail"] = json!(check.detail);
     fs::write(dir.join("contract.json"), serde_json::to_vec(&result)?)?;
     let detail = result["detail"].as_str().unwrap_or_default();
     if result["status"] == "blocked" {
