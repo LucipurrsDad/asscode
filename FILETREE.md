@@ -11,12 +11,15 @@ asscode/
 │   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions; progress.rs (qualify rows)
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision, chats (chat.rs), evidence pages (evidence.rs)
+│   │   ├── src/supervisor.rs  # Worker lifecycle, activity sampling, idle pause and hard deadlines
+│   │   ├── src/queue.rs       # Durable task states, receipts and manual Resume of the unfinished step
 │   │   ├── src/isolation.rs   # Supervisor-managed Git worktrees, checkpoint diffs and owner decisions
 │   │   └── src/job.rs         # Plan restoration, usage readings, result contracts and advisory review
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, parallel workspace scan (scan.rs), web helper (web/asscode_web.py), qualification suite, client of its own server for local models (client.rs)
 │   │   └── src/lsp.py         # Embedded JSON-RPC client for sandboxed rust-analyzer queries
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama with its tool loop (local_tools.rs), admission, live transcripts
+│   │   └── src/lib.rs         # Provider calls and content-free model.progress markers for Claude job attempts
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
 │   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP); screenshots/ for the README

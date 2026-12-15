@@ -625,6 +625,9 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         (None, _) => None,
     };
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
+    if chat.is_none() && job.provider == Provider::Claude {
+        stream.watch_progress(dir)?;
+    }
     let workdir = match &chat {
         Some((workdir, _)) => {
             fs::create_dir_all(workdir)?;
@@ -933,12 +936,37 @@ fn instructions_from(global: Option<PathBuf>, tools: Option<&ToolAccess>) -> Str
 pub struct Stream {
     file: File,
     written: usize,
+    progress: Option<(File, Option<std::time::Instant>)>,
 }
 
 impl Stream {
     pub fn create(path: &Path) -> Result<Self> {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        Ok(Self { file, written: 0 })
+        Ok(Self { file, written: 0, progress: None })
+    }
+
+    fn watch_progress(&mut self, dir: &Path) -> Result<()> {
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join("model.progress"))?;
+        self.progress = Some((file, None));
+        Ok(())
+    }
+
+    // Small deltas can fall below the supervisor's I/O threshold. Never persist their contents.
+    fn note_delta(&mut self, delta: &Value) -> Result<()> {
+        let Some((file, last)) = &mut self.progress else { return Ok(()) };
+        let field = match delta["type"].as_str() {
+            Some("thinking_delta") => "thinking",
+            Some("input_json_delta") => "partial_json",
+            Some("text_delta") => "text",
+            _ => return Ok(()),
+        };
+        if delta[field].as_str().is_some_and(|s| !s.is_empty())
+            && last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            file.write_all(b".")?;
+            *last = Some(std::time::Instant::now());
+        }
+        Ok(())
     }
 
     fn push(&mut self, text: &str) -> Result<()> {
@@ -1122,6 +1150,7 @@ pub fn claude(
             }
             Some("stream_event") => {
                 let delta = &event["event"]["delta"];
+                stream.note_delta(delta)?;
                 if delta["type"] == "text_delta"
                     && let Some(text) = delta["text"].as_str()
                 {
@@ -1543,6 +1572,33 @@ impl Mcp {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn watchdog_records_only_nonempty_progress_without_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut stream = Stream::create(&path.join("stream.txt")).unwrap();
+        stream.watch_progress(path).unwrap();
+        for delta in [
+            json!(null),
+            json!({"type":"ping"}),
+            json!({"type":"thinking_delta","thinking":""}),
+            json!({"type":"input_json_delta","partial_json":true}),
+        ] {
+            stream.note_delta(&delta).unwrap();
+        }
+        assert_eq!(fs::metadata(path.join("model.progress")).unwrap().len(), 0);
+        for (kind, field) in
+            [("thinking_delta", "thinking"), ("input_json_delta", "partial_json"), ("text_delta", "text")]
+        {
+            stream.progress.as_mut().unwrap().1 = None;
+            let delta = json!({"type":kind, (field):"fixture"});
+            stream.note_delta(&delta).unwrap();
+            stream.note_delta(&delta).unwrap();
+        }
+        assert_eq!(fs::read(path.join("model.progress")).unwrap(), b"...");
+        assert!(fs::read(path.join("stream.txt")).unwrap().is_empty());
+    }
 
     /// Every round of the tool loop goes through the guard in the same folder: the second must not trip over the
     /// first one's files, and a failed reply is retried once.

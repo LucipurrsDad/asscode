@@ -812,7 +812,8 @@ impl Backend {
                 );
             }
             if let Ok(reason) = fs::read_to_string(attempt.join("reason.txt")) {
-                view.detail.push_str(&format!("Stopped: {}\n\n", reason.trim()));
+                let prefix = if state == "paused" { "" } else { "Stopped: " };
+                view.detail.push_str(&format!("{prefix}{}\n\n", reason.trim()));
             }
             if let Ok(bytes) = fs::read(attempt.join("result.json"))
                 && let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1264,6 +1265,50 @@ mod tests {
         let status = backend.service.take().unwrap().wait().unwrap();
         assert!(status.success());
         assert!(!supervisor::online(&store).unwrap());
+    }
+
+    #[test]
+    fn idle_task_view_offers_resume() {
+        let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+        let store = sandbox.path().join("store");
+        let mut backend = Backend::open(store.clone()).unwrap();
+        backend.providers = vec![asscode_providers::Status {
+            provider: "claude".into(),
+            label: "Claude".into(),
+            available: true,
+            models: vec!["default".into()],
+            ..Default::default()
+        }];
+        backend
+            .apply(Action::Local {
+                title: "Idle fixture".into(),
+                prompt: "fixture".into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                priority: 1,
+                repository: None,
+                reviewer: None,
+                brief: None,
+                use_tools: false,
+            })
+            .unwrap();
+        let mut queue = Queue::open(&store, true).unwrap();
+        let claim = queue.claim(false).unwrap().unwrap();
+        let dir = store.join("attempts").join(claim.attempt.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("task"), &claim.key).unwrap();
+        let reason = "Paused after 15 min without detected activity.";
+        fs::write(dir.join("reason.txt"), reason).unwrap();
+        queue.finish_with(&claim.key, asscode_core::queue::Outcome::Idle, None, Some(reason)).unwrap();
+        backend.navigate(PAGE_REVIEW);
+        backend.select(claim.key.clone());
+        let view = backend.view().unwrap();
+        assert!(view.can_resume && !view.can_review);
+        assert!(view.detail.contains(reason) && !view.detail.contains("Stopped: Paused"));
+        backend
+            .apply(Action::TaskDecision { key: claim.key, decision: "resume".into(), reason: "manual retry".into() })
+            .unwrap();
+        assert_eq!(queue.list(true).unwrap()[0].state, "queued");
     }
 
     #[test]

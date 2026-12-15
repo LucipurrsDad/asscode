@@ -410,6 +410,20 @@ impl Queue {
     }
 
     pub fn finish(&mut self, key: &str, result: Outcome, artifact: Option<&str>) -> Result<()> {
+        self.finish_with(key, result, artifact, None)
+    }
+
+    /// Like `finish`, with the worker's own account of why a step did not succeed (its `reason.txt`). That account
+    /// becomes the task's reason; the fixed wording below is only the fallback. Without it every blocked step read
+    /// "shared worker guard refused admission", even when the model itself reported the blocker.
+    pub fn finish_with(
+        &mut self,
+        key: &str,
+        result: Outcome,
+        artifact: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let detail = detail.map(one_line).filter(|line| !line.is_empty());
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (index, total, cancelled, gameplay): (i64, i64, bool, bool) = tx
             .query_row(
@@ -429,12 +443,13 @@ impl Queue {
             (_, Outcome::Complete) => ("queued", "step succeeded; next step ready", true),
             (_, Outcome::Blocked) => ("blocked", "shared worker guard refused admission", false),
             (_, Outcome::Failed) => ("failed", "worker did not produce a valid successful result", false),
-            (_, Outcome::TimedOut) => (
-                "failed",
-                "time limit reached (model jobs: no sign of work for that long, or the 6-hour ceiling)",
-                false,
-            ),
+            (_, Outcome::TimedOut) => ("failed", "time limit reached", false),
+            (_, Outcome::Idle) => ("paused", "No activity detected. Resume retries this step.", false),
             (_, Outcome::Stopped) => ("paused", "supervisor stopped; confirm before retrying", false),
+        };
+        let reason = match &detail {
+            Some(detail) if !cancelled && !advanced => detail.as_str(),
+            _ => reason,
         };
         tx.execute(
             "INSERT INTO step_receipt (task_key, step_index, outcome, artifact)
@@ -602,7 +617,22 @@ pub enum Outcome {
     Blocked,
     Failed,
     TimedOut,
+    Idle,
     Stopped,
+}
+
+/// Longest worker reason kept as a task's reason, in characters.
+const REASON_CHARS: usize = 500;
+
+/// A worker's reason as one printable line for the queue: whitespace runs become one space, control characters go,
+/// and a long text is cut with an ellipsis.
+fn one_line(text: &str) -> String {
+    let spaced: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(REASON_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
 }
 
 fn validate_label(value: &str, limit: usize) -> Result<()> {
@@ -620,4 +650,99 @@ fn record(tx: &Connection, key: &str) -> rusqlite::Result<()> {
         [key],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    fn queued(queue: &mut Queue, key: &str) {
+        queue
+            .add(TaskSpec {
+                key: key.into(),
+                title: "Brief".into(),
+                priority: Priority::Normal,
+                handoff_key: None,
+                resources: vec![],
+                after: vec![],
+                steps: vec![Step::Fixture { millis: 1, outcome: FixtureOutcome::Busy }],
+                kind: TaskKind::General,
+                gameplay: None,
+            })
+            .unwrap();
+        assert_eq!(queue.claim(true).unwrap().unwrap().key, key);
+    }
+
+    #[test]
+    fn idle_requires_manual_resume_without_advancing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("store"), true).unwrap();
+        queued(&mut queue, "quiet");
+        queue.finish_with("quiet", Outcome::Idle, None, Some("idle fixture")).unwrap();
+        assert!(queue.claim(true).unwrap().is_none());
+        let task = queue.list(true).unwrap().remove(0);
+        assert_eq!((task.state.as_str(), task.next_step, task.reason.as_str()), ("paused", 0, "idle fixture"));
+        assert_eq!(queue.receipts("quiet").unwrap()[0]["outcome"], "paused");
+        queue.change("quiet", "resume", "owner retry").unwrap();
+        assert_eq!(queue.claim(true).unwrap().unwrap().step_index, 0);
+        queue.finish("quiet", Outcome::TimedOut, None).unwrap();
+        assert_eq!(queue.list(true).unwrap()[0].state, "failed");
+    }
+
+    fn reason(queue: &Queue, key: &str) -> String {
+        queue.list(true).unwrap().into_iter().find(|task| task.key == key).unwrap().reason
+    }
+
+    /// A blocked step says why the worker stopped (here: the model's own blocker), not a fixed guard message.
+    #[test]
+    fn a_blocked_step_keeps_the_workers_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("store"), true).unwrap();
+        queued(&mut queue, "handoff");
+        let why = "the model reported it is blocked: 0/10 live checks.\n  Owner-only Unreal\tstartup.";
+        queue.finish_with("handoff", Outcome::Blocked, None, Some(why)).unwrap();
+        assert_eq!(
+            reason(&queue, "handoff"),
+            "the model reported it is blocked: 0/10 live checks. Owner-only Unreal startup."
+        );
+        let last = queue.recent_task_events("handoff").unwrap().remove(0);
+        assert_eq!((last.state.as_str(), last.reason.as_str()), ("blocked", reason(&queue, "handoff").as_str()));
+    }
+
+    /// Without a reason from the worker (the shared local-model guard's exit 3) the old wording remains.
+    #[test]
+    fn without_a_worker_reason_the_guard_wording_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("store"), true).unwrap();
+        queued(&mut queue, "intern");
+        queue.finish("intern", Outcome::Blocked, None).unwrap();
+        assert_eq!(reason(&queue, "intern"), "shared worker guard refused admission");
+        queued(&mut queue, "blank");
+        queue.finish_with("blank", Outcome::Blocked, None, Some(" \n ")).unwrap();
+        assert_eq!(reason(&queue, "blank"), "shared worker guard refused admission");
+    }
+
+    /// A long reason is cut to one readable line; control characters never reach the window.
+    #[test]
+    fn a_long_reason_is_cut_and_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("store"), true).unwrap();
+        queued(&mut queue, "long");
+        let why = format!("\u{1b}[31m{}", "é".repeat(2000));
+        queue.finish_with("long", Outcome::Failed, None, Some(&why)).unwrap();
+        let stored = reason(&queue, "long");
+        assert!(!stored.chars().any(char::is_control), "{stored:?}");
+        assert!(stored.ends_with('…') && stored.chars().count() <= REASON_CHARS + 1, "{}", stored.chars().count());
+    }
+
+    /// Cancellation keeps its own wording even when the worker left a reason.
+    #[test]
+    fn a_cancelled_step_keeps_the_cancel_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("store"), true).unwrap();
+        queued(&mut queue, "cancel");
+        queue.change("cancel", "cancel", "owner").unwrap();
+        queue.finish_with("cancel", Outcome::Blocked, None, Some("Usage guard stopped job")).unwrap();
+        assert_eq!(reason(&queue, "cancel"), "worker stopped or finished after cancellation request");
+    }
 }

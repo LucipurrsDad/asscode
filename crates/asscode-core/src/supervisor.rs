@@ -108,6 +108,7 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                 } else {
                     None
                 };
+                let mut stopped_because = None;
                 if worker.budget.is_some()
                     && let Some(dir) = worker.artifact.as_deref().and_then(Path::parent)
                 {
@@ -124,6 +125,7 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                     let (status, default) = match outcome {
                         Outcome::Complete => ("done", "provider returned a structured result"),
                         Outcome::Blocked => ("blocked", "admission denied"),
+                        Outcome::Idle => ("paused", "No activity detected. Resume retries this step."),
                         Outcome::TimedOut => ("failed", "worker exceeded timeout"),
                         Outcome::Stopped => ("blocked", "supervisor stopped or cancelled"),
                         Outcome::Failed => ("failed", "worker exited without valid success"),
@@ -141,8 +143,9 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                         dir.join("exit.json"),
                         serde_json::to_vec(&serde_json::json!({"status":status,"detail":detail}))?,
                     )?;
+                    stopped_because = stop_reason(&outcome, dir);
                 }
-                queue.finish(&worker.key, outcome, artifact)?;
+                queue.finish_with(&worker.key, outcome, artifact, stopped_because.as_deref())?;
                 workers.swap_remove(index);
             } else {
                 index += 1;
@@ -202,6 +205,7 @@ struct Activity {
     last_seen: Instant,
     last_probe: Instant,
     sample: Sample,
+    last_signal: &'static str,
 }
 
 /// What a job's processes and logs had done by one moment.
@@ -211,19 +215,66 @@ struct Sample {
     cpu_ticks: u64,
     /// Bytes read and written by those processes.
     io_bytes: u64,
-    /// Size of the live transcript and the tool log.
-    log_bytes: u64,
+    transcript: u64,
+    tools: u64,
+    progress: u64,
 }
 
 /// Between two samples ACTIVITY_EVERY apart: real work, or only the background noise an idle CLI makes (measured with
 /// Claude's CLI waiting on a tool call: at most 8 ticks and about 1.2 KB per 5 s). Work is a growing transcript or tool
 /// log, at least a tenth of a core, or at least 4 KiB of I/O (a model streaming its answer, a build).
-fn worked(before: Sample, after: Sample) -> bool {
+fn signal(before: Sample, after: Sample) -> Option<&'static str> {
     let ticks_per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(100).max(1);
     let cpu_floor = ticks_per_second * ACTIVITY_EVERY.as_secs() / 10;
-    after.log_bytes != before.log_bytes
-        || after.cpu_ticks.saturating_sub(before.cpu_ticks) >= cpu_floor
-        || after.io_bytes.saturating_sub(before.io_bytes) >= 4096
+    if after.tools > before.tools {
+        Some("tool log update")
+    } else if after.transcript > before.transcript {
+        Some("model text")
+    } else if after.progress > before.progress {
+        Some("model stream progress")
+    } else if after.cpu_ticks.saturating_sub(before.cpu_ticks) >= cpu_floor {
+        Some("worker CPU activity")
+    } else if after.io_bytes.saturating_sub(before.io_bytes) >= 4096 {
+        Some("worker I/O")
+    } else {
+        None
+    }
+}
+
+impl Activity {
+    fn check(&mut self, now: Instant, probe: impl FnOnce() -> Sample) -> Option<(Outcome, String)> {
+        if now >= self.ceiling {
+            return Some((
+                Outcome::TimedOut,
+                format!("Stopped at the {} h ceiling for one job.", JOB_CEILING.as_secs() / 3600),
+            ));
+        }
+        // Always check once at the deadline, even if the regular probe is a few milliseconds away.
+        if now.duration_since(self.last_probe) >= ACTIVITY_EVERY
+            || now.duration_since(self.last_seen) >= self.idle_limit
+        {
+            let sample = probe();
+            if let Some(source) = signal(self.sample, sample) {
+                self.last_signal = source;
+                self.last_seen = now;
+            }
+            self.sample = sample;
+            self.last_probe = now;
+        }
+        let idle = now.duration_since(self.last_seen);
+        if idle < self.idle_limit {
+            return None;
+        }
+        let seconds = idle.as_secs();
+        let duration = if seconds >= 60 { format!("{} min", seconds / 60) } else { format!("{seconds} s") };
+        Some((
+            Outcome::Idle,
+            format!(
+                "Paused after {duration} without detected activity. Last signal was {}. Check prior changes before pressing Resume, which retries this step.",
+                self.last_signal
+            ),
+        ))
+    }
 }
 
 /// What the job has done so far: CPU time and bytes read or written by every process in the worker's tree (the model
@@ -265,8 +316,11 @@ fn activity_sample(root: u32, dir: Option<&Path>) -> Sample {
         }
     }
     if let Some(dir) = dir {
-        for name in ["stream.txt", "tools.jsonl"] {
-            sample.log_bytes += fs::metadata(dir.join(name)).map(|meta| meta.len()).unwrap_or(0);
+        for base in [dir.to_path_buf(), dir.join("review")] {
+            let size = |name: &str| fs::metadata(base.join(name)).map(|meta| meta.len()).unwrap_or(0);
+            sample.transcript += size("stream.txt");
+            sample.tools += size("tools.jsonl");
+            sample.progress += size("model.progress");
         }
     }
     sample
@@ -362,6 +416,7 @@ impl Worker {
                 last_seen: Instant::now(),
                 last_probe: Instant::now(),
                 sample: Sample::default(),
+                last_signal: "worker start",
             }),
             termination: None,
             reaped: false,
@@ -412,33 +467,11 @@ impl Worker {
             Some(Outcome::Stopped)
         } else if let Some(activity) = &mut self.activity {
             let dir = self.artifact.as_deref().and_then(Path::parent);
-            if activity.last_probe.elapsed() >= ACTIVITY_EVERY {
-                activity.last_probe = Instant::now();
-                let sample = activity_sample(self.child.id(), dir);
-                if worked(activity.sample, sample) {
-                    activity.last_seen = Instant::now();
-                }
-                activity.sample = sample;
-            }
-            let why = if Instant::now() >= activity.ceiling {
-                Some(format!(
-                    "Stopped at the {} h ceiling for one job, although it was still working.",
-                    JOB_CEILING.as_secs() / 3600
-                ))
-            } else if activity.last_seen.elapsed() >= activity.idle_limit {
-                Some(format!(
-                    "Stopped: no sign of work for {} min (no model output, no tool call, no command using the CPU, \
-                     nothing received from the model).",
-                    activity.idle_limit.as_secs() / 60
-                ))
-            } else {
-                None
-            };
-            why.map(|why| {
+            activity.check(Instant::now(), || activity_sample(self.child.id(), dir)).map(|(outcome, why)| {
                 if let Some(dir) = dir {
                     let _ = fs::write(dir.join("reason.txt"), why);
                 }
-                Outcome::TimedOut
+                outcome
             })
         } else if Instant::now() >= self.deadline {
             Some(Outcome::TimedOut)
@@ -528,6 +561,31 @@ pub fn provider_worker(attempt: &Path, step: &str) -> i32 {
     code
 }
 
+/// The queue's reason for a provider step that ended without success: the worker's own account (`reason.txt`), saying
+/// when the model reported the blocker or failure itself and when only the advisory review was stopped. `None` (no
+/// account, or success) keeps the queue's own wording.
+fn stop_reason(outcome: &Outcome, dir: &Path) -> Option<String> {
+    if matches!(outcome, Outcome::Complete) {
+        return None;
+    }
+    let reason = fs::read_to_string(dir.join("reason.txt")).ok()?;
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    // job::execute writes contract.json from the model's final answer before it acts on that answer.
+    let answered = fs::read(dir.join("contract.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|contract| contract["status"].as_str().map(str::to_owned));
+    Some(match (outcome, answered.as_deref()) {
+        (Outcome::Blocked, Some("blocked")) => format!("the model reported it is blocked: {reason}"),
+        (Outcome::Failed, Some("failed")) => format!("the model reported it failed: {reason}"),
+        (Outcome::Blocked, Some("done")) => format!("the work finished, but its advisory review was stopped: {reason}"),
+        _ => reason.to_owned(),
+    })
+}
+
 fn valid_result(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else {
         return false;
@@ -588,7 +646,101 @@ mod activity_tests {
     fn works(root: u32) -> bool {
         let first = activity_sample(root, None);
         std::thread::sleep(ACTIVITY_EVERY);
-        worked(first, activity_sample(root, None))
+        signal(first, activity_sample(root, None)).is_some()
+    }
+
+    #[test]
+    fn silent_worker_is_reaped_before_pause() {
+        use crate::queue::{Priority, TaskKind, TaskSpec};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut queue = Queue::open(&dir.join("store"), true).unwrap();
+        queue
+            .add(TaskSpec {
+                key: "quiet".into(),
+                title: "Quiet worker".into(),
+                priority: Priority::Normal,
+                handoff_key: None,
+                resources: vec![],
+                after: vec![],
+                steps: vec![Step::Fixture { millis: 1, outcome: FixtureOutcome::Busy }],
+                kind: TaskKind::General,
+                gameplay: None,
+            })
+            .unwrap();
+        let claim = queue.claim(true).unwrap().unwrap();
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        queue.started(&claim.key, child.id()).unwrap();
+        let now = Instant::now();
+        let mut worker = Worker {
+            key: claim.key,
+            child,
+            artifact: Some(dir.join("result.json")),
+            deadline: now,
+            activity: Some(Activity {
+                idle_limit: Duration::from_secs(1),
+                ceiling: now + JOB_CEILING,
+                last_seen: now,
+                last_probe: now,
+                sample: Sample::default(),
+                last_signal: "worker start",
+            }),
+            termination: None,
+            reaped: false,
+            budget: None,
+        };
+        let outcome = loop {
+            if let Some(outcome) = worker.poll(false, &queue).unwrap() {
+                break outcome;
+            }
+            assert!(now.elapsed() < Duration::from_secs(6));
+            thread::sleep(TICK);
+        };
+        assert!(worker.reaped && matches!(outcome, Outcome::Idle));
+        let detail = stop_reason(&outcome, dir).unwrap();
+        assert!(detail.contains("Resume"));
+        queue.finish_with(&worker.key, outcome, None, Some(&detail)).unwrap();
+        assert_eq!(queue.list(true).unwrap()[0].state, "paused");
+    }
+
+    #[test]
+    fn idle_boundary_resamples_and_hard_ceiling_wins() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(900);
+        let mut clock = Activity {
+            idle_limit: limit,
+            ceiling: start + JOB_CEILING,
+            last_seen: start,
+            last_probe: start + limit - Duration::from_millis(50),
+            sample: Sample::default(),
+            last_signal: "worker start",
+        };
+        let small = Sample { progress: 1, ..Sample::default() };
+        assert!(clock.check(start + limit, || small).is_none());
+        assert!(clock.check(start + limit * 2 - Duration::from_millis(1), || small).is_none());
+        let (outcome, reason) = clock.check(start + limit * 2, || small).unwrap();
+        assert!(matches!(outcome, Outcome::Idle));
+        assert!(reason.contains("15 min") && reason.contains("model stream progress"));
+        assert!(matches!(clock.check(start + JOB_CEILING, || panic!()), Some((Outcome::TimedOut, _))));
+    }
+
+    #[test]
+    fn review_and_small_progress_are_observed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("review")).unwrap();
+        let job = group("sleep 30 & wait");
+        let sample = || activity_sample(job.0.id(), Some(dir));
+        for (name, source) in [
+            ("model.progress", "model stream progress"),
+            ("review/stream.txt", "model text"),
+            ("review/model.progress", "model stream progress"),
+            ("tools.jsonl", "tool log update"),
+        ] {
+            let before = sample();
+            fs::write(dir.join(name), ".").unwrap();
+            assert_eq!(signal(before, sample()), Some(source));
+        }
     }
 
     #[test]
@@ -639,6 +791,70 @@ while True:
         let job = group("sleep 30 & wait");
         let before = activity_sample(job.0.id(), Some(dir.path()));
         fs::write(dir.path().join("stream.txt"), "the model said something").unwrap();
-        assert!(worked(before, activity_sample(job.0.id(), Some(dir.path()))));
+        assert!(signal(before, activity_sample(job.0.id(), Some(dir.path()))).is_some());
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+
+    fn attempt(reason: Option<&str>, contract: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(reason) = reason {
+            fs::write(dir.path().join("reason.txt"), reason).unwrap();
+        }
+        if let Some(status) = contract {
+            let contract = serde_json::json!({"status": status, "detail": "x", "passing_check": false});
+            fs::write(dir.path().join("contract.json"), contract.to_string()).unwrap();
+        }
+        dir
+    }
+
+    /// The EngineWire handoff: the model did the work, then answered "blocked" (owner-only checks). The usage guard
+    /// had admitted it; the queue must say the model reported the blocker.
+    #[test]
+    fn a_blocker_the_model_reported_is_named_as_such() {
+        let dir = attempt(Some("0/10 live checks verified. Owner-only Unreal startup.\n"), Some("blocked"));
+        assert_eq!(
+            stop_reason(&Outcome::Blocked, dir.path()).as_deref(),
+            Some("the model reported it is blocked: 0/10 live checks verified. Owner-only Unreal startup.")
+        );
+        let dir = attempt(Some("tests fail"), Some("failed"));
+        assert_eq!(
+            stop_reason(&Outcome::Failed, dir.path()).as_deref(),
+            Some("the model reported it failed: tests fail")
+        );
+    }
+
+    /// A guard or admission stop keeps the guard's own words.
+    #[test]
+    fn a_guard_stop_keeps_its_own_words() {
+        let words = "Usage guard stopped job: the Claude plan-limit reading is older than 15 minutes";
+        let dir = attempt(Some(words), None);
+        assert_eq!(stop_reason(&Outcome::Blocked, dir.path()).as_deref(), Some(words));
+    }
+
+    /// The main answer was "done", so only the advisory review can have been refused.
+    #[test]
+    fn a_refused_review_says_the_work_finished() {
+        let dir = attempt(Some("the Usage Meter has no ChatGPT plan-limit reading; nothing was sent."), Some("done"));
+        assert_eq!(
+            stop_reason(&Outcome::Blocked, dir.path()).as_deref(),
+            Some(
+                "the work finished, but its advisory review was stopped: the Usage Meter has no ChatGPT plan-limit \
+                 reading; nothing was sent."
+            )
+        );
+    }
+
+    #[test]
+    fn success_or_no_reason_leaves_the_queue_wording() {
+        let dir = attempt(Some("anything"), Some("done"));
+        assert_eq!(stop_reason(&Outcome::Complete, dir.path()), None);
+        let dir = attempt(None, Some("blocked"));
+        assert_eq!(stop_reason(&Outcome::Blocked, dir.path()), None);
+        let dir = attempt(Some("  \n"), None);
+        assert_eq!(stop_reason(&Outcome::Blocked, dir.path()), None);
     }
 }
