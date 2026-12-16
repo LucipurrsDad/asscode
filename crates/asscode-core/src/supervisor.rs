@@ -351,6 +351,18 @@ impl Worker {
                 let attempt = attempts.join(claim.attempt.to_string());
                 fs::create_dir(&attempt).context("cannot create unique worker attempt directory")?;
                 let output = attempt.join("result.json");
+                let prompt = if claim.feedback.is_empty() {
+                    prompt
+                } else {
+                    let revised = attempt.join("prompt.txt");
+                    let text = format!(
+                        "{}\n\nOwner revision requests (oldest first):\n{}",
+                        fs::read_to_string(prompt)?,
+                        claim.feedback.join("\n")
+                    );
+                    write_new(&revised, text.as_bytes())?;
+                    revised
+                };
                 command = Command::new(home.join(".config/agent-rules/bin/intern"));
                 command
                     .env_clear()
@@ -378,6 +390,10 @@ impl Worker {
                 let attempt = attempts.join(claim.attempt.to_string());
                 fs::create_dir(&attempt).context("cannot create unique worker attempt directory")?;
                 write_new(&attempt.join("task"), claim.key.as_bytes())?;
+                write_new(&attempt.join("step"), claim.step_index.to_string().as_bytes())?;
+                if !claim.feedback.is_empty() {
+                    write_new(&attempt.join("feedback.txt"), claim.feedback.join("\n").as_bytes())?;
+                }
                 command = Command::new(env::current_exe()?);
                 command.arg("_provider").arg(&attempt).arg(serde_json::to_string(&claim.step)?);
                 artifact = Some(attempt.join("result.json"));

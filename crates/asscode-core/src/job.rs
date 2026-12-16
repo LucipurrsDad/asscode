@@ -56,9 +56,9 @@ fn review_job(provider: Provider, diff: &str) -> Job {
 
 fn restore_plan(dir: &Path, store: &Path) -> Result<()> {
     let key = fs::read_to_string(dir.join("task"))?;
-    for prior in asscode_mcp::changes::task_attempts(store, &key).into_iter().rev() {
+    for prior in crate::resume::prior_attempts(store, &key, Some(dir)).into_iter().rev() {
         let plan = prior.join("plan.json");
-        if prior != dir && plan.try_exists()? {
+        if plan.try_exists()? {
             fs::copy(plan, dir.join("plan.json"))?;
             break;
         }
@@ -101,12 +101,30 @@ pub fn execute(mut job: Job, dir: &Path, repository: Option<&Path>, reviewer: Op
              If verification is unavailable or inapplicable, say why. Never substitute a trivial command to clear a warning.",
         );
     }
+    let mut pending = Vec::new();
+    if let Some(store) = dir.parent().and_then(Path::parent)
+        && let Ok(key) = fs::read_to_string(dir.join("task"))
+    {
+        let context = crate::resume::context(store, &key, Some(dir))?;
+        pending = context.pending;
+        if !context.text.is_empty() {
+            fs::write(dir.join("resume.txt"), &context.text)?;
+            job.prompt.push_str(&format!("\n\n{}\n", context.text));
+        }
+    }
     job.prompt.push_str(&format!("\n{meter}\nFinish with one raw JSON line {{\"status\":\"done\",\"detail\":\"evidence\"}}. Use status blocked with the exact blocker or failed with failure evidence where applicable. No code fences."));
     let answer = asscode_providers::run(&job, dir);
+    asscode_mcp::updates::close_job(dir)?;
     if repository.is_some() {
         Review::seal(dir)?;
     }
     let answer = answer?;
+    asscode_mcp::updates::acknowledge(&pending);
+    if !asscode_mcp::updates::pending(dir).is_empty() {
+        return Err(Stop::Blocked(
+            "An owner correction arrived after the last tool result. Retry step to apply it.".into(),
+        ));
+    }
     let check = if job.tools.is_some() {
         crate::checks::audit(dir)?
     } else {

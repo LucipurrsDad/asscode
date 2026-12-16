@@ -4,6 +4,7 @@
 //! Layout: `STORE/chats/<id>/chat.json`, `messages.jsonl`, `workdir/` (the CLI's working folder, where it files the
 //! session), `turns/<n>/` (prompt, stream, tool log, checkpoints) and `running` (the turn worker's pid while busy).
 use anyhow::{Context, Result, bail, ensure};
+use asscode_mcp::updates;
 use asscode_providers::{Job, Provider, Session, Stop, ToolAccess};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,7 +34,7 @@ pub struct Chat {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Message {
-    /// "you", "model" or "error".
+    /// "you", "steer", "model" or "error".
     pub role: String,
     pub text: String,
     pub time: u64,
@@ -167,6 +168,22 @@ pub fn turns(store: &Path, id: &str) -> Vec<(u32, PathBuf)> {
     turns
 }
 
+pub fn steer(store: &Path, id: &str, text: &str) -> Result<()> {
+    ensure!(running(store, id).is_some(), "the turn just ended; send a new message");
+    let (turn, dir) = turns(store, id).pop().context("no current turn")?;
+    updates::steer(&dir, text)?;
+    append(store, id, &Message { role: "steer".into(), text: text.trim().into(), time: now(), turn: Some(turn) })
+}
+
+pub fn delivery(store: &Path, id: &str) -> Option<&'static str> {
+    let turns = turns(store, id);
+    let (_, latest) = turns.last()?;
+    if turns.iter().rev().skip(1).any(|(_, dir)| !updates::pending(dir).is_empty()) {
+        return Some("Correction pending from a previous turn.");
+    }
+    updates::status(latest)
+}
+
 /// Record the owner's message and prepare its turn; the caller then starts `turn_worker` for the returned number.
 pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
     let text = text.trim();
@@ -181,8 +198,21 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
     let prompt = if chat.provider == Provider::Ollama {
         let mut history = String::new();
         for message in messages(store, id).iter().filter(|message| message.role != "error") {
-            let who = if message.role == "you" { "Owner" } else { "You (assistant)" };
+            // A correction that missed the last tool boundary is placed right
+            // beside the new message instead, so trimming old history keeps it.
+            if message.role == "steer"
+                && let Some(n) = message.turn
+                && !updates::sent(&dir(store, id)?.join("turns").join(n.to_string())).contains(&message.text)
+            {
+                continue;
+            }
+            let who = if message.role == "you" || message.role == "steer" { "Owner" } else { "You (assistant)" };
             history.push_str(&format!("{who}: {}\n\n", message.text));
+        }
+        if let Some(context) = &chat.context
+            && number == 1
+        {
+            history = format!("{context}\n\n");
         }
         if history.is_empty() { text.to_owned() } else { format!("Conversation so far:\n\n{history}Owner: {text}") }
     } else {
@@ -210,13 +240,18 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
 /// and given to the model with the first message.
 pub fn from_task(store: &Path, key: &str) -> Result<Chat> {
     let spec = crate::queue::Queue::open(store, false)?.spec(key)?;
-    let Some(crate::queue::Step::Provider { provider, model, prompt, policy, .. }) =
-        spec.steps.iter().find(|step| matches!(step, crate::queue::Step::Provider { .. })).cloned()
-    else {
+    // The last *attempted* provider may not be the last step in a blocked
+    // multi-step job. Never resume its answer with a later step's permissions.
+    let attempts = crate::resume::prior_attempts(store, key, None);
+    let step = match attempts.last().and_then(|dir| fs::read_to_string(dir.join("step")).ok()) {
+        Some(index) => spec.steps.get(index.parse::<usize>()?),
+        None => spec.steps.iter().find(|step| matches!(step, crate::queue::Step::Provider { .. })),
+    };
+    let Some(crate::queue::Step::Provider { provider, model, prompt, policy, .. }) = step.cloned() else {
         bail!("only a model job can be continued as a chat");
     };
     let request = fs::read_to_string(&prompt).unwrap_or_else(|_| "(the job's request file is no longer there)".into());
-    let answer = asscode_mcp::changes::task_attempts(store, key)
+    let answer = attempts
         .iter()
         .rev()
         .find_map(|attempt| {
@@ -229,10 +264,11 @@ pub fn from_task(store: &Path, key: &str) -> Result<Chat> {
     let mut chat = create(store, provider, model, policy)?;
     chat.title = format!("Continued: {}", spec.title.chars().take(50).collect::<String>());
     chat.context = Some(format!(
-        "This chat continues an earlier AssCode job titled \"{}\".\n\nThe job's request was:\n\n{}\n\nYour answer then was:\n\n{}",
+        "This chat continues an earlier AssCode job titled \"{}\".\n\nThe job's request was:\n\n{}\n\nYour answer then was:\n\n{}\n\n{}",
         spec.title,
         cap(&request),
-        cap(&answer)
+        cap(&answer),
+        crate::resume::context(store, key, None)?.text
     ));
     save(store, &chat)?;
     append(store, &chat.id, &Message { role: "you".into(), text: cap(&request), time: now(), turn: None })?;
@@ -245,6 +281,42 @@ pub fn live(store: &Path, id: &str) -> Option<String> {
     running(store, id)?;
     let (_, turn) = turns(store, id).pop()?;
     fs::read_to_string(turn.join("stream.txt")).ok()
+}
+
+fn turn_prompt(store: &Path, id: &str, number: u32, turn: &Path) -> Result<(String, Vec<PathBuf>)> {
+    let mut prompt = fs::read_to_string(turn.join("prompt.txt")).context("the message is missing")?;
+    let pending: Vec<_> =
+        turns(store, id).into_iter().filter(|(n, _)| *n < number).flat_map(|(_, dir)| updates::pending(&dir)).collect();
+    if !pending.is_empty() {
+        let notes = pending.iter().map(fs::read_to_string).collect::<std::io::Result<Vec<_>>>()?.join("\n");
+        prompt.push_str(&format!(
+            "\n\nUndelivered owner corrections from before this message (the newer request takes precedence):\n{notes}"
+        ));
+    }
+    Ok((prompt, pending))
+}
+
+#[test]
+fn a_late_correction_survives_a_failed_turn_until_delivered() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = dir.path();
+    for provider in [Provider::Claude, Provider::OpenAi, Provider::Ollama] {
+        let chat = create(store, provider, None, None)?;
+        let id = &chat.id;
+        send(store, id, "Read the logs")?;
+        let first = turns(store, id).pop().unwrap().1;
+        updates::steer(&first, "Keep original files")?;
+        for number in [2, 3] {
+            assert_eq!(send(store, id, "Continue")?, number);
+            let (prompt, pending) = turn_prompt(store, id, number, &turns(store, id).pop().unwrap().1)?;
+            assert!(prompt.contains("Continue") && prompt.contains("Keep original files"));
+            if number == 3 {
+                updates::acknowledge(&pending);
+            }
+        }
+        assert!(updates::pending(&first).is_empty());
+    }
+    Ok(())
 }
 
 /// Entry point of a turn worker process: `<exe> --chat-turn STORE ID TURN`. Writes the answer (or why there is
@@ -267,12 +339,13 @@ pub fn turn_worker(store: &Path, id: &str, number: u32) -> i32 {
         }
         let _done = Done(chat_dir.join("running"));
         let mut chat = load(store, id)?;
-        let prompt = fs::read_to_string(turn.join("prompt.txt")).context("the message is missing")?;
+        let (prompt, pending) = turn_prompt(store, id, number, &turn)?;
         let tools = chat.policy.clone().map(|policy| ToolAccess { policy, store: store.to_path_buf() });
         let job = Job { provider: chat.provider, model: chat.model.clone(), prompt, tools };
         let mut session = chat.session.clone();
         let result = asscode_providers::run_chat(&job, &turn, &chat_dir.join("workdir"), &mut session);
         if result.is_ok() {
+            updates::acknowledge(&pending);
             chat.session = session;
         }
         chat.updated = now();

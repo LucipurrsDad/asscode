@@ -17,6 +17,10 @@ pub struct Review {
     target: String,
     branch: String,
     head: String,
+    /// A revision keeps the original isolated worktree and branch. Older saved
+    /// reviews always own the tree under their own attempt.
+    #[serde(default)]
+    tree: Option<PathBuf>,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -58,6 +62,30 @@ fn clean(repo: &Path) -> Result<()> {
 }
 
 impl Review {
+    fn tree(&self, dir: &Path) -> PathBuf {
+        self.tree.clone().unwrap_or_else(|| dir.join("tree"))
+    }
+
+    fn check_head(&self, tree: &Path) -> Result<()> {
+        ensure!(
+            !self.head.is_empty()
+                && git(tree, &["rev-parse", "HEAD"])? == self.head
+                && git(tree, &["symbolic-ref", "HEAD"])? == format!("refs/heads/{}", self.branch),
+            "Conflict: reviewed branch changed"
+        );
+        Ok(())
+    }
+
+    fn earlier(attempt: &Path) -> Vec<PathBuf> {
+        let Ok(key) = fs::read_to_string(attempt.join("task")) else { return vec![] };
+        let Some(store) = attempt.parent().and_then(Path::parent) else { return vec![] };
+        asscode_mcp::changes::task_attempts(store, &key)
+            .into_iter()
+            .take_while(|dir| dir != attempt)
+            .filter(|dir| dir.join("isolation.json").exists())
+            .collect()
+    }
+
     pub fn start(attempt: &Path, policy: &Path, repo: &Path) -> Result<PathBuf> {
         let (profile, fingerprint) = Profile::load(policy)?;
         let repo = repo.canonicalize()?;
@@ -85,7 +113,20 @@ impl Review {
             profile.sandbox_only.is_empty() || relative.as_os_str().is_empty(),
             "nested isolation cannot safely rebase custom sandbox_only globs"
         );
-        let tree = attempt.join("tree");
+        let previous = Self::earlier(attempt).pop().filter(|dir| !dir.join("decision").exists());
+        let continuing = previous.as_ref().map(|dir| Self::load(dir)).transpose()?;
+        let tree = if let (Some(review), Some(dir)) = (&continuing, &previous) {
+            ensure!(
+                review.repo == repo && review.fingerprint == fingerprint && dir.join("branch.diff").is_file(),
+                "Cannot resume: checkout or policy changed, or previous review is incomplete"
+            );
+            let tree = review.tree(dir);
+            clean(&tree)?;
+            review.check_head(&tree)?;
+            tree
+        } else {
+            attempt.join("tree")
+        };
         let text = |path: &Path| -> Result<String> { Ok(serde_json::to_string(path)?) };
         let scoped = attempt.join("isolated.toml");
         fs::write(
@@ -98,12 +139,21 @@ impl Review {
                 serde_json::to_string(&profile.sandbox_only)?
             ),
         )?;
+        if let (Some(mut review), Some(dir)) = (continuing, previous) {
+            Profile::load(&scoped)?;
+            review.tree = Some(tree);
+            review.policy = policy.into();
+            fs::write(attempt.join("isolation.json"), serde_json::to_vec(&review)?)?;
+            fs::write(dir.join("continued"), attempt.as_os_str().as_encoded_bytes())?;
+            return Ok(scoped);
+        }
         clean(&repo)?;
         let target = git(&repo, &["symbolic-ref", "HEAD"])?;
         let base = git(&repo, &["rev-parse", "HEAD"])?;
         let branch = format!("asscode/{}", &asscode_mcp::changes::sha(attempt.as_os_str().as_encoded_bytes())[..20]);
         git(&repo, &["worktree", "add", "-b", &branch, tree.to_str().context("invalid tree path")?, &base])?;
-        let review = Self { repo, policy: policy.into(), fingerprint, base, target, branch, head: String::new() };
+        let review =
+            Self { repo, policy: policy.into(), fingerprint, base, target, branch, head: String::new(), tree: None };
         fs::write(attempt.join("isolation.json"), serde_json::to_vec(&review)?)?;
         Profile::load(&scoped)?;
         Ok(scoped)
@@ -115,8 +165,21 @@ impl Review {
 
     pub fn seal(dir: &Path) -> Result<()> {
         let mut review = Self::load(dir)?;
-        let tree = dir.join("tree");
-        let changes = asscode_mcp::changes::list(&dir.join("undo"))?;
+        let tree = review.tree(dir);
+        ensure!(!dir.join("continued").exists(), "checkout has a newer attempt");
+        if !review.head.is_empty() {
+            review.check_head(&tree)?;
+        }
+        let mut changes = asscode_mcp::changes::list(&dir.join("undo"))?;
+        // Desktop Undo can restore files touched only by an earlier revision.
+        if dir.join("undo-after-review").exists() && review.tree.is_some() {
+            for parent in Self::earlier(dir).into_iter().rev() {
+                if Self::load(&parent)?.branch != review.branch {
+                    break;
+                }
+                changes.extend(asscode_mcp::changes::list(&parent.join("undo"))?);
+            }
+        }
         let paths = changes.iter().map(|c| c.path.as_str()).collect::<std::collections::BTreeSet<_>>();
         for path in paths {
             let rel = Path::new(path);
@@ -142,16 +205,12 @@ impl Review {
     }
 
     pub fn decide(&self, dir: &Path, merge: bool) -> Result<String> {
+        ensure!(!dir.join("continued").exists(), "checkout has a newer attempt");
         ensure!(!dir.join("decision").exists(), "already decided");
         ensure!(Profile::load(&self.policy)?.1 == self.fingerprint, "policy changed; review the checkout manually");
-        let tree = dir.join("tree");
+        let tree = self.tree(dir);
         clean(&tree)?;
-        ensure!(
-            !self.head.is_empty()
-                && git(&tree, &["rev-parse", "HEAD"])? == self.head
-                && git(&tree, &["symbolic-ref", "HEAD"])? == format!("refs/heads/{}", self.branch),
-            "Conflict: reviewed branch changed"
-        );
+        self.check_head(&tree)?;
         if merge {
             clean(&self.repo)?;
             ensure!(git(&self.repo, &["symbolic-ref", "HEAD"])? == self.target, "Conflict: destination branch changed");
@@ -186,6 +245,38 @@ impl Review {
         git(&self.repo, &["worktree", "remove", tree.to_str().context("invalid tree")?])?;
         Ok(result)
     }
+}
+
+#[test]
+fn revision_reuses_only_the_undecided_checkout_and_reviews_the_combined_diff() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("project");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let policy = tmp.path().join("policy");
+    fs::write(&policy, format!("version=1\nworkspace={repo:?}"))?;
+    let first = tmp.path().join("attempts/1");
+    let next = tmp.path().join("attempts/2");
+    for (dir, name) in [(&first, "before"), (&next, "after")] {
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("task"), "same-job")?;
+        let scoped = Review::start(dir, &policy, &repo)?;
+        let tree = Profile::load(&scoped)?.0.workspace;
+        if dir == &next {
+            assert_eq!(fs::read(tree.join("before"))?, b"before");
+            assert!(Review::load(&first)?.decide(&first, true).is_err());
+        }
+        fs::write(tree.join(name), name)?;
+        asscode_mcp::changes::record(&dir.join("undo"), Path::new(name), None, name.as_bytes())?;
+        Review::seal(dir)?;
+        assert!(!repo.join("before").exists());
+    }
+    let diff = fs::read_to_string(next.join("branch.diff"))?;
+    assert!(diff.contains("+before") && diff.contains("+after"));
+    Review::load(&next)?.decide(&next, true)?;
+    assert!(repo.join("before").is_file() && repo.join("after").is_file());
+    Ok(())
 }
 
 #[test]

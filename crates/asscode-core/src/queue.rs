@@ -156,6 +156,7 @@ pub struct Claim {
     pub step_index: usize,
     pub step: Step,
     pub attempt: i64,
+    pub feedback: Vec<String>,
 }
 
 pub struct Queue(Connection);
@@ -400,6 +401,16 @@ impl Queue {
             return Ok(None);
         };
         let step = serde_json::from_str(&definition).context("invalid stored step")?;
+        // Read the review history in the same transaction as admission. A retry of
+        // the revision must not lose the owner's correction to the original task.
+        let mut feedback = tx
+            .prepare(
+                "SELECT reason FROM queue_event WHERE task_key=?1 AND state='needs_revision'
+             AND step_index=?2+1 ORDER BY sequence DESC LIMIT 4",
+            )?
+            .query_map(params![key, step_index], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        feedback.reverse();
         tx.execute(
             "UPDATE task SET state = 'starting', reason = 'step admitted', updated_at = unixepoch()
              WHERE key = ?1",
@@ -408,7 +419,7 @@ impl Queue {
         record(&tx, &key)?;
         let attempt = tx.last_insert_rowid();
         tx.commit()?;
-        Ok(Some(Claim { key, step_index: step_index as usize, step, attempt }))
+        Ok(Some(Claim { key, step_index: step_index as usize, step, attempt, feedback }))
     }
 
     pub fn started(&mut self, key: &str, pid: u32) -> Result<()> {
@@ -538,6 +549,23 @@ impl Queue {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .context("unknown task")?;
+        // A completed job has no next step. Reopen just the final step and
+        // invalidate the previous gameplay report. Keep all original receipts.
+        if matches!((action, state.as_str()), ("revise", "waiting_review") | ("resume", "needs_revision")) {
+            ensure!(finished, "cannot revise an unfinished step");
+            if action == "revise" {
+                tx.execute("UPDATE task SET state='needs_revision', reason=?2 WHERE key=?1", params![key, reason])?;
+                record(&tx, key)?;
+            }
+            tx.execute(
+                "UPDATE task SET state='queued',next_step=step_count-1,gameplay_report=NULL,
+                        cancel_requested=0,updated_at=unixepoch() WHERE key=?1",
+                [key],
+            )?;
+            record(&tx, key)?;
+            tx.commit()?;
+            return Ok(());
+        }
         let (next, cancel_requested) = match (action, state.as_str()) {
             ("approve", "waiting_review") => {
                 let task: TaskSpec = serde_json::from_str(&definition)?;
@@ -546,7 +574,6 @@ impl Queue {
                 }
                 ("approved", false)
             }
-            ("revise", "waiting_review") => ("needs_revision", false),
             ("archive", "approved") => ("archived", false),
             ("resume", "blocked" | "paused" | "failed") if !finished => ("queued", false),
             ("cancel", "starting" | "running") => (state.as_str(), true),
@@ -722,6 +749,41 @@ mod finish_tests {
         assert!(queue.add(task("auto-handoff-2", Some("B"))).is_err());
         queue.add(task("auto-handoff-3", Some("C")))?;
         assert!(other.add(task("auto-handoff-4", Some("D"))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn revision_reruns_the_last_step_with_feedback_and_new_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = Queue::open(&dir.path().join("store"), true)?;
+        queued(&mut queue, "rev");
+        queue.finish("rev", Outcome::Complete, None)?;
+        queue.change("rev", "revise", "Add the empty case")?;
+        assert_eq!(queue.list(true)?[0].state, "queued");
+        let next = queue.claim(true)?.unwrap();
+        assert_eq!(next.feedback, ["Add the empty case"]);
+        assert_eq!(next.step_index, 0);
+        queue.finish("rev", Outcome::Idle, None)?;
+        queue.change("rev", "resume", "keep going")?;
+        assert_eq!(queue.claim(true)?.unwrap().feedback, next.feedback);
+        queue.finish("rev", Outcome::Complete, None)?;
+        assert_eq!(queue.receipts("rev")?.len(), 3);
+        assert_eq!(queue.list(true)?[0].state, "waiting_review");
+        Ok(())
+    }
+
+    #[test]
+    fn retry_recovers_legacy_completed_revisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = Queue::open(&dir.path().join("store"), true)?;
+        queued(&mut queue, "legacy");
+        queue.finish("legacy", Outcome::Complete, None)?;
+        queue
+            .0
+            .execute("UPDATE task SET state='needs_revision',reason='Keep the existing API' WHERE key='legacy'", [])?;
+        record(&queue.0, "legacy")?;
+        queue.change("legacy", "resume", "Retry step")?;
+        assert_eq!(queue.claim(true)?.unwrap().feedback, ["Keep the existing API"]);
         Ok(())
     }
 

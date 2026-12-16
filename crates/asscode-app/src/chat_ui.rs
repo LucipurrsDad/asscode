@@ -211,6 +211,7 @@ fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
     for message in chat::messages(store, &chat.id) {
         let name = match message.role.as_str() {
             "you" => "You",
+            "steer" => "You · correction",
             "model" => model,
             _ => "AssCode",
         };
@@ -855,6 +856,19 @@ pub fn build(
                 return;
             }
             let active = state.borrow().active.clone();
+            if let Some(Tab::Chat(id)) = &active
+                && chat::running(&store, id).is_some()
+            {
+                let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                match chat::steer(&store, id, &text) {
+                    Ok(()) => {
+                        buffer.set_text("");
+                        notice.set_text("Correction saved.");
+                    }
+                    Err(error) => notice.set_text(&format!("{error:#}")),
+                }
+                return;
+            }
             let provider = match &active {
                 Some(Tab::Chat(id)) => chat::load(&store, id).ok().map(|chat| chat.provider),
                 Some(Tab::Draft) => provider_pick.selected().checked_sub(1).and_then(|index| {
@@ -1031,7 +1045,13 @@ pub fn build(
             };
             let busy = chat.as_ref().is_some_and(|chat| chat::running(&store, &chat.id).is_some());
             let undoable = chat.as_ref().map_or(0, |chat| chat::undoable(&store, &chat.id));
-            send.set_sensitive(active.is_some() && !busy);
+            send.set_sensitive(active.is_some());
+            send.set_label(if busy { "Send correction" } else { "Send" });
+            send.set_tooltip_text(Some(if busy {
+                "Send at the next tool result or carry to the next turn (Ctrl+Enter)"
+            } else {
+                "Send (Ctrl+Enter)"
+            }));
             stop.set_visible(busy);
             undo.set_visible(undoable > 0 && !busy);
             evidence.set_visible(chat.is_some());
@@ -1046,7 +1066,10 @@ pub fn build(
                     .as_ref()
                     .and_then(|chat| chat::turns(&store, &chat.id).pop())
                     .is_some_and(|(_, dir)| dir.join(asscode_providers::CHECKING).exists());
-            hint.set_text(if checking {
+            let delivery = chat.as_ref().and_then(|chat| chat::delivery(&store, &chat.id));
+            hint.set_text(if let Some(status) = delivery {
+                status
+            } else if checking {
                 "Safety check before the first answer… (Stop ends it)"
             } else if busy {
                 "Answering… (Stop ends it)"

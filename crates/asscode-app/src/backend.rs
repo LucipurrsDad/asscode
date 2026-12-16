@@ -182,6 +182,7 @@ pub struct View {
     pub branch: bool,
     pub can_archive: bool,
     pub can_resume: bool,
+    pub can_steer: bool,
     pub can_cancel: bool,
     pub can_attach: bool,
     pub can_decide: bool,
@@ -439,7 +440,7 @@ impl Backend {
                 let report = asscode_mcp::changes::undo_task(&self.store, &key)?;
                 for dir in attempts {
                     fs::write(dir.join("undo-after-review"), [])?;
-                    if dir.join("branch.diff").exists() {
+                    if dir.join("branch.diff").exists() && !dir.join("continued").exists() {
                         asscode_core::isolation::Review::seal(&dir)?;
                     }
                 }
@@ -475,6 +476,14 @@ impl Backend {
                     is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
+                if decision == "steer" {
+                    let queue = Queue::open(&self.store, false)?;
+                    let attempt = asscode_mcp::changes::task_attempts(&self.store, &key).pop().context("no attempt")?;
+                    let task = queue.list(true)?.into_iter().find(|t| t.key == key).context("no task")?;
+                    ensure!(can_steer(&task, &attempt), "this step is no longer taking corrections");
+                    asscode_mcp::updates::steer(&attempt, &reason)?;
+                    return Ok("Correction saved. Delivery status is in the job details.".into());
+                }
                 if matches!(decision.as_str(), "merge" | "discard") {
                     let queue = Queue::open(&self.store, false)?;
                     ensure!(
@@ -499,7 +508,9 @@ impl Backend {
                     "approve" => "Approved. The job is now in History.".to_owned(),
                     "archive" => "Archived. The job is now in History.".to_owned(),
                     "cancel" => "Cancel requested. A finished or stopped job goes to History.".to_owned(),
-                    "revise" => "Marked as needing revision; it stays in Review with your note.".to_owned(),
+                    "revise" => {
+                        "Revision queued with your feedback. The previous attempt is in the evidence page.".to_owned()
+                    }
                     "resume" => "Queued again: the job is back in the Work queue.".to_owned(),
                     other => format!("Decision recorded: {other}."),
                 })
@@ -754,7 +765,8 @@ impl Backend {
         let state = task.state.as_str();
         view.can_review = state == "waiting_review";
         view.can_archive = state == "approved";
-        view.can_resume = matches!(state, "paused" | "blocked" | "failed") && task.next_step < task.step_count;
+        view.can_resume = state == "needs_revision"
+            || (matches!(state, "paused" | "blocked" | "failed") && task.next_step < task.step_count);
         view.can_cancel = !task.cancel_requested
             && matches!(
                 state,
@@ -789,7 +801,12 @@ impl Backend {
             .rev()
             .find(|dir| fs::read_to_string(dir.join("task")).is_ok_and(|key| key == task.key))
         {
+            view.can_steer = can_steer(task, &attempt);
+            if let Some(status) = asscode_mcp::updates::status(&attempt) {
+                view.detail.insert_str(0, &format!("{status}\n\n"));
+            }
             for (file, label) in [
+                ("feedback.txt", "Revision requests"),
                 ("usage.txt", "Usage"),
                 ("review/usage.txt", "Review usage"),
                 ("plan.json", "Plan"),
@@ -1070,6 +1087,13 @@ pub(crate) fn brief_prompt(text: &str, plan_only: bool) -> String {
          done or still needs the owner (for example a step that needs an action only the owner can take)."
     };
     format!("{instruction}\n\n---\n\n{text}")
+}
+
+fn can_steer(task: &Task, attempt: &Path) -> bool {
+    task.state == "running"
+        && !task.cancel_requested
+        && !attempt.join("input-closed").exists()
+        && fs::read_to_string(attempt.join("step")).ok().and_then(|s| s.parse().ok()) == Some(task.next_step)
 }
 
 fn task_status(task: &Task) -> String {

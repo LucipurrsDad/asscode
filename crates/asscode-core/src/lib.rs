@@ -6,5 +6,6 @@ pub mod github;
 pub mod isolation;
 mod job;
 pub mod queue;
+mod resume;
 pub mod supervisor;
 pub mod validation;

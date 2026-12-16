@@ -634,6 +634,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let discard = gtk::Button::with_label("Discard");
     let approve = gtk::Button::with_label("Approve");
     let revise = gtk::Button::with_label("Request revision");
+    revise.set_tooltip_text(Some("Requeue the last step with your feedback and keep the earlier evidence"));
+    let steer = gtk::Button::with_label("Send correction");
+    steer.set_widget_name("steer-job");
+    steer.set_tooltip_text(Some("Deliver at the next AssCode tool result, or on retry if this answer ends first"));
     let archive = gtk::Button::with_label("Archive");
     let retry = gtk::Button::with_label("Retry step");
     let cancel = gtk::Button::with_label("Cancel task");
@@ -663,6 +667,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         &discard,
         &approve,
         &revise,
+        &steer,
         &archive,
         &retry,
         &cancel,
@@ -1768,6 +1773,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (&discard, "discard"),
         (&approve, "approve"),
         (&revise, "revise"),
+        (&steer, "steer"),
         (&archive, "archive"),
         (&retry, "resume"),
         (&cancel, "cancel"),
@@ -2073,6 +2079,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         discard,
         approve,
         revise,
+        steer,
         archive,
         retry,
         cancel,
@@ -2313,6 +2320,7 @@ struct Widgets {
     discard: gtk::Button,
     approve: gtk::Button,
     revise: gtk::Button,
+    steer: gtk::Button,
     archive: gtk::Button,
     retry: gtk::Button,
     cancel: gtk::Button,
@@ -2352,9 +2360,15 @@ impl Widgets {
         self.merge.set_visible(view.branch && view.can_review);
         self.discard.set_visible(view.branch);
         self.approve.set_visible(queue && view.can_review && !view.branch);
-        self.revise.set_visible(queue && view.can_review && !view.branch);
+        self.revise.set_visible(queue && view.can_review);
+        self.steer.set_visible(queue && view.can_steer);
+        self.reason.set_placeholder_text(Some(if view.can_steer {
+            "Correction for the running job, or reason to cancel"
+        } else {
+            "Reason for the decision"
+        }));
         self.archive.set_visible(queue && view.can_archive);
-        self.retry.set_visible(queue && view.can_resume && !view.branch);
+        self.retry.set_visible(queue && view.can_resume);
         self.cancel.set_visible(queue && view.can_cancel && !view.branch);
         self.undo.set_visible(queue && view.undoable > 0);
         self.continue_chat.set_visible(queue && view.can_continue);

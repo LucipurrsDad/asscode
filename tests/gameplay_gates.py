@@ -141,6 +141,16 @@ def verify_queue(root, rule, report):
             queue("gameplay-evidence", "gameplay", receipt, code=1)
             receipt.write_text(json.dumps(report))
             assert queue("gameplay-evidence", "gameplay", receipt)["runtime_passed"] == 1
+            queue("revise", "gameplay", "Repeat the final step")
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                task, = queue("list")["tasks"]
+                if task["state"] == "blocked":
+                    break
+                time.sleep(0.03)
+            assert task["state"] == "blocked" and task["next_step"] == 1, task
+            queue("approve", "gameplay", "Earlier attachment is no longer sufficient", code=1)
+            assert queue("gameplay-evidence", "gameplay", receipt)["runtime_passed"] == 1
             (workspace / "README").write_text("Changed workspace after collecting evidence.\n")
             queue("approve", "gameplay", "Reject stale workspace", code=1)
             (workspace / "README").write_text("Synthetic workspace used to verify the native queue gate.\n")

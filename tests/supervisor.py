@@ -48,6 +48,10 @@ class Ollama(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         size = int(self.headers.get("Content-Length", 0))
+        if self.path == "/api/chat" and 0 < size <= 16384:
+            self.server.prompts.append(json.loads(self.rfile.read(size))["messages"][0]["content"])
+            self.answer({"message": {"content": '{"status":"done","detail":"fixture result"}'}, "done": True})
+            return
         if self.path != "/api/generate" or not 0 < size <= 16384:
             self.send_error(400)
             return
@@ -190,6 +194,12 @@ def run_tests(server, operator_tools):
         wait_for(lambda: state("needs-gpu", "waiting_review"))
         assert state("unblocks-after-review", "queued")
         assert len(queue("receipts", "first")) == 2
+        queue("revise", "first", "Check the last step again")
+        wait_for(lambda: state("first", "waiting_review"))
+        assert len(queue("receipts", "first")) == 3
+        assert state("unblocks-after-review", "queued")
+        assert any(e["key"] == "first" and e["state"] == "needs_revision"
+                   and e["reason"] == "Check the last step again" for e in queue("events"))
         queue("approve", "first", "fixture reviewed by test")
         queue("archive", "first", "approved fixture archived")
         wait_for(lambda: state("unblocks-after-review", "waiting_review"))
@@ -226,7 +236,22 @@ def run_tests(server, operator_tools):
     assert state("graceful-stop", "paused")
 
     if not operator_tools:
+        # Exercise the actual provider prompt after a review, with no external account or model.
+        prompt = Path("/work/review-request")
+        prompt.write_text("Check this fixture submission")
+        server.prompts = []
+        step = dict(kind="provider", provider="ollama", model=MODEL, prompt=str(prompt), timeout_secs=20)
+        queue("add", data=definition("feedback", steps=[step]))
+        with service():
+            wait_for(lambda: state("feedback", "waiting_review"))
+            queue("revise", "feedback", "Add the missing fixture detail")
+            wait_for(lambda: state("feedback", "waiting_review"))
+            assert len(server.prompts) == 2
+            assert "Add the missing fixture detail" not in server.prompts[0]
+            assert all(text in server.prompts[1] for text in (
+                "Check this fixture submission", "Add the missing fixture detail", "fixture result", "fresh checks"))
         print(json.dumps({
+            "revision_reached_the_provider_with_previous_result": True,
             "concurrent_submissions": 12, "unique_first_task": 1,
             "priority_resource_skip": True, "automatic_next_step": True,
             "approval_gates_dependencies_and_archive": True, "second_supervisor_rejected": True,

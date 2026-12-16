@@ -430,6 +430,16 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
         calls_html(&runs.iter().flat_map(|run| run.calls.clone()).collect::<Vec<_>>())
     );
     body.push_str(&changes_html(&runs));
+    for dir in &dirs {
+        for correction in asscode_mcp::updates::history(dir) {
+            let _ = write!(
+                body,
+                "<section class=\"card\"><h2>Owner correction · attempt {}</h2><pre>{}</pre></section>",
+                escape(&dir.file_name().unwrap_or_default().to_string_lossy()),
+                escape(&correction)
+            );
+        }
+    }
     if let Some(prompt) = spec.as_ref().and_then(|spec| {
         spec.steps.iter().find_map(|step| match step {
             crate::queue::Step::Provider { prompt, .. } => fs::read_to_string(prompt).ok(),
@@ -519,6 +529,7 @@ pub fn chat_page(store: &Path, id: &str) -> Result<PathBuf> {
     for message in chat::messages(store, id) {
         let who = match message.role.as_str() {
             "you" => "You",
+            "steer" => "You · correction",
             "model" => "Model",
             _ => "AssCode",
         };
