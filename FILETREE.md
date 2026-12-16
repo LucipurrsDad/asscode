@@ -14,14 +14,18 @@ asscode/
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions; progress.rs (qualify rows)
 │   ├── asscode-context/       # Shared context from other apps: built-in rules (lib.rs), deny list (guard.rs), finding and reading files (read.rs), history search (history.rs)
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision, chats (chat.rs), evidence pages (evidence.rs)
-│   │   ├── src/checks.rs      # Interpret check receipts from the current attempt and explain verification in Review
+│   │   ├── src/resume.rs      # Build retry context from earlier attempts, plan, decisions and corrections
 │   │   ├── src/supervisor.rs  # Worker lifecycle, activity sampling, idle pause and hard deadlines
-│   │   ├── src/queue.rs       # Durable task states, receipts and manual Resume of the unfinished step
+│   │   ├── src/queue.rs       # Durable states, receipts, owner feedback, resume and revision requeue
 │   │   ├── src/isolation.rs   # Supervisor-managed Git worktrees, checkpoint diffs and owner decisions
 │   │   ├── src/github.rs      # GitHub for the owner through gh: read, clone, reviewed push, pull requests
 │   │   └── src/job.rs         # Plan restoration, usage readings, result contracts and advisory review
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, parallel workspace scan (scan.rs), web helper (web/asscode_web.py), qualification suite, client of its own server for local models (client.rs)
-│   │   └── src/lsp.py         # Embedded JSON-RPC client for sandboxed rust-analyzer queries
+│   │   ├── src/checks.rs      # Shared live and final check interpretation from the private audit
+│   │   ├── src/patch.rs       # Preflight, preview, grouped write and undo for multi-file edits
+│   │   ├── src/recipes.rs     # Project-specific commands saved by request against successful audit receipts
+│   │   ├── src/updates.rs     # Owner correction delivery, scoped background discovery and completion notices
+│   │   └── src/lsp.py         # Embedded JSON-RPC client for sandboxed rust-analyzer and clangd queries
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama with its tool loop (local_tools.rs), admission, live transcripts
 │   │   └── src/lib.rs         # Provider calls and content-free model.progress markers for Claude job attempts

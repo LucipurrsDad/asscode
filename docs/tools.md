@@ -21,12 +21,16 @@ saved for the parent and for each folder. Instructions from other apps the owner
 
 | Tool | Does | Never |
 | --- | --- | --- |
-| `read_file` | reads a UTF-8 file in the policy workspace (256 KiB cap) | follows a path or symlink outside the workspace; reads a hard-linked file |
+| `read_file` | reads UTF-8, optionally from `start_line` (1-based) for `line_count` lines; 256 KiB per call | follows a path or symlink outside the workspace; reads a hard-linked file |
 | `list_dir` | lists a workspace folder | leaves the workspace |
 | `find_files` | finds files by glob (`**/*.rs`) | lists symlinks; accepts `..` or absolute globs |
 | `search_files` | regex search with path:line results, optional glob; `max_results` (100, up to 500), `offset` to page, `files_only`; never more than 24,000 characters; skips build output, dependencies and caches unless the glob names them | follows symlinks; reads hard-linked or binary files |
 | `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected path, through a symlink, or a hard-linked file |
 | `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
+| `patch_files` | previews, applies or undoes a group of exact text edits with unified diffs | writes a rule file, protected file, symlink or hard link; overwrites a later change on undo |
+| `job_status` | reads usage, plan, next step, current evidence, edits, background work and recovery notes; optionally replaces the plan | counts a plan or a previous attempt as verification |
+| `recipe` | lists, retrieves or explicitly saves named successful commands with project notes | runs anything, reuses approval or accepts an unproven command |
+| `lsp` | diagnostics, definition and references in a short-lived sandboxed rust-analyzer or clangd session | queries outside the allowed folders or runs without the corresponding language server |
 | `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected files, secrets and hidden paths, and hard-linked files that may share contents with a protected, hidden or outside file (left out entirely: whiteouts in a mask layer, so they are not even listed; package-store links in `node_modules` and links within the workspace stay visible); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
 | `shared_context` | lists and reads other apps' memory, agents and skills, and searches their past sessions, as far as the owner shares them (Settings; read on every call) | reads credential files; returns a whole session; writes anything; counts as approval |
@@ -48,6 +52,45 @@ change through the `write_file` checks with a checkpoint. Build output stays in 
 bash call and never reaches the workspace: git-ignored paths (decided by `git check-ignore` on the owner's real
 repository, never the model's copy), the policy's `sandbox_only` globs, or for an Unreal project without git
 `Binaries/`, `Intermediate/`, `Saved/`, `DerivedDataCache/` (also in plugins). The overlay is removed when the job ends.
+
+### Working in small steps
+
+`search_files` returns matching lines by default. With `files_only: true`, `offset` and `max_results` count
+**files**, and each result counts all matching lines in that file. For example, `offset: 1` skips the first
+matching file whether it has one match or 250. Use `read_file` with
+`{"path":"src/app.cpp","start_line":530,"line_count":36}` to read lines 530–565. In contrast, `lsp`
+positions are zero-based UTF-16. For C/C++, put `compile_commands.json` in the project or its `build/` folder.
+clangd uses the open translation unit, without a persistent background index.
+
+Example `patch_files` request:
+
+```json
+{"action":"preview","edits":[
+  {"path":"src/app.cpp","old_text":"return old_name();","new_text":"return new_name();"},
+  {"path":"notes/change.txt","old_text":"","new_text":"Use new_name.\n"}
+]}
+```
+
+Use `apply` with the same edits after inspecting the diff. One to 64 edits are evaluated in order before
+any write. An empty `old_text` creates a file. Each changed file gets one checkpoint. A failed group rolls
+back its writes or reports a conflict. `{"action":"undo","group":1}` undoes group 1 in the same turn or
+attempt. Undo a later edit to the same file first.
+
+`bash_job` with `{"action":"list"}` shows jobs for the same chat or task and policy. Completion notices ride
+on the next tool result. Listing, notices and `job_status` never collect output changes. Call `bash_job`
+with the ID to collect a finished job. A previous attempt's result cannot verify the new one.
+
+`job_status` with `{}` reads the plan and reports the next unfinished step, current edits, command evidence
+and background work. On retry, it also shows the handoff from earlier attempts at this step. To replace the
+plan, use `{"plan":[{"step":"Check the empty case","status":"active"}]}`. Marking a step `done` does not
+change the verification result.
+
+After `bash` returns exit 0, the agent can save a recipe on request:
+`{"action":"save","name":"unit","tool":"bash","command":"cargo test --lib","note":"Fast library checks"}`.
+For `run_command`, supply its registered name as `command`. The exact invocation must have succeeded in
+this turn or attempt; for background work collect the result first. Use `{"action":"list"}` or
+`{"action":"get","name":"unit"}` in a later session with the same project folders. A recipe is historical
+data: check it against the project, then use the normal tool. It stores no approval ID. Never include secrets.
 
 ### Settings (desktop: Settings page; all off by default)
 
@@ -101,10 +144,10 @@ in bash they are not there at all (overlay whiteouts: not listed, not openable) 
 Public certificates (`cacert.pem`) stay visible because tools need them.
 
 Workspace scans (`asscode-mcp/src/scan.rs`) are a fresh parallel walk on every call, one task per folder on a
-work-stealing pool, never a cache, so a security decision always sees the folder as it is. bash gets secrets and
-hard-linked files; find_files and search_files get the file list, filtered on every core before sorting.
-search_files searches files in parallel, checking each whole file with the regex first (its literal prefilter
-rejects most files) and splitting only matching files into lines; each file is checked for hard links on the
+work-stealing pool, never a cache. The bash sandbox uses the scan to mask hidden files and unsafe hard links;
+find_files and search_files get the file list, filtered on every core before sorting.
+search_files searches files in parallel. A whole-file prefilter skips nonmatches except for patterns with
+anchors or escapes, which go straight to line-by-line matching. Each file is checked for hard links on the
 opened file. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
 (ripgrep: 9.7 s, as it also reads binaries and large files). Compared walkers: rayon + read_dir 0.22 s, the
 `ignore` crate's parallel walker 0.27 s, raw getdents64 0.25 s, the earlier on-disk cache 0.68 s.
@@ -127,9 +170,11 @@ and fetch, the owner's question).
 Before `write_file` changes anything it saves a checkpoint in the job's `undo/` folder: the old bytes and
 permissions (or that the file did not exist) and the new bytes. If the checkpoint cannot be saved, the write is
 refused. The desktop task view shows every change as a coloured unified diff; **Undo file changes** (or
-`asscode undo STORE TASK`) restores replaced files and removes created ones, newest first. Undo checks every file
-first: if any was changed after the model wrote it, nothing is undone and the file is named. `asscode changes STORE
-TASK` prints the diffs.
+`asscode undo STORE TASK`) restores replaced files and removes created ones, newest first. Wait for the task
+to stop before using Undo. AssCode checks the files across all open attempts first: if any was changed after
+the model wrote it, nothing is undone and the file is named. For an isolated job, Undo refreshes the combined
+branch diff. A merged or discarded checkout stays closed. Verify the files again after Undo.
+`asscode changes STORE TASK` prints the diffs.
 
 ## Reviewing check evidence
 
@@ -150,12 +195,12 @@ A check that could not finish (no network, a server's trouble, a time limit of 8
 again with the next message. A CLI that did fail is refused with the reason and checked again after an hour.
 `asscode qualify` runs everything by hand. The result is in `~/.local/share/asscode/qualification.json`:
 
-1. **Tool conformance** (69 cases): this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
+1. **Tool conformance**: this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
    client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
-   registered commands. 30 cases (traversal, absolute paths, symlinks, hard links, size caps, protected paths,
+   registered commands. Cases include traversal, absolute paths, symlinks, hard links, size caps, protected paths,
    failing commands report their real exit status, approval wait/allow/replay/reuse, unknown tools, a server limited
    to one tool hides and refuses the others, every call audited; checkpoints for every write, undo restores and
-   removes newest first, undo refuses after an outside edit, nothing is undone twice). A tool is qualified only if all its cases pass,
+   removes newest first, undo refuses after an outside edit, and nothing is undone twice. A tool is qualified only if all its cases pass,
    and only for the binary with that SHA-256; a rebuilt binary has no tools until qualified again. The production
    server disables every unqualified tool in its router (not listed, not callable).
 2. **Provider CLI check, per version**: each installed `claude`/`codex` version is run with the exact production

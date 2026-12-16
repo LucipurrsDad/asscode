@@ -242,7 +242,7 @@ On the **Handoffs** page, choose a folder for your **High**, **Normal** and **Lo
 - What is in the folders is the work. A brief needs no registration, and nothing a handoff ledger says about it (done, in progress, archived) holds it back. A ledger only lends its titles and is never written. README, SESSION and FILETREE files are not briefs.
 - A brief is given to one job. To run it again, use **Queue this brief**.
 - The line under the switch always says what it is doing or waiting for, and names files it cannot use: empty, longer than 60 KiB, not text, rule files, or names that look like a secret.
-- If one of its jobs fails, is blocked or needs a revision, it stops there until you choose **Retry step** or **Cancel task** in Review, because the next brief may build on it.
+- A failed, paused or blocked job holds the queue for **Retry step** or **Cancel task** in Review. **Request revision** queues the final step again with your note. Jobs left in **Needs revision** by older builds can use **Retry step**.
 
 The queue runs one handoff at a time, including ones you queue yourself. Unrelated jobs can still use other slots.
 
@@ -257,15 +257,18 @@ The **GitHub** page works on repositories in your Folders:
 - **Prepare push** shows the commits, files and changes of the current branch, with a warning for files that look like secrets. Nothing is sent until you press **Push**, and then exactly what was shown goes, or nothing if anything changed since. It never forces, never overwrites someone else's commits, pushes no tags and runs no hooks. Commit your changes first; AssCode does not commit for you.
 - **Open pull request…** appears for a branch that is on GitHub.
 
-### Agent features (1.0.4)
+### Working with an agent
 
 [The review page](docs/gate5-review.html) lists what the tests establish and what still needs real jobs.
 
 - In **New job**, enable tools and optionally enter the absolute path of a clean Git root in a writable folder. Tool paths are relative to a separate worktree. Its policy omits registered commands and external servers. In **Review**, inspect the branch diff and choose **Merge** or **Discard**. Both retain the branch. A dirty destination, changed branch or overlapping paths can block a merge. Approval remains a separate owner action.
 - Choose a different cloud provider for an optional advisory review. The reviewer receives up to 48,000 characters of diff without tools. This sends project changes to that provider and uses its allowance. The option defaults to off.
 - **Usage** shows a bar for every plan window (Claude 5 h and week, model-scoped limits such as Claude Fable, ChatGPT) with the time to its reset, and whether jobs are admitted; the sidebar shows the same bars on every page. The Usage Meter ships with AssCode: its helper runs at login as `asscode-usage-meter.service` with plan limits on, and the Plasma widget (`local.usagemeter`) reads the same readings. For strict admission, set `admission = "usage-meter"` in `providers.toml`. The supervisor polls every three seconds. Meter latency and requests already in flight can affect how soon it stops a job.
-- With qualified tools, `job_status` reads the allowance and updates the stored plan. Each step has a `step` and a `status` of `pending`, `active`, `done` or `blocked`. A retry copies the latest plan. The model must update it. A retry does not restore a discarded checkout.
-- `lsp` needs `/usr/bin/rust-analyzer` and successful qualification. Positions use zero-based lines and UTF-16 columns. The available operations are `diagnostics`, `definition` and `references`.
+- While the agent is working, type up to 2,000 characters in the chat box or the running job's reason field and choose **Send correction**. AssCode shows when a correction is pending and sends it with the next AssCode tool result. If the answer ends first, the correction travels with the next chat message or **Retry step**. A job with an undelivered correction stops for retry.
+- In Review, enter feedback and choose **Request revision**. Retries and revisions get the latest plan, changed paths, recent commands, decisions, blockers and previous check outcome. A revision keeps the task and its evidence, continues an undecided isolated checkout and starts with no passing check. A discarded checkout stays discarded.
+- With qualified tools, `job_status` shows the allowance, plan, changed files, outstanding jobs, prior context and live verification. Each plan entry has a `step` and a `status` of `pending`, `active`, `done` or `blocked`. The model updates the plan. See [tool examples](docs/tools.md#working-in-small-steps) for line ranges, multi-file patches and background results.
+- Ask the agent to save a successful command as a named **project recipe** with a note. Later sessions can look it up and rerun it through the usual sandbox and approvals.
+- `lsp` uses `/usr/bin/rust-analyzer` for Rust and `/usr/bin/clangd` or `/usr/local/bin/clangd` for C/C++ sources and headers. Install the server you need and qualify the tools. `diagnostics`, `definition` and `references` use zero-based lines and UTF-16 columns.
 - Provider jobs must end with a raw JSON line such as `{"status":"blocked","detail":"Missing project fixture"}`. Other statuses are `done` and `failed`. Review warns when a completion lacks recognized check evidence. Inspect the actual tool results before approval.
 
 The supervisor starts with the desktop. When you close the window it stops,

@@ -14,7 +14,7 @@ user's shell is never inherited), in an empty private working directory, with a 
 
 ## Honest answers
 
-Jobs have no tools (the CLIs' own tools are off so AssCode's policy stays in charge). Every job gets standing rules
+The CLIs' own tools are off. Jobs with tools get the qualified roster for their provider and build, plus any owner-enabled external tools. Jobs without tools get standing rules
 (`JOB_RULES`, passed to Claude with `--append-system-prompt`, prepended for Codex and Ollama): no tools, no imitation
 tool calls, no facts about files or systems that are not in the given text ("to verify" instead), and a short
 **Summary** first. A model that still writes imitation tool calls is stopped after three; an answer containing any is
@@ -61,10 +61,12 @@ either a tool call or the answer. Tool calls go to the same `asscode _mcp` serve
 every round is one guarded request (lock, GPU check, unload afterwards).
 
 - **Tools offered:** read_file, list_dir, find_files, search_files, write_file, edit_file, bash, list_commands,
-  run_command, remember. Not offered: web search/fetch (results do not fit), view_image, open_path, ask_owner, bash_job.
+  run_command, remember, recipe. The local loop keeps a small, bounded schema; it omits nested patch and plan inputs, background control, LSP, web, images and owner dialogs.
 - **Context:** the guard leaves Ollama at its default 4,096 tokens (its VRAM check assumes that) and Ollama rejects a
   longer prompt, so each prompt is built to 8,000 characters: compact tool list, the owner's instructions up to 2,400
-  characters (cut with a note), the newest tool results in full and older ones as a line, long chats cut from the front.
+  characters (cut with a note), recent tool results up to 1,400 characters each and older ones as a line, long chats cut
+  from the front. The latest revision request and undelivered corrections get space separate from tool results.
+  If they cannot fit, the run stops and the corrections stay pending.
 - **Bounded replies:** every string in the schema has a maximum length (file content 2,400 characters, answer 2,000),
   so a reply always ends. A call whose value hit its limit was cut mid-value and is refused back to the model, never run.
 - **Stops:** the same call three times in a row, three unusable replies, or 24 rounds.
