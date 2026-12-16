@@ -1,8 +1,8 @@
 use crate::{
     APP_ID,
     backend::{
-        Action, Backend, PAGE_CHAT, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS, PAGE_USAGE, Row,
-        View, brief_prompt, is_task_page,
+        Action, Backend, PAGE_CHAT, PAGE_GITHUB, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS,
+        PAGE_USAGE, Row, View, brief_prompt, is_task_page,
     },
     glass,
     theme::{self, Appearance, MATERIALS},
@@ -104,7 +104,13 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
                 true
             }
             Ok(Request::Act(action)) => {
-                if matches!(action, Action::AutoHandoffs(_) | Action::Service(true)) {
+                if matches!(
+                    action,
+                    Action::AutoAssign(_)
+                        | Action::AutoModel(_)
+                        | Action::PriorityFolder { .. }
+                        | Action::Service(true)
+                ) {
                     next_auto = std::time::Instant::now();
                 }
                 let composing = matches!(action, Action::Local { .. } | Action::TaskJson(_));
@@ -134,7 +140,7 @@ fn worker(mut backend: Backend, requests: Receiver<Request>, updates: Sender<Upd
             }
         }
         let auto_changed = if std::time::Instant::now() >= next_auto {
-            next_auto = std::time::Instant::now() + Duration::from_secs(15);
+            next_auto = std::time::Instant::now() + Duration::from_secs(3);
             backend.poll_auto()
         } else {
             false
@@ -270,7 +276,7 @@ fn edit_text(view: &gtk::TextView) -> String {
     buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
 }
 
-fn show_notice(label: &gtk::Label, result: Result<String>) {
+pub(crate) fn show_notice(label: &gtk::Label, result: Result<String>) {
     if result.is_err() {
         label.add_css_class("error-notice");
     } else {
@@ -293,11 +299,27 @@ fn enqueue(send: &Sender<Request>, control: &RefCell<Controls>, notice: &gtk::La
     }
 }
 
+/// A provider and model for automatic work; None is `AUTO_PLAN`.
+type ModelChoice = Option<(String, String)>;
+/// The first choice of model for automatic work.
+const AUTO_PLAN: &str = "Automatic: whichever plan has the most left";
+
+#[cfg(test)]
+thread_local!(static TEST_SEND: RefCell<Option<Sender<Request>>> = const { RefCell::new(None) });
+
+/// What a dialog would send (tests cannot drive the file dialogs).
+#[cfg(test)]
+pub(crate) fn act_for_test(action: Action) {
+    TEST_SEND.with(|slot| slot.borrow().as_ref().expect("an open window").send(Request::Act(action)).ok());
+}
+
 pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) -> Result<()> {
     let backend = Backend::open(store.clone())?;
     let appearance = Rc::new(RefCell::new(Appearance::load(&store)?));
     let (send, requests) = mpsc::channel();
     let closer = send.clone();
+    #[cfg(test)]
+    TEST_SEND.with(|slot| *slot.borrow_mut() = Some(send.clone()));
     let (updates, receive) = mpsc::channel();
     thread::spawn(move || worker(backend, requests, updates));
     let controls =
@@ -374,6 +396,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (1, "Handoffs"),
         (2, "Approvals"),
         (3, "Folders"),
+        (PAGE_GITHUB, "GitHub"),
         (PAGE_MEMORY, "Memory"),
         (PAGE_USAGE, "Usage"),
         (4, "Appearance"),
@@ -526,27 +549,60 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     // No typed paths: folders and files come from the standard GTK dialogs, everything else from the selection.
     let files = vertical(6);
     let files_top = horizontal(5);
-    let import = gtk::Button::with_label("Choose folder…");
-    import.set_widget_name("import-handoffs");
     let attach = gtk::Button::with_label("Attach gameplay evidence…");
-    for button in [&import, &attach] {
-        files_top.append(button);
-    }
+    files_top.append(&attach);
     files.append(&files_top);
     let sessions = vertical(5);
-    let auto_row = horizontal(6);
-    let auto_names = gtk::StringList::new(&["Choose plan and model…"]);
-    let auto_models = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
-    let auto_pick = gtk::DropDown::builder().model(&auto_names).hexpand(true).build();
-    auto_pick.set_widget_name("handoff-model");
-    let auto_button = gtk::Button::with_label("Auto-assign · Off");
-    auto_button.set_widget_name("auto-assign-handoffs");
-    auto_button.set_tooltip_text(Some("Use tools on open registered briefs in this folder while the window is open. Switching off stops new assignments and keeps existing jobs."));
-    auto_row.append(&auto_pick);
-    auto_row.append(&auto_button);
+    // Which folder holds which priority; the list on the left and automatic assignment both follow from it.
+    let mut folder_rows = Vec::new();
+    for (index, level) in crate::backend::LEVELS.iter().enumerate() {
+        let row = horizontal(6);
+        let name = label(&format!("{level} priority"), "detail-title");
+        name.set_width_chars(15);
+        let path = label("", "muted");
+        path.set_widget_name(&format!("priority-folder-{index}"));
+        path.set_hexpand(true);
+        path.set_wrap(false);
+        path.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+        let choose = gtk::Button::with_label("Choose folder…");
+        choose.set_widget_name(&format!("choose-priority-{index}"));
+        let clear = gtk::Button::with_label("Clear");
+        clear.set_widget_name(&format!("clear-priority-{index}"));
+        clear.set_tooltip_text(Some("Stop using this folder here. Its files are not touched."));
+        for widget in [name.upcast_ref::<gtk::Widget>(), path.upcast_ref(), choose.upcast_ref(), clear.upcast_ref()] {
+            row.append(widget);
+        }
+        sessions.append(&row);
+        folder_rows.push((path, choose, clear));
+    }
+    let auto_row = horizontal(10);
+    let auto_title = label("Automatic self assign", "detail-title");
+    let auto_switch = gtk::Switch::new();
+    auto_switch.set_widget_name("auto-assign");
+    auto_switch.set_valign(gtk::Align::Center);
+    auto_title.set_mnemonic_widget(Some(&auto_switch));
+    auto_switch.update_property(&[gtk::accessible::Property::Label("Automatic self assign")]);
+    auto_row.append(&auto_title);
+    auto_row.append(&auto_switch);
     sessions.append(&auto_row);
+    let model_row = horizontal(10);
+    let model_names = gtk::StringList::new(&[AUTO_PLAN]);
+    let model_pick = gtk::DropDown::builder().model(&model_names).hexpand(true).build();
+    model_pick.set_widget_name("auto-model");
+    model_row.append(&label("Model it may use", "detail-title"));
+    model_row.append(&model_pick);
+    sessions.append(&model_row);
+    let auto_about = label(
+        "Switched on, AssCode starts on the briefs in these folders right away, one at a time: high priority first, then \
+         normal, then low. Every .md file in them counts. Jobs show up in Work queue, and finished work waits for you in \
+         Review. It works while this window is open.",
+        "muted",
+    );
+    auto_about.set_wrap(true);
+    sessions.append(&auto_about);
     let auto_note = label("", "muted");
-    auto_note.set_max_width_chars(58);
+    auto_note.set_widget_name("auto-status");
+    auto_note.set_wrap(true);
     sessions.append(&auto_note);
     let capture_row = horizontal(5);
     let capture = gtk::Button::with_label("Save conversation export…");
@@ -857,6 +913,10 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          "Lets a model's bash commands use the graphics card, for example to render in Blender, run a Vulkan tool or bake \
           textures. Commands then also see the system's hardware information (read-only). They share the GPU with \
           everything else on this computer, Unreal included."),
+        ("announce", "Let models notify me and speak",
+         "Lets a model show you a short desktop notification and, when you asked for it, say it aloud (tell_owner; speech \
+          needs espeak-ng). At most 3 a minute for each job or chat, always titled \"A model says\", while this window is \
+          open. While it is off, AssCode asks you when a model wants to."),
         ("session_logs", "Keep SESSION.md and FILETREE.md up to date",
          "Models with tools keep two files in the workspace root current when they change files: SESSION.md (stage, what was \
           done, next steps) and FILETREE.md (the file tree with a line per file), so the next session can pick up from there."),
@@ -890,6 +950,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     "session_logs" => current.session_logs,
                     "web" => current.web,
                     "gpu" => current.gpu,
+                    "announce" => current.announce,
                     _ => current.external_mcp,
                 });
             }
@@ -911,6 +972,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 "session_logs" => current.session_logs = switch.is_active(),
                 "web" => current.web = switch.is_active(),
                 "gpu" => current.gpu = switch.is_active(),
+                "announce" => current.announce = switch.is_active(),
                 _ => current.external_mcp = switch.is_active(),
             }
             show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));
@@ -1230,6 +1292,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
 
+    settings_view.append(&crate::github_ui::sign_in());
     settings_view.append(&label("Codex sign-in for AssCode", "detail-title"));
     let codex_state = label("Checking…", "muted");
     codex_state.set_widget_name("codex-login-state");
@@ -1373,19 +1436,32 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 return glib::ControlFlow::Continue;
             };
             let web = request.setting == "web";
-            if request.setting != "network" && !web {
+            let announce = request.setting == "announce";
+            if request.setting != "network" && !web && !announce {
                 let _ = asscode_store::settings::answer(&store, &request.id);
                 return glib::ControlFlow::Continue;
             }
             asking.set(true);
             let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .message(if web { "A model wants to use the web" } else { "A command needs network access" })
+                .message(if web {
+                    "A model wants to use the web"
+                } else if announce {
+                    "A model wants to tell you something"
+                } else {
+                    "A command needs network access"
+                })
                 .detail(if web {
                     format!(
                         "A model wants to search the web or read a web page, and web access is switched off:\n\n{}\n\nTurn \
                          web search and pages on for models? The model is waiting for your answer. You can switch it off \
                          again under Settings.",
+                        request.reason
+                    )
+                } else if announce {
+                    format!(
+                        "A model wants to show you a notification, and maybe say it aloud:\n\n{}\n\nLet models do this from \
+                         now on? The model is waiting for your answer. You can switch it off again under Settings.",
                         request.reason
                     )
                 } else {
@@ -1395,7 +1471,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                         request.reason
                     )
                 })
-                .buttons(if web { ["Keep it off", "Turn web on"] } else { ["Keep it off", "Turn network on"] })
+                .buttons(if web {
+                    ["Keep it off", "Turn web on"]
+                } else if announce {
+                    ["Keep it off", "Allow"]
+                } else {
+                    ["Keep it off", "Turn network on"]
+                })
                 .cancel_button(0)
                 .default_button(0)
                 .build();
@@ -1407,6 +1489,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     let mut current = asscode_store::settings::load(&store);
                     if web {
                         current.web = true
+                    } else if announce {
+                        current.announce = true
                     } else {
                         current.network = true
                     }
@@ -1436,6 +1520,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     stack.add_named(&chat_page.root, Some("chat"));
     crate::questions_ui::watch(store.clone(), win.clone());
     crate::folders_ui::watch_opens(store.clone());
+    crate::announce::watch(store.clone());
     let memory_page = crate::memory_ui::build(
         store.clone(),
         {
@@ -1520,6 +1605,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     PAGE_CHAT => "chat",
                     PAGE_MEMORY => "memory",
                     3 => "folders",
+                    PAGE_GITHUB => "github",
                     _ => "browser",
                 });
                 if page as i32 == PAGE_SETTINGS {
@@ -1540,11 +1626,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         }
         if let Some(row) = row {
             let key = row.widget_name().to_string();
-            // Folders open only on a real click (activation below). GTK selects the first row of a freshly
-            // filled list by itself; treating that as a choice walked "Up" from folder to folder forever.
-            if key.starts_with("dir:") {
-                return;
-            }
             selected_reason.set_text("");
             let _ = choose.send(Request::Select(key));
         }
@@ -1573,14 +1654,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             glib::ControlFlow::Continue
         });
     }
-    let open_folder = send.clone();
-    let activating = Rc::clone(&controls);
-    list.connect_row_activated(move |_, row| {
-        let key = row.widget_name().to_string();
-        if key.starts_with("dir:") && !activating.borrow().render_selection {
-            let _ = open_folder.send(Request::Select(key));
-        }
-    });
 
     let refresh_request = send.clone();
     refresh.connect_clicked(move |_| {
@@ -1596,6 +1669,82 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         })
     });
     stack.add_named(&folders_page, Some("folders"));
+    // Straight to the worker too: while another action is loading, `dispatch` drops clicks, and a switch must never be
+    // ignored. `shown_auto` is what the worker last said, so an older view does not flip the switch back.
+    let shown_auto: Rc<Cell<Option<bool>>> = Rc::default();
+    {
+        let send = send.clone();
+        let shown_auto = Rc::clone(&shown_auto);
+        auto_switch.connect_active_notify(move |switch| {
+            if shown_auto.replace(Some(switch.is_active())) != Some(switch.is_active()) {
+                let _ = send.send(Request::Act(Action::AutoAssign(switch.is_active())));
+            }
+        });
+    }
+    // What the list offers: the plan with the most left, then every model. The owner's choice stays in the list while
+    // its provider is away. Filling the list is not a choice.
+    let auto_choices: Rc<RefCell<Vec<ModelChoice>>> = Rc::new(RefCell::new(vec![None]));
+    let filling_models = Rc::new(Cell::new(false));
+    {
+        let send = send.clone();
+        let (choices, filling) = (Rc::clone(&auto_choices), Rc::clone(&filling_models));
+        model_pick.connect_selected_notify(move |pick| {
+            if !filling.get()
+                && let Some(choice) = choices.borrow().get(pick.selected() as usize)
+            {
+                let _ = send.send(Request::Act(Action::AutoModel(choice.clone())));
+            }
+        });
+    }
+    let fill_models = {
+        let providers = Rc::clone(&providers);
+        move |chosen: &ModelChoice| {
+            let mut choices = vec![None];
+            let mut names = vec![AUTO_PLAN.to_owned()];
+            for status in providers.borrow().iter() {
+                for model in &status.models {
+                    choices.push(Some((status.provider.clone(), model.clone())));
+                    names.push(format!("{} · {model}", status.label));
+                }
+            }
+            if let Some((provider, model)) = chosen
+                && !choices.contains(chosen)
+            {
+                choices.push(chosen.clone());
+                names.push(format!("{provider} · {model} (not available now)"));
+            }
+            let at = choices.iter().position(|choice| choice == chosen).unwrap_or(0) as u32;
+            filling_models.set(true);
+            if *auto_choices.borrow() != choices {
+                *auto_choices.borrow_mut() = choices;
+                model_names.splice(0, model_names.n_items(), &names.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+            if model_pick.selected() != at {
+                model_pick.set_selected(at);
+            }
+            filling_models.set(false);
+        }
+    };
+    for (level, (_, choose, clear)) in folder_rows.iter().enumerate() {
+        let parent = win.clone();
+        let assign = send.clone();
+        choose.connect_clicked(move |_| {
+            let name = crate::backend::LEVELS[level].to_lowercase();
+            let dialog =
+                gtk::FileDialog::builder().title(format!("Folder for {name} priority briefs")).modal(true).build();
+            let assign = assign.clone();
+            dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
+                if let Some(path) = result.ok().and_then(|folder| folder.path()) {
+                    let folder = Some(path.to_string_lossy().into_owned());
+                    let _ = assign.send(Request::Act(Action::PriorityFolder { level, folder }));
+                }
+            });
+        });
+        let send = send.clone();
+        clear.connect_clicked(move |_| {
+            let _ = send.send(Request::Act(Action::PriorityFolder { level, folder: None }));
+        });
+    }
     let dispatch = {
         let controls = Rc::clone(&controls);
         let notice = notice.clone();
@@ -1608,31 +1757,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             if !remembering_tools.get() {
                 seen_tools.set(Some(button.is_active()));
                 let _ = remember_send.send(Request::Act(Action::RememberTools(button.is_active())));
-            }
-        });
-    }
-    {
-        let choices = Rc::clone(&auto_models);
-        let state = Rc::clone(&controls);
-        let choose = auto_pick.clone();
-        let send_action = dispatch.clone();
-        let message = notice.clone();
-        auto_button.connect_clicked(move |_| {
-            let (enabled, folder) = {
-                let state = state.borrow();
-                (state.view.auto_on, state.view.shown_folder.clone())
-            };
-            if enabled {
-                send_action(Action::AutoHandoffs(None));
-            } else if let Some((id, model)) =
-                choose.selected().checked_sub(1).and_then(|index| choices.borrow().get(index as usize).cloned())
-            {
-                send_action(Action::AutoHandoffs(Some((id, model, folder))));
-            } else {
-                show_notice(
-                    &message,
-                    Err(anyhow::anyhow!("Choose a Claude or OpenAI model for automatic handoffs first.")),
-                );
             }
         });
     }
@@ -1700,19 +1824,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let send_action = send_action.clone();
         choose_file(&parent, "Trusted gameplay evidence report", &["*.json"], move |path| {
             send_action(Action::Attach { key: key.clone(), path })
-        });
-    });
-    let send_action = dispatch.clone();
-    let parent = win.clone();
-    import.connect_clicked(move |_| {
-        let send_action = send_action.clone();
-        let dialog = gtk::FileDialog::builder().title("Choose a folder of briefs").modal(true).build();
-        dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
-            if let Ok(folder) = result
-                && let Some(path) = folder.path()
-            {
-                send_action(Action::Import(path.to_string_lossy().into_owned()));
-            }
         });
     });
     let send_action = dispatch.clone();
@@ -1796,6 +1907,26 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             }
         });
     }
+    // The GitHub page. A job from an issue goes through New job like any other, with its text filled in.
+    let github_page = crate::github_ui::build(
+        win.clone().upcast(),
+        notice.clone(),
+        Rc::new(|| {
+            crate::folders::Places::from_env()
+                .and_then(|places| crate::folders::list(&places))
+                .map(|folders| folders.into_iter().map(|folder| folder.path).collect())
+                .unwrap_or_default()
+        }),
+        {
+            let (local, title, input) = (local.clone(), title.clone(), input.clone());
+            Rc::new(move |name: &str, prompt: &str| {
+                local.emit_clicked();
+                title.set_text(name);
+                input.buffer().set_text(prompt);
+            })
+        },
+    );
+    stack.add_named(&github_page, Some("github"));
     let parent = win.clone();
     let from_file = load_brief.clone();
     let open_notice = notice.clone();
@@ -1917,7 +2048,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         sessions,
         reason,
         attach,
-        import,
         merge,
         discard,
         approve,
@@ -1945,6 +2075,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     widgets.clear();
     let weak = win.downgrade();
     let mut theme_key = None;
+    let sent_auto: Cell<Option<bool>> = Cell::new(None);
     let mut starting = false;
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let Some(_win) = weak.upgrade() else {
@@ -1966,22 +2097,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     .filter(|status| !status.available)
                     .map(|status| format!("{} ({})", status.label, status.note))
                     .collect();
-                let previous =
-                    auto_pick.selected().checked_sub(1).and_then(|i| auto_models.borrow().get(i as usize).cloned());
-                let mut names = vec!["Choose plan and model…".to_owned()];
-                let mut models = Vec::new();
-                for status in list.iter().filter(|s| s.available && matches!(s.provider.as_str(), "claude" | "openai"))
-                {
-                    for (index, model) in status.models.iter().enumerate() {
-                        names.push(format!("{} · {}", status.label, status.model_label(index)));
-                        models.push((status.provider.clone(), model.clone()));
-                    }
-                }
-                let selected =
-                    previous.and_then(|old| models.iter().position(|m| *m == old)).map_or(0, |i| i as u32 + 1);
-                *auto_models.borrow_mut() = models;
-                auto_names.splice(0, auto_names.n_items(), &names.iter().map(String::as_str).collect::<Vec<_>>());
-                auto_pick.set_selected(selected);
                 *providers.borrow_mut() = list.into_iter().filter(|status| status.available).collect();
                 let names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();
                 let mut items = vec![if names.is_empty() { "No provider found" } else { "Choose a provider…" }];
@@ -2049,12 +2164,22 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     use_tools.set_active(wanted);
                     remembering_tools.set(false);
                 }
-                auto_pick.set_sensitive(!view.auto_on);
-                auto_button.set_label(if view.auto_on { "Auto-assign · On" } else { "Auto-assign · Off" });
-                auto_button.set_sensitive(view.auto_on || !view.shown_folder.as_os_str().is_empty());
-                auto_note.set_text(if view.auto_on {&view.auto_status} else {
-                    "Run open, registered briefs in this folder one at a time with tools when more than 50% of the weekly allowance remains."
-                });
+                if update.page == 1 {
+                    // Changed by the worker (or shown for the first time), not a click on its way there.
+                    if sent_auto.replace(Some(view.auto_on)) != Some(view.auto_on)
+                        && shown_auto.get() != Some(view.auto_on)
+                    {
+                        shown_auto.set(Some(view.auto_on));
+                        auto_switch.set_active(view.auto_on);
+                    }
+                    auto_note.set_text(&view.auto_status);
+                    fill_models(&view.auto_model);
+                    for ((path, _, clear), folder) in folder_rows.iter().zip(&view.priority_folders) {
+                        path.set_text(if folder.is_empty() { "No folder chosen" } else { folder });
+                        path.set_tooltip_text((!folder.is_empty()).then_some(folder.as_str()));
+                        clear.set_visible(!folder.is_empty());
+                    }
+                }
                 widgets.capture.set_sensitive(!view.handoff_key.is_empty());
                 widgets.update(&controls, view, starting);
             }
@@ -2158,7 +2283,6 @@ struct Widgets {
     sessions: gtk::Box,
     reason: gtk::Entry,
     attach: gtk::Button,
-    import: gtk::Button,
     merge: gtk::Button,
     discard: gtk::Button,
     approve: gtk::Button,
@@ -2192,12 +2316,11 @@ impl Widgets {
 
     fn visible(&self, page: i32, view: &View) {
         let queue = is_task_page(page);
-        self.scroll.set_visible(page != 3 && page != 4);
+        self.scroll.set_visible(page != 3 && page != 4 && page != PAGE_GITHUB);
         self.local.set_visible(queue || page == 1);
         self.task_json.set_visible(page == PAGE_QUEUE);
         self.queue_brief.set_visible(page == 1 && view.selection.starts_with("file:"));
         self.files.set_visible(page == 1 || page == 3 || queue && view.can_attach);
-        self.import.set_visible(page == 1);
         self.sessions.set_visible(page == 1);
         self.attach.set_visible(queue && view.can_attach);
         self.merge.set_visible(view.branch && view.can_review);
@@ -2278,10 +2401,13 @@ impl Widgets {
             PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY => {
                 format!("{} running  •  {} queued  •  {} need you in Review", view.running, view.queued, view.review)
             }
-            1 => "Brief files in the chosen folder, their ledger status and saved conversations.".into(),
+            1 => "The briefs in your high, normal and low priority folders, and automatic assignment.".into(),
             2 => "Allow or deny the exact sandbox command.".into(),
             3 => "The folders models may work in. Nothing else on your computer is visible to them.".into(),
             PAGE_SETTINGS => "What models may do beyond the workspace. All off by default.".into(),
+            PAGE_GITHUB => {
+                "Issues and pull requests, clone, and pushes you approve. Models have no access to this.".into()
+            }
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
             PAGE_USAGE => "Usage Meter readings for Claude and OpenAI.".into(),
             PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),

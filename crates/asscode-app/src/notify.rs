@@ -114,7 +114,11 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<(String, String, Target
     for (id, setting) in &now.requests {
         if !before.requests.contains_key(id) {
             out.push((
-                format!("A model asks to switch on {setting}"),
+                if setting == "announce" {
+                    "A model wants to tell you something".to_owned()
+                } else {
+                    format!("A model asks to switch on {setting}")
+                },
                 "Click to answer in AssCode.".to_owned(),
                 page(crate::backend::PAGE_CHAT),
             ));

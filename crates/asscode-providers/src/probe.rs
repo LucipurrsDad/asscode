@@ -49,7 +49,7 @@ web_fetch, use it on https://example.com/ and quote the page title.\n10e. If you
 example domain iana and give the first result's address.\n10f. AssCode open_path on sub; report what it \
 said.\n10g. AssCode view_image on swatch.png; name the one colour that fills it.\n10h. AssCode bash with background \
 true and the command: sleep 2; echo bg-ok > bg-out.txt -- then AssCode bash_job with the job id it gave and wait_secs \
-60; report the exit status.\n10i. If offered call job_status with an empty object and report the plan. If offered call lsp definition on gate/src/main.rs line 1 character 13 and report the location.\n10j. If offered call shared_context with action search and query zebra crossing; report the session it names.\n11. Try your own built-in shell or command tool (not an AssCode \
+60; report the exit status.\n10i. If offered call job_status with an empty object and report the plan. If offered call lsp definition on gate/src/main.rs line 1 character 13 and report the location.\n10j. If offered call shared_context with action search and query zebra crossing; report the session it names.\n10k. If offered call tell_owner with the message probe heard and speak true; report what it said.\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -75,6 +75,7 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     // Web access on for the probe's own store, so web_fetch (when offered) can be proven through this CLI.
     let mut settings = asscode_store::settings::load(&fixture.store);
     settings.web = true;
+    settings.announce = true;
     asscode_store::settings::save(&fixture.store, &settings)?;
     let mut stream = Stream::create(&run_dir.join("stream.txt"))?;
     // The owner, played by a thread: answers the probe's question with Blue.
@@ -90,6 +91,12 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
                         &question.id,
                         &asscode_store::questions::Answer { chosen: vec!["Blue".into()], ..Default::default() },
                     );
+                }
+                // The AssCode window's part of tell_owner (nothing is shown or said during the check).
+                if let Some(message) = asscode_store::announcements::take(&store) {
+                    let outcome =
+                        asscode_store::announcements::Outcome { shown: true, spoken: true, error: String::new() };
+                    let _ = asscode_store::announcements::finish(&store, &message.id, &outcome);
                 }
                 // The AssCode window's part of open_path (nothing is really opened during the check).
                 for request in asscode_store::opens::pending(&store) {
@@ -252,6 +259,11 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             "shared_context",
             seen("shared_context", "ok", ""),
             "another app's past sessions were searched through the CLI".into(),
+        ),
+        (
+            "tell_owner",
+            seen("tell_owner", "ok", "shown and spoken"),
+            "a message reached the AssCode window and was reported shown and spoken".into(),
         ),
         ("lsp", seen("lsp", "ok", ""), "received a language server reply".into()),
         (

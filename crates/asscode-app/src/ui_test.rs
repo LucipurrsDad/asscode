@@ -280,44 +280,60 @@ fn desktop_commits_real_operator_actions() {
     assert!(asscode_mcp::rule_changes::pending(&store).is_empty());
     fs::remove_file(&rules).unwrap();
 
-    // Handoffs: the remembered folder is listed; open normal/, pick the brief, then its saved checkpoint.
+    // Handoffs: nothing is listed until a priority folder is chosen; then its briefs are.
     widget::<gtk::ToggleButton>(&root, "nav-1").set_active(true);
     let row_named =
         |name: &str| (0..20).filter_map(|i| records.row_at_index(i)).find(|row| row.widget_name().ends_with(name));
-    wait_for(|| row_named("/normal").is_some());
-    // Selecting or focusing a folder row (as GTK does by itself after a refill) must not navigate.
-    records.select_row(records.row_at_index(0).as_ref());
-    records.row_at_index(0).unwrap().grab_focus();
+    wait_for(|| edit_text(&detail).contains("high, normal or low priority"));
+    assert!(records.row_at_index(0).is_none());
+    // The switch takes at once, says what is missing, and is not flipped back by an older view.
+    let auto = widget::<gtk::Switch>(&root, "auto-assign");
+    let status = widget::<gtk::Label>(&root, "auto-status");
+    assert!(!auto.is_active() && status.text().starts_with("Off."));
+    auto.set_active(true);
+    wait_for(|| status.text().contains("choose at least one priority folder"));
     let settle = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < settle {
         glib::MainContext::default().iteration(false);
+        assert!(auto.is_active(), "the switch went back by itself");
     }
-    assert!(row_named("/normal").is_some(), "a selected folder row navigated by itself");
-    // A click activates the row and opens the folder; the new list must then stay put.
-    row_named("/normal").unwrap().emit_activate();
+    auto.set_active(false);
+    auto.set_active(true);
+    auto.set_active(false);
+    wait_for(|| status.text().starts_with("Off."));
+    assert!(!auto.is_active());
+    // The folder dialog cannot be driven here, so the choice goes into the settings the way it is saved.
+    crate::ui::act_for_test(Action::PriorityFolder {
+        level: 1,
+        folder: Some(sandbox.path().join("briefs/normal").display().to_string()),
+    });
     wait_for(|| row_named("/Brief.md").is_some());
-    let settle = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < settle {
-        glib::MainContext::default().iteration(false);
+    assert!(widget::<gtk::Label>(&root, "priority-folder-1").text().ends_with("briefs/normal"));
+    wait_for(|| status.text().contains("0 high, 1 normal, 0 low"));
+    // The model for automatic work: the plan with the most left, or the owner's choice, which stays chosen.
+    let model = widget::<gtk::DropDown>(&root, "auto-model");
+    let chosen = || model.selected_item().and_downcast::<gtk::StringObject>().unwrap().string().to_string();
+    assert!(chosen().starts_with("Automatic"));
+    if model.model().unwrap().n_items() > 1 {
+        model.set_selected(1);
+        let wanted = chosen();
+        wait_for(|| notice.text().starts_with("Automatic work uses"));
+        let settle = Instant::now() + Duration::from_millis(800);
+        wait_for(|| Instant::now() > settle);
+        assert_eq!(chosen(), wanted);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.join("desktop-settings.json")).unwrap()).unwrap();
+        assert!(wanted.ends_with(saved["auto_model"][1].as_str().unwrap()), "{saved}");
+        model.set_selected(0);
+        wait_for(|| notice.text().contains("most left"));
     }
-    assert!(row_named("/Brief.md").is_some(), "the list walked away from the opened folder");
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_HANDOFFS") {
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let shown = Instant::now();
+        wait_for(|| shown.elapsed() > Duration::from_millis(600));
+        wait_for(|| capture_view(&app_window, &app_window, std::path::Path::new(&path)).is_ok());
+    }
     records.select_row(row_named("/Brief.md").as_ref());
-    // Auto-assignment requires an explicit model. This fixture has no running supervisor.
-    let auto = widget::<gtk::Button>(&root, "auto-assign-handoffs");
-    let choices = widget::<gtk::DropDown>(&root, "handoff-model");
-    assert_eq!(choices.selected(), 0);
-    assert_eq!(auto.label().as_deref(), Some("Auto-assign · Off"));
-    auto.emit_clicked();
-    wait_for(|| notice.text().contains("Choose a Claude or OpenAI model"));
-    if choices.model().unwrap().n_items() > 1 {
-        let before = Queue::open(&store, false).unwrap().list(false).unwrap().len();
-        choices.set_selected(1);
-        auto.emit_clicked();
-        wait_for(|| auto.label().as_deref() == Some("Auto-assign · On") && !choices.is_sensitive());
-        auto.emit_clicked();
-        wait_for(|| auto.label().as_deref() == Some("Auto-assign · Off") && choices.is_sensitive());
-        assert_eq!(Queue::open(&store, false).unwrap().list(false).unwrap().len(), before);
-    }
     // The brief has a review page in the ledger: one click opens it in the browser.
     wait_for(|| widget::<gtk::Button>(&root, "open-review").is_visible());
     let tip = widget::<gtk::Button>(&root, "open-review").tooltip_text().unwrap_or_default();
@@ -563,6 +579,40 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::TextView>(&root, "global-instructions").buffer().set_text("Answer briefly.");
     widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
     assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");
+    // tell_owner: nothing is shown or said while it is off; on, the words reach the notification (escaped) and the
+    // speech program's input, never its options.
+    {
+        use asscode_store::announcements::{request, take_outcome};
+        let said = sandbox.path().join("said.txt");
+        let bin = sandbox.path().join("speech");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("espeak-ng"), format!("#!/bin/sh\necho \"$@\" > {0}\ncat >> {0}\n", said.display()))
+            .unwrap();
+        fs::set_permissions(bin.join("espeak-ng"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (path, shown) = (std::env::var("PATH").unwrap(), sandbox.path().join("shown.txt"));
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        unsafe { std::env::set_var("ASSCODE_NOTIFY_LOG", &shown) };
+        let outcome = |id: &str| {
+            let got = std::cell::RefCell::new(None);
+            wait_for(|| {
+                *got.borrow_mut() = take_outcome(&store, id);
+                got.borrow().is_some()
+            });
+            got.into_inner().unwrap()
+        };
+        let off = outcome(&request(&store, "too early", true).unwrap());
+        assert!(!off.shown && !off.spoken && off.error.contains("switched this off"));
+        assert!(!said.exists() && !shown.exists());
+        widget::<gtk::CheckButton>(&root, "setting-announce").set_active(true);
+        assert!(asscode_store::settings::load(&store).announce);
+        let on = outcome(&request(&store, "--version <b>done</b>", true).unwrap());
+        assert!(on.shown && on.spoken && on.error.is_empty(), "{on:?}");
+        assert_eq!(fs::read_to_string(&said).unwrap(), "--stdin\n--version <b>done</b>");
+        assert_eq!(fs::read_to_string(&shown).unwrap(), "A model says\t--version &lt;b&gt;done&lt;/b&gt;\n");
+        widget::<gtk::CheckButton>(&root, "setting-announce").set_active(false);
+        unsafe { std::env::set_var("PATH", path) };
+        unsafe { std::env::remove_var("ASSCODE_NOTIFY_LOG") };
+    }
     // Shared context: every source starts off; a switch saves at once and the row says what the folder holds.
     let claude_home = sandbox.path().join("apps/.claude");
     fs::create_dir_all(claude_home.join("agents")).unwrap();
@@ -757,6 +807,83 @@ fn desktop_commits_real_operator_actions() {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);
         wait_for(|| capture_view(&app_window, &app_window, &path).is_ok());
+    }
+    // GitHub: a stand-in for gh answers, and the repository's own git settings lead github.com to a local folder.
+    {
+        let run = |dir: &std::path::Path, script: &str| {
+            let done = std::process::Command::new("sh").arg("-ec").arg(script).current_dir(dir).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        let (bin, app) = (sandbox.path().join("bin"), games.join("app"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("gh"),
+            "#!/bin/sh\ncase \"$*\" in\n*' user') echo '{\"login\":\"me\"}';;\n\
+             *issues?state*) echo '[{\"number\":7,\"title\":\"Crash on start\",\"user\":{\"login\":\"ann\"},\"body\":\"It crashes\"}]';;\n\
+             */comments*) echo '[]';;\n\
+             'auth login'*) echo '! First copy your one-time code: AB12-CD34' >&2; sleep 2; echo 'denied by the owner' >&2; exit 1;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        let hub = sandbox.path().join("hub");
+        run(
+            &games,
+            &format!(
+                "git init -q --bare {hub}/me/app.git; git -c init.defaultBranch=main init -q app; cd app; \
+                 git remote add origin https://github.com/me/app.git; \
+                 git config url.file://{hub}/.insteadOf https://github.com/; echo hello > a.txt; git add a.txt; \
+                 git -c user.name=Me -c user.email=me@x commit -qm 'first change'",
+                hub = hub.display()
+            ),
+        );
+        widget::<gtk::ToggleButton>(&root, "nav-11").set_active(true);
+        let items = widget::<gtk::ListBox>(&root, "github-items");
+        let text = widget::<gtk::TextView>(&root, "github-detail");
+        wait_for(|| items.row_at_index(0).is_some());
+        items.select_row(items.row_at_index(0).as_ref());
+        let job = widget::<gtk::Button>(&root, "github-job");
+        wait_for(|| job.is_visible() && edit_text(&text).contains("It crashes"));
+        if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_GITHUB") {
+            let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+            let shown = Instant::now();
+            wait_for(|| shown.elapsed() > Duration::from_millis(400));
+            wait_for(|| capture_view(&app_window, &app_window, std::path::Path::new(&path)).is_ok());
+        }
+        job.emit_clicked();
+        assert_eq!(widget::<gtk::Entry>(&root, "job-title").text(), "#7 Crash on start");
+        let prompt = edit_text(&widget::<gtk::TextView>(&root, "job-input"));
+        assert!(prompt.contains("It crashes") && prompt.contains("possibly by strangers"));
+        // Prepare shows everything and sends nothing; the Push button that appears then is the approval.
+        widget::<gtk::ToggleButton>(&root, "nav-3").set_active(true);
+        widget::<gtk::ToggleButton>(&root, "nav-11").set_active(true);
+        wait_for(|| items.row_at_index(0).is_some());
+        let push = widget::<gtk::Button>(&root, "github-push");
+        assert!(!push.is_visible());
+        widget::<gtk::Button>(&root, "github-prepare").emit_clicked();
+        wait_for(|| push.is_visible());
+        assert_eq!(push.label().as_deref(), Some("Push 1 commit(s) to me/app · main"));
+        assert!(edit_text(&text).contains("first change") && edit_text(&text).contains("+hello"));
+        let tip = || run(&hub, "git --git-dir=me/app.git rev-parse --verify -q main || true");
+        assert!(tip().is_empty(), "nothing is sent before Push");
+        push.emit_clicked();
+        push.emit_clicked();
+        wait_for(|| notice.text().starts_with("Pushed 1 commit(s) to me/app · main"));
+        assert_eq!(tip(), run(&app, "git rev-parse HEAD"));
+        wait_for(|| widget::<gtk::Label>(&root, "github-state").text().contains("already has every commit"));
+        assert!(!push.is_visible());
+        // Settings: who is signed in; a new sign-in shows its code, and one that fails says why.
+        widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+        let state = widget::<gtk::Label>(&root, "github-login-state");
+        wait_for(|| state.text() == "Signed in to GitHub as me.");
+        widget::<gtk::Button>(&root, "github-login").emit_clicked();
+        wait_for(|| widget::<gtk::Entry>(&root, "github-code").text() == "AB12-CD34");
+        assert!(widget::<gtk::Button>(&root, "github-open-page").is_visible());
+        wait_for(|| state.text().contains("denied by the owner"));
+        unsafe { std::env::set_var("PATH", path) };
+        widget::<gtk::ToggleButton>(&root, "nav-3").set_active(true);
     }
     let (profile, _) = asscode_policy::profile::Profile::load(&places.policy).unwrap();
     assert!(

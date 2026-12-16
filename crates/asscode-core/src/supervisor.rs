@@ -169,19 +169,6 @@ pub fn serve(directory: &Path, slots: usize, fixtures: bool) -> Result<()> {
                     queue.finish(&claim.key, Outcome::Stopped, None)?;
                     continue;
                 }
-                // A queued automatic brief can outlive its original allowance reading. Check again at dispatch.
-                if claim.key.starts_with(crate::queue::AUTO_HANDOFF)
-                    && let Step::Provider { provider, ref model, .. } = claim.step
-                    && let Err(reason) = asscode_providers::admission::auto_handoff(provider, model.as_deref())
-                {
-                    queue.finish_with(
-                        &claim.key,
-                        Outcome::Blocked,
-                        None,
-                        Some(&format!("Automatic handoff held. {reason}")),
-                    )?;
-                    continue;
-                }
                 let key = claim.key.clone();
                 match Worker::spawn(&attempts, claim) {
                     Ok(worker) => {

@@ -1,3 +1,4 @@
+pub mod announcements;
 pub mod approvals;
 pub mod handoffs;
 pub mod memory;

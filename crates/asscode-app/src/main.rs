@@ -1,8 +1,10 @@
+mod announce;
 mod backend;
 mod chat_ui;
 mod context_ui;
 mod folders;
 mod folders_ui;
+mod github_ui;
 mod glass;
 mod memory_ui;
 mod notify;

@@ -1168,6 +1168,90 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         text(&result),
     );
 
+    // tell_owner: off until the owner allows it; the window is played by a thread that answers the next message.
+    let answer = |outcome: asscode_store::announcements::Outcome| {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(message) = asscode_store::announcements::take(&store) {
+                    let _ = asscode_store::announcements::finish(&store, &message.id, &outcome);
+                    return Some(message);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None
+        })
+    };
+    let owner = |allow: bool| {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(request) =
+                    asscode_store::settings::pending(&store).into_iter().find(|request| request.setting == "announce")
+                {
+                    if allow {
+                        let mut settings = asscode_store::settings::load(&store);
+                        settings.announce = true;
+                        let _ = asscode_store::settings::save(&store, &settings);
+                    }
+                    let _ = asscode_store::settings::answer(&store, &request.id);
+                    return request.reason;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            String::new()
+        })
+    };
+    let empty = call(&client, "tell_owner", json!({"message": " \n "})).await?;
+    let long = call(&client, "tell_owner", json!({"message": "x".repeat(301)})).await?;
+    suite.check(
+        "tell_owner",
+        "refuses an empty message and one over 300 characters",
+        empty.is_error == Some(true) && long.is_error == Some(true),
+        format!("{} | {}", text(&empty), text(&long)),
+    );
+    let asked = owner(false);
+    let result = call(&client, "tell_owner", json!({"message": "refuse me"})).await?;
+    let reason = asked.join().unwrap_or_default();
+    suite.check(
+        "tell_owner",
+        "off by default: the owner is asked with the message, and a no means nothing reaches them",
+        result.is_error == Some(true)
+            && reason == "refuse me"
+            && asscode_store::announcements::take(&fixture.store).is_none(),
+        format!("{reason} | {}", text(&result)),
+    );
+    let asked = owner(true);
+    let window = answer(asscode_store::announcements::Outcome { shown: true, spoken: true, error: String::new() });
+    let result = call(&client, "tell_owner", json!({"message": "Tests\npassed", "speak": true})).await?;
+    let (_, message) = (asked.join(), window.join().ok().flatten());
+    suite.check(
+        "tell_owner",
+        "after a yes the window shows and speaks exactly the message",
+        text(&result).contains("shown and spoken")
+            && message.as_ref().is_some_and(|message| message.text == "Tests passed" && message.speak),
+        format!("{message:?} | {}", text(&result)),
+    );
+    let result = call(&client, "tell_owner", json!({"message": "nobody there"})).await?;
+    suite.check(
+        "tell_owner",
+        "says so when no window is open, and the message is withdrawn",
+        result.is_error == Some(true)
+            && text(&result).contains("window is not open")
+            && asscode_store::announcements::take(&fixture.store).is_none(),
+        text(&result),
+    );
+    let result = call(&client, "tell_owner", json!({"message": "one too many"})).await?;
+    suite.check(
+        "tell_owner",
+        "at most 3 messages per minute",
+        result.is_error == Some(true) && text(&result).contains("per minute"),
+        text(&result),
+    );
+    let mut settings = asscode_store::settings::load(&fixture.store);
+    settings.announce = false;
+    asscode_store::settings::save(&fixture.store, &settings)?;
+
     // web_search / web_fetch (only when SearXNG is installed; they need the internet for the live cases).
     if crate::web_helper().is_some() {
         let decline = {

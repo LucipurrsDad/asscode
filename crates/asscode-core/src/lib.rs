@@ -2,6 +2,7 @@ pub mod chat;
 pub mod checks;
 pub mod continuation;
 pub mod evidence;
+pub mod github;
 pub mod isolation;
 mod job;
 pub mod queue;

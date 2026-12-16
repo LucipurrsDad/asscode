@@ -164,6 +164,12 @@ A model can show you a folder in your file manager with `open_path` (a file
 opens its folder; files are never run; at most 3 a minute; the AssCode window
 opens it, so it must be open).
 
+A model can notify you, and say it aloud, with `tell_owner`: a short message
+titled "A model says". It is off until you allow it (AssCode asks the first time;
+**Let models notify me and speak** in Settings switches it off again). Speech needs
+`espeak-ng`, and the AssCode window must be open. bash itself cannot reach your
+desktop or speakers.
+
 When a decision is yours to make, a model asks with the `ask_owner` tool: a
 window shows the question, its options (recommendation first) and room for
 your own answer; the model waits up to ten minutes, and if you skip it
@@ -223,15 +229,29 @@ handoff…** in New job) turns a brief into a job linked to its handoff. The
 model works on the brief with your tools and the result lands in Review; tick
 **Plan only** to get just a plan.
 
-### Automatic handoffs
+### Automatic self assign
 
-The queue runs one handoff at a time, including manually queued briefs. Unrelated jobs can still use other slots. A handoff releases its slot when work ends, including when the result reaches Review.
+On the **Handoffs** page, choose a folder for your **High**, **Normal** and **Low** priority briefs. The page lists the briefs (`.md` files) in those folders and their subfolders, and nothing else. Then switch on **Automatic self assign**.
 
-In **Handoffs**, open a trusted folder, select a Claude or OpenAI model and click **Auto-assign · Off** to turn it on. This authorizes tool-enabled jobs for open, registered Markdown briefs directly in that folder, including new entries. Browsing elsewhere leaves the selected folder unchanged. The source ledger is read-only. AssCode assigns work in its own queue and never claims it in another app.
+- Switched on, AssCode starts on the first brief right away and takes the next as soon as one is done, one at a time, with tools: high first, then normal, then low, each in name order. It works while the window is open. The switch and the folders are remembered.
+- **Model it may use:** every available Claude, Codex and Ollama model, or *Automatic*, which takes the plan (Claude or Codex) with the most left and its default model. The same reserve applies as for any other job. Finished work waits in Review.
+- What is in the folders is the work. A brief needs no registration, and nothing a handoff ledger says about it (done, in progress, archived) holds it back. A ledger only lends its titles and is never written. README, SESSION and FILETREE files are not briefs.
+- A brief is given to one job. To run it again, use **Queue this brief**.
+- The line under the switch always says what it is doing or waiting for, and names files it cannot use: empty, longer than 60 KiB, not text, rule files, or names that look like a secret.
+- If one of its jobs fails, is blocked or needs a revision, it stops there until you choose **Retry step** or **Cancel task** in Review, because the next brief may build on it.
 
-- Auto-assign starts off each session. It checks every 15 seconds while the desktop is open. Turning it off stops new assignments and leaves existing jobs alone.
-- More than 50% of the provider's weekly allowance must remain. Applicable model limits and the normal reserve also apply. Missing or stale readings pause pickup. The supervisor rechecks before starting. The 50% threshold does not interrupt running work.
-- Manual handoffs already in the queue go first. Eligible briefs are picked in filename order. Briefs with an existing task are skipped, including cancelled and paused work. Resume or requeue those manually. If the last automatic job needs attention, check Review before continuing.
+The queue runs one handoff at a time, including ones you queue yourself. Unrelated jobs can still use other slots.
+
+### GitHub
+
+**Settings → GitHub sign-in → Log in to GitHub** shows a one-time code and opens GitHub in your browser. It uses GitHub's own tool, `gh` (`sudo pacman -S github-cli`), which keeps the sign-in and shares it with your terminal. AssCode never sees the token, and models can neither see nor use it.
+
+The **GitHub** page works on repositories in your Folders:
+
+- Read open issues and pull requests. **New job from this** fills in New job with the conversation, marked as text from strangers.
+- **Clone a repository…** puts one of yours, or any you can read, in a folder you choose.
+- **Prepare push** shows the commits, files and changes of the current branch, with a warning for files that look like secrets. Nothing is sent until you press **Push**, and then exactly what was shown goes, or nothing if anything changed since. It never forces, never overwrites someone else's commits, pushes no tags and runs no hooks. Commit your changes first; AssCode does not commit for you.
+- **Open pull request…** appears for a branch that is on GitHub.
 
 ### Agent features (1.0.4)
 

@@ -68,6 +68,7 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
         "web_fetch" => field("url"),
         "ask_owner" => field("question"),
         "remember" => field("note"),
+        "tell_owner" => field("message"),
         "shared_context" => field("action")
             .map(|action| format!("{action}  {}", field("query").or_else(|| field("id")).unwrap_or_default())),
         "run_command" => field("name"),

@@ -5,6 +5,7 @@ use asscode_core::{
     supervisor,
 };
 use asscode_store::{approvals::Approvals, handoffs::Handoffs, sessions};
+pub use automatic::LEVELS;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -71,10 +72,15 @@ pub enum Action {
         allow: bool,
         reason: String,
     },
-    /// Add a handoff root chosen in a folder dialog (remembered) and import it.
-    Import(String),
-    /// Some(provider, model, displayed folder) enables automatic pickup for this desktop session.
-    AutoHandoffs(Option<(String, String, PathBuf)>),
+    /// The folder that holds the high (0), normal (1) or low (2) priority briefs; None clears it.
+    PriorityFolder {
+        level: usize,
+        folder: Option<String>,
+    },
+    /// The "Automatic self assign" switch.
+    AutoAssign(bool),
+    /// Provider and model for automatic work; None takes the plan with the most left.
+    AutoModel(Option<(String, String)>),
     Capture {
         key: String,
         path: String,
@@ -98,8 +104,13 @@ pub enum Action {
 struct Settings {
     handoff_roots: Vec<String>,
     policy: Option<String>,
-    /// Folder shown on the Handoffs page: its own brief files and subfolders.
-    handoff_folder: Option<String>,
+    /// The owner's folders of high, normal and low priority briefs: what the Handoffs page shows and what automatic
+    /// assignment works through.
+    priority_folders: [Option<String>; 3],
+    /// "Automatic self assign" is on.
+    auto_assign: bool,
+    /// The provider and model the owner allows for it (None: the plan with the most left).
+    auto_model: Option<(String, String)>,
     /// The owner switched "Let it use AssCode tools" off in New job (tools are on by default: they are what AssCode
     /// is for). A new field name, so the old off-by-default value is not carried over.
     tools_off: bool,
@@ -113,6 +124,7 @@ pub const PAGE_SETTINGS: i32 = 7;
 pub const PAGE_CHAT: i32 = 8;
 pub const PAGE_MEMORY: i32 = 9;
 pub const PAGE_USAGE: i32 = 10;
+pub const PAGE_GITHUB: i32 = 11;
 
 pub fn is_task_page(page: i32) -> bool {
     matches!(page, PAGE_QUEUE | PAGE_REVIEW | PAGE_HISTORY)
@@ -177,7 +189,9 @@ pub struct View {
     pub checkpoints: Vec<(String, String)>,
     /// Ledger key of the selected brief when it is registered (conversations are saved under it).
     pub handoff_key: String,
-    pub shown_folder: PathBuf,
+    /// The high, normal and low priority folders (empty when not chosen).
+    pub priority_folders: [String; 3],
+    pub auto_model: Option<(String, String)>,
     pub auto_on: bool,
     pub auto_status: String,
     /// Text and name of the selected brief file, also while one of its conversations is shown.
@@ -212,7 +226,6 @@ pub struct Backend {
     transcript: Option<(String, String)>,
     policy: Option<(String, String)>,
     settings: Settings,
-    automatic: Option<automatic::Assignment>,
     auto_status: String,
     pub providers: Vec<asscode_providers::Status>,
     /// Off only for tests that queue real jobs (ASSCODE_DESKTOP_NO_AUTOSTART), read once when the window opens.
@@ -241,7 +254,6 @@ impl Backend {
             policy: None,
             settings,
             providers: Vec::new(),
-            automatic: None,
             auto_status: String::new(),
             autostart_enabled: std::env::var_os("ASSCODE_DESKTOP_NO_AUTOSTART").is_none(),
         };
@@ -337,13 +349,6 @@ impl Backend {
 
     pub fn select(&mut self, key: String) {
         self.transcript = None;
-        // A folder row opens that folder.
-        if let Some(folder) = key.strip_prefix("dir:") {
-            self.settings.handoff_folder = Some(folder.to_owned());
-            let _ = self.save_settings();
-            self.selection.clear();
-            return;
-        }
         self.selection = key;
     }
 
@@ -521,26 +526,9 @@ impl Backend {
                 Approvals::open(&self.store, true)?.decide(key.parse()?, allow, &reason)?;
                 Ok(if allow { "One-use approval recorded." } else { "Request denied." }.into())
             }
-            Action::AutoHandoffs(choice) => self.toggle_auto(choice),
-            Action::Import(folder) => {
-                let folder = Path::new(&folder).canonicalize().context("cannot open that folder")?;
-                ensure!(folder.is_dir(), "choose a folder");
-                self.settings.handoff_folder = Some(folder.to_string_lossy().into_owned());
-                // Statuses and saved conversations come from the ledger above it, when there is one.
-                let mut note = String::new();
-                if let Some(root) = ledger_root(&folder) {
-                    Handoffs::open(&self.store, true)?.import(&root)?;
-                    let root = root.to_string_lossy().into_owned();
-                    if !self.settings.handoff_roots.contains(&root) {
-                        self.settings.handoff_roots.push(root);
-                    }
-                } else {
-                    note = " No handoff ledger above it, so files show as not registered.".into();
-                }
-                self.save_settings()?;
-                self.selection.clear();
-                Ok(format!("Showing {}.{note}", folder.display()))
-            }
+            Action::AutoAssign(on) => self.set_auto(on),
+            Action::AutoModel(choice) => self.set_auto_model(choice),
+            Action::PriorityFolder { level, folder } => self.assign_folder(level, folder),
             Action::Capture { key, path } => {
                 ensure!(
                     !key.trim().is_empty(),
@@ -705,6 +693,7 @@ impl Backend {
             1 => self.handoff_view(&mut view)?,
             2 => self.approval_view(&mut view)?,
             3 => view.title = "Folders".into(),
+            PAGE_GITHUB => view.title = "GitHub".into(),
             4 => view.title = "Appearance".into(),
             PAGE_USAGE => {
                 view.title = "Usage".into();
@@ -940,49 +929,25 @@ the brief itself, or request a revision.\n\n",
     }
 
     fn handoff_view(&self, view: &mut View) -> Result<()> {
-        view.auto_on = self.automatic.is_some();
-        view.auto_status = self.auto_status.clone();
-        let folder = self.displayed_folder();
-        let Some(folder) = folder.filter(|folder| folder.is_dir()) else {
-            view.title = "Handoffs".into();
-            view.detail =
-                "Choose a folder with “Choose folder…”. Its brief files are listed here; it is remembered.".into();
-            return Ok(());
-        };
-        view.shown_folder = folder.clone();
-        view.subtitle = folder.display().to_string();
-        if let Some(parent) = folder.parent() {
+        let briefs = self.briefs()?;
+        view.auto_on = self.settings.auto_assign;
+        view.auto_model = self.settings.auto_model.clone();
+        view.auto_status = self.auto_line(&briefs);
+        view.priority_folders = self.settings.priority_folders.clone().map(Option::unwrap_or_default);
+        for brief in &briefs {
+            let folder = Path::new(&view.priority_folders[brief.level]);
+            let inside = brief.path.parent().and_then(|dir| dir.strip_prefix(folder).ok()).unwrap_or(Path::new(""));
+            let level = automatic::LEVELS[brief.level];
             view.rows.push(Row {
-                key: format!("dir:{}", parent.display()),
-                title: "↑ Up".into(),
-                subtitle: parent.display().to_string(),
-                state: "folder".into(),
+                key: format!("file:{}", brief.path.display()),
+                title: brief.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                subtitle: if inside.as_os_str().is_empty() {
+                    format!("{level} priority")
+                } else {
+                    format!("{level} priority · {}/", inside.display())
+                },
+                state: brief.state(),
             });
-        }
-        let mut entries: Vec<_> = fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).collect();
-        entries.sort_by_key(|path| (!path.is_dir(), path.file_name().map(|name| name.to_ascii_lowercase())));
-        for path in entries {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                view.rows.push(Row {
-                    key: format!("dir:{}", path.display()),
-                    title: format!("{name}/"),
-                    subtitle: "folder".into(),
-                    state: "folder".into(),
-                });
-            } else if name.ends_with(".md") {
-                let state =
-                    self.registered(&path).map_or("not registered".into(), |(_, _, status)| display_state(&status));
-                view.rows.push(Row {
-                    key: format!("file:{}", path.display()),
-                    title: name.trim_end_matches(".md").to_owned(),
-                    subtitle: "brief".into(),
-                    state,
-                });
-            }
         }
         if let Some(file) = self.selection.strip_prefix("file:").map(Path::new) {
             if let Some(root) = ledger_root(file)
@@ -1003,8 +968,17 @@ the brief itself, or request a revision.\n\n",
             return Ok(());
         }
         let Some(file) = self.selection.strip_prefix("file:").map(PathBuf::from) else {
-            view.title = folder.file_name().and_then(|name| name.to_str()).unwrap_or("Handoffs").to_owned();
-            view.detail = "Select a brief to read it. Open a folder to browse into it; “↑ Up” goes back.".into();
+            view.title = "Handoffs".into();
+            view.detail = if view.priority_folders.iter().all(String::is_empty) {
+                "Choose the folder for your high, normal or low priority briefs above. The briefs (.md files) in those \
+                 folders are listed here, and Automatic self assign works through the same list: high first, then \
+                 normal, then low."
+                    .into()
+            } else if view.rows.is_empty() {
+                "There are no briefs (.md files) in the folders you chose.".into()
+            } else {
+                "Select a brief to read it.".into()
+            };
             return Ok(());
         };
         view.title = file.file_stem().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
@@ -1025,7 +999,7 @@ the brief itself, or request a revision.\n\n",
                 }
                 view.handoff_key = key;
             }
-            None => view.subtitle = format!("not registered in a handoff ledger · {}", file.display()),
+            None => view.subtitle = file.display().to_string(),
         }
         view.detail = text;
         Ok(())
@@ -1472,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn handoffs_page_lists_the_chosen_folder() {
+    fn handoffs_page_lists_the_assigned_folders() {
         let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
         let root = sandbox.path().join("briefs");
         fs::create_dir_all(root.join(".handoffs")).unwrap();
@@ -1488,25 +1462,26 @@ mod tests {
         let store = sandbox.path().join("store");
         let mut backend = Backend::open(store.clone()).unwrap();
         backend.page = 1;
-        // Pick the tests folder: only its own files are listed, unregistered ones included.
-        backend.apply(Action::Import(root.join("tests").display().to_string())).unwrap();
+        let assign = |backend: &mut Backend, level: usize, folder: &str| {
+            let folder = Some(root.join(folder).display().to_string());
+            backend.apply(Action::PriorityFolder { level, folder }).unwrap();
+        };
+        // Only the low priority folder: only its own files are listed, registered or not.
+        assign(&mut backend, 2, "tests");
         let view = backend.view().unwrap();
         let titles: Vec<_> = view.rows.iter().map(|row| (row.title.as_str(), row.state.as_str())).collect();
-        assert_eq!(titles, [("↑ Up", "folder"), ("Provider test", "not registered")]);
-        backend.select(view.rows[1].key.clone());
+        assert_eq!(titles, [("Provider test", "ready")]);
+        backend.select(view.rows[0].key.clone());
         let view = backend.view().unwrap();
         assert!(view.detail.contains("not in the ledger"));
         assert!(view.handoff_key.is_empty());
-        // Up, then into normal/: the registered brief shows its status, contents and checkpoints.
-        backend.select(format!("dir:{}", root.display()));
+        // With normal/ as well: the registered brief comes first, with its status, contents and checkpoints.
+        assign(&mut backend, 1, "normal");
         let view = backend.view().unwrap();
-        assert!(
-            view.rows.iter().any(|row| row.title == "normal/") && view.rows.iter().any(|row| row.title == "tests/")
-        );
-        backend.select(format!("dir:{}", root.join("normal").display()));
-        let view = backend.view().unwrap();
+        assert_eq!(view.rows.len(), 2);
+        assert_eq!(view.rows[0].subtitle, "Normal priority");
         let brief = view.rows.iter().find(|row| row.title == "Brief").unwrap();
-        assert_eq!(brief.state, "open");
+        assert_eq!(brief.state, "ready");
         backend.select(brief.key.clone());
         let view = backend.view().unwrap();
         assert!(view.detail.contains("registered text"));
@@ -1555,8 +1530,8 @@ mod tests {
         assert!(backend.view().unwrap().rows.is_empty());
         backend.navigate(PAGE_HISTORY);
         assert_eq!(backend.view().unwrap().rows.len(), 1);
-        // The folder is remembered for the next window.
+        // The folders are remembered for the next window.
         let again = Backend::open(store).unwrap();
-        assert_eq!(again.settings.handoff_folder.as_deref(), Some(root.join("normal").to_str().unwrap()));
+        assert_eq!(again.settings.priority_folders[1].as_deref(), Some(root.join("normal").to_str().unwrap()));
     }
 }

@@ -23,6 +23,8 @@ pub struct Settings {
     pub web: bool,
     /// bash commands may use the GPU (/dev/dri and a read-only /sys): Blender, Vulkan, GPU renders and bakes.
     pub gpu: bool,
+    /// Models may show the owner a short notification and say it aloud (tell_owner).
+    pub announce: bool,
 }
 
 /// AssCode's own instructions for every model (`~/.config/asscode/AGENTS.md`), edited on the Settings page.

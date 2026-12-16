@@ -35,7 +35,7 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 19] = [
+pub const TOOLS: [&str; 20] = [
     "read_file",
     "list_dir",
     "find_files",
@@ -55,6 +55,7 @@ pub const TOOLS: [&str; 19] = [
     "job_status",
     "lsp",
     "shared_context",
+    "tell_owner",
 ];
 
 /// view_image: images larger than this (pixels on the long side, or bytes) are scaled down before they are returned.
@@ -65,6 +66,8 @@ const IMAGE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// open_path: at most this many folders opened per minute (so a model cannot fill the screen with windows).
 const OPENS_PER_MINUTE: usize = 3;
+/// tell_owner: at most this many messages per minute.
+const MESSAGES_PER_MINUTE: usize = 3;
 
 /// Tools that need an optional part installed (SearXNG for the web tools); without it they are simply not offered.
 pub const OPTIONAL_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
@@ -135,6 +138,8 @@ struct State {
     undo: PathBuf,
     /// When open_path last opened folders (for its rate limit).
     opened: Mutex<Vec<std::time::Instant>>,
+    /// When tell_owner last reached the owner (for its rate limit).
+    told: Mutex<Vec<std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -150,6 +155,15 @@ pub struct OpenArgs {
     #[schemars(description = "Seconds to wait for the AssCode window (default 15)")]
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TellArgs {
+    #[schemars(description = "What to tell the owner, at most 300 characters, plain text")]
+    pub message: String,
+    #[schemars(description = "Also say it aloud on the owner's speakers")]
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -439,6 +453,7 @@ impl AssCodeTools {
                 audit: Mutex::new(audit),
                 undo: undo_dir(&config.audit),
                 opened: Mutex::new(Vec::new()),
+                told: Mutex::new(Vec::new()),
             }),
             tool_router,
         })
@@ -1566,6 +1581,68 @@ fn walk_root(root: &Path) -> std::result::Result<Vec<(String, PathBuf)>, String>
 }
 
 impl AssCodeTools {
+    fn tell(&self, args: &TellArgs) -> std::result::Result<String, String> {
+        use asscode_store::{announcements, settings};
+        let store = &self.state.store;
+        let message = announcements::clean(&args.message).map_err(|error| error.to_string())?;
+        // Counted before asking, so a model cannot pester the owner with the question either.
+        {
+            let mut told = self.state.told.lock().map_err(|_| "internal error")?;
+            told.retain(|time| time.elapsed() < Duration::from_secs(60));
+            if told.len() >= MESSAGES_PER_MINUTE {
+                return Err(format!("at most {MESSAGES_PER_MINUTE} messages per minute; try again later"));
+            }
+            told.push(std::time::Instant::now());
+        }
+        if !settings::load(store).announce {
+            let granted = settings::request(store, "announce", &message).ok().is_some_and(|id| {
+                let asked = std::time::Instant::now();
+                while asked.elapsed() < NETWORK_QUESTION_WAIT && settings::is_pending(store, &id) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                settings::load(store).announce
+            });
+            if !granted {
+                return Err("the owner does not let models notify or speak to them, or did not answer; do not work \
+                            around it, put the message in your answer instead"
+                    .into());
+            }
+        }
+        let id = announcements::request(store, &message, args.speak).map_err(|error| error.to_string())?;
+        let asked = std::time::Instant::now();
+        // Taking it needs an open window; speaking it takes as long as it takes (the window stops it after 45 s).
+        let mut taken = false;
+        let outcome = loop {
+            if let Some(outcome) = announcements::take_outcome(store, &id) {
+                break outcome;
+            }
+            if !taken && asked.elapsed() > Duration::from_secs(5) {
+                if announcements::withdraw(store, &id) {
+                    return Err("the owner was not told: the AssCode window is not open, or still busy with an \
+                                earlier message"
+                        .into());
+                }
+                taken = true;
+            }
+            if asked.elapsed() > Duration::from_secs(60) {
+                return Err("the AssCode window did not say whether the owner was told".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        match (outcome.shown, outcome.spoken) {
+            (false, false) => Err(format!("the owner was not told: {}", outcome.error)),
+            (shown, spoken) => {
+                let did = match (shown, spoken) {
+                    (true, true) => "shown and spoken",
+                    (true, false) => "shown",
+                    _ => "spoken",
+                };
+                let problem = if outcome.error.is_empty() { String::new() } else { format!(" ({})", outcome.error) };
+                Ok(format!("{did} to the owner{problem}"))
+            }
+        }
+    }
+
     /// Reads the owner's settings on every call, so switching a source off counts at once.
     fn run_context(&self, args: &ContextArgs) -> std::result::Result<String, String> {
         use asscode_context::{history, read};
@@ -2542,6 +2619,15 @@ impl AssCodeTools {
             }
         })();
         self.finish("open_path", log, result)
+    }
+
+    #[tool(
+        description = "Show the owner a short desktop notification and, with speak, say the same words aloud on their speakers. Use it only when the task or the owner asks to be notified or spoken to (bash cannot reach the desktop or the speakers). At most 3 per minute. Needs the owner's setting; AssCode asks the owner if it is off. Needs the AssCode window to be open."
+    )]
+    fn tell_owner(&self, Parameters(args): Parameters<TellArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"message": args.message.chars().take(300).collect::<String>(), "speak": args.speak});
+        let result = self.tell(&args);
+        self.finish("tell_owner", log, result)
     }
 
     #[tool(
