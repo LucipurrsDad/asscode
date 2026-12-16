@@ -303,9 +303,9 @@ pub fn build(
             text.buffer().set_text("");
         })
     };
-    let load: Rc<dyn Fn()> = {
-        let (shown, chosen, reset, turn) = (Rc::clone(&shown), Rc::clone(&chosen), Rc::clone(&reset), Rc::clone(&turn));
-        let (list, state, prepare, browse) = (list.clone(), state.clone(), prepare.clone(), browse.clone());
+    // Empty the page and drop answers still on their way.
+    let clear: Rc<dyn Fn()> = {
+        let (shown, reset, turn, list) = (Rc::clone(&shown), Rc::clone(&reset), Rc::clone(&turn), list.clone());
         Rc::new(move || {
             reset();
             turn.set(turn.get() + 1);
@@ -313,6 +313,13 @@ pub fn build(
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
+        })
+    };
+    let load: Rc<dyn Fn()> = {
+        let (shown, chosen, clear, turn) = (Rc::clone(&shown), Rc::clone(&chosen), Rc::clone(&clear), Rc::clone(&turn));
+        let (list, state, prepare, browse) = (list.clone(), state.clone(), prepare.clone(), browse.clone());
+        Rc::new(move || {
+            clear();
             let repo = chosen();
             prepare.set_sensitive(repo.is_some());
             browse.set_sensitive(repo.is_some());
@@ -354,7 +361,13 @@ pub fn build(
     let refresh: Rc<dyn Fn(Option<PathBuf>)> = {
         let (shown, names, pick, chosen, load) =
             (Rc::clone(&shown), names.clone(), pick.clone(), Rc::clone(&chosen), Rc::clone(&load));
+        let (clear, state, prepare, browse) = (Rc::clone(&clear), state.clone(), prepare.clone(), browse.clone());
         Rc::new(move |wanted: Option<PathBuf>| {
+            // Nothing can be pressed until the list is here: loading it would throw the answer away.
+            clear();
+            prepare.set_sensitive(false);
+            browse.set_sensitive(false);
+            state.set_text("Looking for GitHub repositories in your folders…");
             let folders = folders();
             let wanted = wanted.or_else(|| chosen().map(|repo| repo.path));
             let (shown, names, pick, load) = (Rc::clone(&shown), names.clone(), pick.clone(), Rc::clone(&load));

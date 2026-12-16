@@ -859,10 +859,13 @@ fn desktop_commits_real_operator_actions() {
         // Prepare shows everything and sends nothing; the Push button that appears then is the approval.
         widget::<gtk::ToggleButton>(&root, "nav-3").set_active(true);
         widget::<gtk::ToggleButton>(&root, "nav-11").set_active(true);
-        wait_for(|| items.row_at_index(0).is_some());
+        // While the page looks for repositories nothing can be pressed (a press then was once thrown away).
+        let prepare = widget::<gtk::Button>(&root, "github-prepare");
+        assert!(!prepare.is_sensitive() && items.row_at_index(0).is_none());
+        wait_for(|| prepare.is_sensitive());
         let push = widget::<gtk::Button>(&root, "github-push");
         assert!(!push.is_visible());
-        widget::<gtk::Button>(&root, "github-prepare").emit_clicked();
+        prepare.emit_clicked();
         wait_for(|| push.is_visible());
         assert_eq!(push.label().as_deref(), Some("Push 1 commit(s) to me/app · main"));
         assert!(edit_text(&text).contains("first change") && edit_text(&text).contains("+hello"));
