@@ -10,10 +10,11 @@ From the repository root run `scripts/aur-publish.sh --check`. It checks `.SRCIN
 
 To select a new source revision, start with an already pushed, reviewed commit. Keep the subsequent packaging change separate. A commit cannot contain the hash of its own archive.
 
-For the first pin with the Mineral Glass renderer, add `vulkan-icd-loader` and `libstdc++` to `depends`,
-`vulkan-headers`, `shaderc` and `gcc` to `makedepends`, and include the material sources and license
-notices under `/usr/share/licenses/asscode/mineral` as in `scripts/package-tarball.sh`. Include the
-individual GPL-3.0-only, AGPL-3.0-or-later and MIT terms alongside the workspace license.
+The Mineral Glass build uses `vulkan-icd-loader` and `libstdc++` at runtime and `vulkan-headers`,
+`shaderc` and `gcc` at build time. Check that `/usr/share/licenses/asscode/mineral` matches the
+pinned source's `crates/asscode-app/assets/mineral` and that the recipe lists the individual
+GPL-3.0-only, AGPL-3.0-or-later and MIT terms alongside the workspace license. The hardware Vulkan
+driver is optional: the application should also start on the palette fallback.
 
 ```bash
 revision=$(git rev-parse --verify 'HEAD^{commit}')
