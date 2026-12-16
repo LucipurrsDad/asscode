@@ -137,6 +137,9 @@ Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launche
 or run `asscode-desktop`. The desktop builds against GTK 4 and GDK Wayland.
 An optional install root stages both the binary and the desktop entry.
 
+A build installed this way is found before the AUR package. Installing or updating the package moves it (both programs,
+the launcher and its icon) to `~/.local/share/asscode/replaced-local-copy`, so the package is what starts.
+
 **Chat.** The first page. Each tab is one conversation with Claude, OpenAI or a
 local Ollama model, and the model remembers it: AssCode keeps the CLI's own
 session (Claude `--resume`, Codex `exec resume`; Ollama gets the conversation
