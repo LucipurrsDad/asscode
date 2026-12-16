@@ -15,7 +15,7 @@ points elsewhere is refused). A folder listed under `protected` is read-only: fi
 mounts it read-only instead of an overlay. bash mounts each writable folder as its own overlay at
 `/workspace/<folder>`; changes come back folder by folder, git-ignored output is judged by that folder's
 repository. Instructions list the folders, read each folder's own AGENTS.md/CLAUDE.md, and include memory notes
-saved for the parent and for each folder.
+saved for the parent and for each folder. Instructions from other apps the owner shares come last (docs/context.md).
 
 ## Tools
 
@@ -29,6 +29,7 @@ saved for the parent and for each folder.
 | `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
 | `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected files, secrets and hidden paths, and hard-linked files that may share contents with a protected, hidden or outside file (left out entirely: whiteouts in a mask layer, so they are not even listed; package-store links in `node_modules` and links within the workspace stay visible); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
+| `shared_context` | lists and reads other apps' memory, agents and skills, and searches their past sessions, as far as the owner shares them (Settings; read on every call) | reads credential files; returns a whole session; writes anything; counts as approval |
 | `ask_owner` | asks the owner to decide: a question with 2-6 options (recommendation first), multiple choice if asked; waits up to 10 minutes for the answer from the desktop's question window (option, own words, or Skip) | waits forever: unanswered questions are withdrawn and the model is told to decide and state its assumption |
 | `open_path` | shows the owner a folder in their file manager: a workspace path (a file opens its folder); the AssCode window opens it from the owner's desktop session and reports back | opens or runs files; opens anything outside the owner's folders, hidden paths or through a symlink (checked by the tool and again by the window); more than 3 per minute; works without the AssCode window open (it says so) |
 | `view_image` | returns an image in the workspace (PNG, JPEG, GIF, WebP, detected from its bytes) as a picture the model can see; scaled down to 1568 px when very large | reads hidden or hard-linked files or anything that is not an image |

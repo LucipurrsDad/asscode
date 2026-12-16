@@ -28,6 +28,7 @@ name = "asscode-app"
 version = "1.0.5"
 dependencies = [
  "anyhow",
+ "asscode-context",
  "asscode-core",
  "asscode-mcp",
  "asscode-policy",
@@ -49,6 +50,7 @@ name = "asscode-cli"
 version = "1.0.5"
 dependencies = [
  "anyhow",
+ "asscode-context",
  "asscode-core",
  "asscode-mcp",
  "asscode-policy",
@@ -56,6 +58,21 @@ dependencies = [
  "asscode-sandbox",
  "asscode-store",
  "serde_json",
+]
+
+[[package]]
+name = "asscode-context"
+version = "1.0.5"
+dependencies = [
+ "anyhow",
+ "asscode-policy",
+ "globset",
+ "rayon",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -84,6 +101,7 @@ name = "asscode-mcp"
 version = "1.0.5"
 dependencies = [
  "anyhow",
+ "asscode-context",
  "asscode-policy",
  "asscode-sandbox",
  "asscode-store",
@@ -121,6 +139,7 @@ name = "asscode-providers"
 version = "1.0.5"
 dependencies = [
  "anyhow",
+ "asscode-context",
  "asscode-mcp",
  "asscode-policy",
  "asscode-store",

@@ -68,6 +68,8 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
         "web_fetch" => field("url"),
         "ask_owner" => field("question"),
         "remember" => field("note"),
+        "shared_context" => field("action")
+            .map(|action| format!("{action}  {}", field("query").or_else(|| field("id")).unwrap_or_default())),
         "run_command" => field("name"),
         "bash_job" => field("id").map(|id| format!("{id} {}", field("action").unwrap_or_default())),
         _ => field("path"),
@@ -76,6 +78,25 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
     let what: String =
         if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
     format!("{name}  {what}")
+}
+
+/// The instruction files a turn was given, as a collapsed row: on the first turn, and again when they changed.
+fn loaded_files(store: &Path, chat_id: &str, turn: u32) -> Option<Block> {
+    let report = |turn: u32| {
+        let dir = store.join("chats").join(chat_id).join("turns").join(turn.to_string());
+        let bytes = std::fs::read(dir.join(asscode_providers::CONTEXT_REPORT)).ok()?;
+        serde_json::from_slice::<asscode_context::read::Report>(&bytes).ok()
+    };
+    let now = report(turn)?;
+    let empty = now.loaded.is_empty() && now.skipped.is_empty();
+    if empty || (turn > 1 && report(turn - 1).as_ref() == Some(&now)) {
+        return None;
+    }
+    let mut title = format!("instructions  {} file(s) loaded", now.loaded.len());
+    if !now.skipped.is_empty() {
+        title.push_str(&format!(", {} not loaded", now.skipped.len()));
+    }
+    Some(Block::Tool { key: format!("{chat_id}:{turn}:context"), title, detail: now.describe() })
 }
 
 /// A turn as it happened: the model's text with its tool calls in place (from the turn's stream), each call matched
@@ -88,7 +109,7 @@ fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<
         .lines()
         .map(|line| serde_json::from_str(line).ok())
         .collect();
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<Block> = loaded_files(store, chat_id, turn).into_iter().collect();
     let mut text = String::new();
     let mut index = 0;
     for line in stream.split('\n') {
@@ -1027,4 +1048,35 @@ pub fn build(
         })
     };
     ChatPage { root, open, refresh_providers }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asscode_context::read::{LoadedFile, Report};
+
+    #[test]
+    fn a_chat_shows_its_loaded_files_once_and_again_when_they_change() {
+        let store = tempfile::tempdir().unwrap();
+        let write = |turn: u32, files: &[&str]| {
+            let dir = store.path().join(format!("chats/c/turns/{turn}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut report = Report::default();
+            for file in files {
+                report.loaded.push(LoadedFile { source: "Codex CLI".into(), path: file.into(), bytes: 9 });
+            }
+            report.skip("Cursor", Path::new("/x/.cursor"), "the folder is missing");
+            std::fs::write(dir.join(asscode_providers::CONTEXT_REPORT), serde_json::to_vec(&report).unwrap()).unwrap();
+            std::fs::write(dir.join("stream.txt"), "Hello.").unwrap();
+        };
+        write(1, &["/x/AGENTS.md"]);
+        write(2, &["/x/AGENTS.md"]);
+        write(3, &[]);
+        let first = turn_blocks(store.path(), "c", 1, false).unwrap();
+        let Block::Tool { title, detail, .. } = &first[0] else { panic!("{first:?}") };
+        assert_eq!(title, "instructions  1 file(s) loaded, 1 not loaded");
+        assert!(detail.contains("1. Codex CLI: /x/AGENTS.md") && detail.contains("the folder is missing"));
+        assert_eq!(turn_blocks(store.path(), "c", 2, false).unwrap(), [Block::Text("Hello.".into())]);
+        assert_eq!(turn_blocks(store.path(), "c", 3, false).unwrap().len(), 2, "the files changed");
+    }
 }

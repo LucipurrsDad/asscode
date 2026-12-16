@@ -1,5 +1,6 @@
 mod backend;
 mod chat_ui;
+mod context_ui;
 mod folders;
 mod folders_ui;
 mod glass;

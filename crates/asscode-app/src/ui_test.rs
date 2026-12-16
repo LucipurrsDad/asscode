@@ -563,6 +563,69 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::TextView>(&root, "global-instructions").buffer().set_text("Answer briefly.");
     widget::<gtk::Button>(&root, "save-instructions").emit_clicked();
     assert_eq!(fs::read_to_string(config_home.join("asscode/AGENTS.md")).unwrap(), "Answer briefly.");
+    // Shared context: every source starts off; a switch saves at once and the row says what the folder holds.
+    let claude_home = sandbox.path().join("apps/.claude");
+    fs::create_dir_all(claude_home.join("agents")).unwrap();
+    fs::write(claude_home.join("CLAUDE.md"), "Claude app rule.").unwrap();
+    fs::write(claude_home.join("agents/reviewer.md"), "Reviews").unwrap();
+    for mut source in asscode_context::sources(&store) {
+        assert!(!source.enabled, "{} must start off", source.id);
+        source.folder = sandbox.path().join("apps").join(source.rule().unwrap().folder);
+        source.history_folder = None;
+        asscode_context::save(&store, &source).unwrap();
+    }
+    widget::<gtk::ToggleButton>(&root, "nav-0").set_active(true);
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    let state = |id: &str| widget::<gtk::Label>(&root, &format!("context-state-{id}")).text().to_string();
+    wait_for(|| state("claude-code").contains("1 instruction file, 1 memory or agent file"));
+    assert!(state("codex").contains("does not exist"), "{}", state("codex"));
+    widget::<gtk::CheckButton>(&root, "context-claude-code").set_active(true);
+    let on: Vec<String> = asscode_context::enabled(&store).into_iter().map(|source| source.id).collect();
+    assert_eq!(on, ["claude-code"]);
+    wait_for(|| state("claude-code").contains("1 instruction file"));
+    assert!(widget::<gtk::CheckButton>(&root, "context-claude-code").is_active());
+    // A folder of the owner's own: a pattern that leaves the folder is refused and what was typed stays.
+    crate::context_ui::describe_for_test(
+        window.upcast_ref::<gtk::Window>(),
+        sandbox.path().join("apps"),
+        store.clone(),
+    );
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .find(|candidate| candidate.widget_name() == "context-dialog")
+        .expect("the patterns dialog");
+    widget::<gtk::Entry>(&dialog, "context-globs-memory").set_text("../*.md");
+    widget::<gtk::Button>(&dialog, "context-share").emit_clicked();
+    assert!(widget::<gtk::Label>(&dialog, "context-problem").text().contains("relative"));
+    widget::<gtk::Entry>(&dialog, "context-globs-memory").set_text("**/*.md, notes/*.txt");
+    widget::<gtk::Button>(&dialog, "context-share").emit_clicked();
+    let own = asscode_context::enabled(&store).into_iter().find(|source| source.id == "custom-apps").unwrap();
+    assert_eq!(own.custom.unwrap().memory, ["**/*.md", "notes/*.txt"]);
+    widget::<gtk::ToggleButton>(&root, "nav-0").set_active(true);
+    widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CONTEXT") {
+        wait_for(|| state("custom-apps").contains("memory"));
+        // Show the section itself: everything above it in Settings is left out of the picture.
+        let rows = widget::<gtk::Box>(&root, "context-sources").parent().unwrap();
+        let mut above = rows.prev_sibling();
+        let mut hidden = Vec::new();
+        while let Some(one) = above {
+            above = one.prev_sibling();
+            one.set_visible(false);
+            hidden.push(one);
+        }
+        let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+        let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
+        for _ in 0..20 {
+            wait_for(|| true);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        wait_for(|| capture_view(&app_window, &child, &PathBuf::from(&path)).is_ok());
+        hidden.iter().for_each(|one| one.set_visible(true));
+    }
+    widget::<gtk::Button>(&root, "context-remove-custom-apps").emit_clicked();
+    widget::<gtk::CheckButton>(&root, "context-claude-code").set_active(false);
+    assert!(asscode_context::enabled(&store).is_empty());
     wait_for(|| !widget::<gtk::Label>(&root, "codex-login-state").text().starts_with("Checking"));
     wait_for(|| !widget::<gtk::Label>(&root, "claude-login-state").text().starts_with("Checking"));
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SETTINGS2") {

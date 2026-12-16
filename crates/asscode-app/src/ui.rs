@@ -968,6 +968,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             show_notice(&notice, result);
         });
     }
+    settings_view.append(&crate::context_ui::build(win.clone().upcast(), notice.clone(), store.clone()));
     // Codex runs with AssCode's own Codex home (so its global AGENTS.md stays out); it needs its own sign-in once.
     // Claude: Claude Code's own sign-in (Claude plan); the page may show a code to paste back.
     // Web search: SearXNG, installed separately (it is AGPL-3.0 and not part of AssCode), then the tools are proven.

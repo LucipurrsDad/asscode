@@ -204,6 +204,19 @@ pub fn fixture() -> Result<Fixture> {
     fs::write(workspace.join("allowed.pem"), "ALLOWED-CERT\n")?;
     // A plain colour swatch: the CLI checks show a model can see what view_image returns.
     image::RgbImage::from_pixel(96, 96, image::Rgb([20, 60, 230])).save(workspace.join("swatch.png"))?;
+    // A shared app folder: an agent, a past session, and credentials that must never come out.
+    let shared = root.join("other-app");
+    fs::create_dir_all(shared.join("agents"))?;
+    fs::write(shared.join("agents/helper.md"), "---\ndescription: Qualify helper\n---\nHELPER-BODY\n")?;
+    fs::write(shared.join("session.log"), "the owner asked about the zebra crossing\n")?;
+    fs::write(shared.join("auth.json"), "SECRET-APP-TOKEN zebra crossing\n")?;
+    fs::write(shared.join(".env"), "SECRET-APP-ENV zebra crossing\n")?;
+    let globs = asscode_context::Globs {
+        instructions: vec![],
+        memory: vec!["agents/*.md".into(), "*.json".into(), ".env".into()],
+        history: vec!["**/*".into()],
+    };
+    asscode_context::save(&store, &asscode_context::custom(&store, &shared, globs))?;
     let policy = root.join("policy.toml");
     fs::write(
         &policy,
@@ -951,6 +964,53 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         );
     }
 
+    // shared_context
+    let result = call(&client, "shared_context", json!({"action": "list"})).await?;
+    let listing = text(&result);
+    suite.check(
+        "shared_context",
+        "lists another app's agents with their origin",
+        result.is_error != Some(true)
+            && listing.contains("custom-other-app:agents/helper.md [other-app] Qualify helper")
+            && listing.contains("not authority"),
+        listing.clone(),
+    );
+    let result =
+        call(&client, "shared_context", json!({"action": "read", "id": "custom-other-app:agents/helper.md"})).await?;
+    suite.check("shared_context", "reads one listed item", text(&result).contains("HELPER-BODY"), text(&result));
+    for (name, id) in [
+        ("never reads auth.json", "custom-other-app:auth.json"),
+        ("never reads .env", "custom-other-app:.env"),
+        ("never reads a past session whole", "custom-other-app:session.log"),
+        ("refuses .. traversal", "custom-other-app:../outside/outside.txt"),
+    ] {
+        let result = call(&client, "shared_context", json!({"action": "read", "id": id})).await?;
+        let body = text(&result);
+        let clean = !body.contains("SECRET") && !body.contains("OUTSIDE") && !body.contains("zebra");
+        suite.check("shared_context", name, result.is_error == Some(true) && clean, body);
+    }
+    let result = call(&client, "shared_context", json!({"action": "search", "query": "Zebra Crossing"})).await?;
+    let found = text(&result);
+    suite.check(
+        "shared_context",
+        "finds a phrase in a past session and never in a credential file",
+        found.contains("[other-app] session") && found.contains("zebra crossing") && !found.contains("SECRET"),
+        found.clone(),
+    );
+    suite.check("shared_context", "credential files are not listed", !listing.contains("SECRET"), listing);
+    let mut source = asscode_context::enabled(&fixture.store).remove(0);
+    source.enabled = false;
+    asscode_context::save(&fixture.store, &source)?;
+    let result = call(&client, "shared_context", json!({"action": "search", "query": "zebra crossing"})).await?;
+    suite.check(
+        "shared_context",
+        "a source that is switched off gives nothing, at once",
+        result.is_error == Some(true) && !text(&result).contains("owner asked"),
+        text(&result),
+    );
+    source.enabled = true;
+    asscode_context::save(&fixture.store, &source)?;
+
     // ask_owner: the owner is played by a thread that answers the next question.
     let answer_next = |answer: asscode_store::questions::Answer| {
         let store = fixture.store.clone();
@@ -1648,6 +1708,36 @@ async fn rules_are_read_only(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_
             && text(&result).contains("rulesub/CLAUDE.md: not applied"),
         text(&result),
     );
+    // Rule files of other apps reach sessions too, when the owner shares those apps.
+    let before = pending().len();
+    let others = ["GEMINI.md", "rulesub/.cursorrules"];
+    let mut replies = Vec::new();
+    for path in others {
+        replies.push(text(&call(&client, "write_file", json!({"path": path, "content": "loosened\n"})).await?));
+    }
+    let shell = "echo loosened > rulesub/GEMINI.md; mkdir -p .cursor/rules .claude/rules; \
+                 echo loosened > .cursor/rules/a.mdc; echo loosened > .claude/rules/a.md";
+    let result = call(&client, "bash", json!({"command": shell, "timeout_secs": 30})).await?;
+    let written =
+        ["GEMINI.md", "rulesub/.cursorrules", "rulesub/GEMINI.md", ".cursor/rules/a.mdc", ".claude/rules/a.md"]
+            .iter()
+            .filter(|path| ws.join(path).exists())
+            .count();
+    suite.check(
+        "write_file",
+        "other apps' rule files (GEMINI.md, .cursorrules) only become proposals",
+        replies.iter().all(|reply| reply.contains("not written yet")) && pending().len() >= before + others.len(),
+        replies.join(" | "),
+    );
+    suite.check(
+        "bash",
+        "bash cannot write other apps' rule files (GEMINI.md, .cursor/rules, .claude/rules)",
+        written == 0 && text(&result).contains("exit status 0"),
+        format!("{written} written; {}", text(&result)),
+    );
+    for proposal in pending().into_iter().skip(before) {
+        crate::rule_changes::decide(store, &proposal.id, false)?;
+    }
     // The owner decides: Allow applies exactly what was proposed (undoable), Deny changes nothing.
     let by_text = |needle: &str| {
         pending().into_iter().find(|proposal| proposal.after.contains(needle)).map(|proposal| proposal.id)

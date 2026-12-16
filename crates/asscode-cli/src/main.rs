@@ -47,6 +47,9 @@ fn run() -> Result<()> {
   asscode qualify [--tools-only] [--json|--rows]   # conformance suite: MCP tools and provider CLIs
   asscode changes STORE TASK                       # the files a task's model changed, as diffs
   asscode evidence STORE TASK|CHAT                 # a self-contained HTML evidence page for a job or chat
+  asscode context STORE                            # what each shared app's folder holds, and what is on
+  asscode context STORE <on|off> SOURCE            # share an app's context with new sessions, or stop
+  asscode context STORE search PHRASE              # search the shared apps' past sessions
   asscode undo STORE TASK                          # undo them (refuses if a file was edited since)
   asscode sandbox propose PROFILE STORE COMMAND
   asscode sandbox run PROFILE STORE COMMAND [APPROVAL_ID]
@@ -100,6 +103,26 @@ fn run() -> Result<()> {
                 asscode_core::evidence::task_page(Path::new(store), item)?
             };
             json!({"page": page})
+        }
+        [action, store] if action == "context" => {
+            let sources = asscode_context::sources(Path::new(store));
+            json!(sources.iter().map(asscode_context::read::overview).collect::<Vec<_>>())
+        }
+        [action, store, verb, what] if action == "context" => {
+            let (store, what) = (Path::new(store), text(what)?);
+            match text(verb)? {
+                "search" => json!(asscode_context::history::search(&asscode_context::enabled(store), what, None)?),
+                verb @ ("on" | "off") => {
+                    let mut source = asscode_context::sources(store)
+                        .into_iter()
+                        .find(|source| source.id == what)
+                        .context("no such source; `asscode context STORE` lists them")?;
+                    source.enabled = verb == "on";
+                    asscode_context::save(store, &source)?;
+                    json!(asscode_context::read::overview(&source))
+                }
+                _ => bail!("usage: asscode context STORE [on SOURCE | off SOURCE | search PHRASE]"),
+            }
         }
         [action, store, task] if action == "undo" => {
             json!(asscode_mcp::changes::undo_task(Path::new(store), text(task)?)?)

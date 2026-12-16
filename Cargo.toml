@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/asscode-app",
     "crates/asscode-cli",
+    "crates/asscode-context",
     "crates/asscode-core",
     "crates/asscode-mcp",
     "crates/asscode-policy",
@@ -20,6 +21,7 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 anyhow = "1.0"
+asscode-context = { path = "crates/asscode-context" }
 asscode-core = { path = "crates/asscode-core" }
 asscode-mcp = { path = "crates/asscode-mcp" }
 asscode-policy = { path = "crates/asscode-policy" }

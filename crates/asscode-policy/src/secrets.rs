@@ -106,12 +106,27 @@ fn secret_name(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
-/// The owner's rule files: the instructions every model is given (AssCode feeds AGENTS.md and CLAUDE.md to models;
-/// the CLIs read CLAUDE.local.md and AGENTS.override.md too). Models may read them but never change them.
+/// The owner's rule files: the instructions every model is given (AssCode feeds AGENTS.md and CLAUDE.md to models, and
+/// a project's GEMINI.md, .cursorrules, .cursor/rules and .claude/rules when the owner shares those apps' context; the
+/// CLIs read CLAUDE.local.md and AGENTS.override.md too). Models may read them but never change them.
 pub fn is_rules_file(relative: &Path) -> bool {
-    relative.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).is_some_and(|name| {
-        matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md" | "agents.override.md")
-    })
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let named = parts.last().is_some_and(|name| {
+        matches!(
+            name.as_str(),
+            "agents.md" | "claude.md" | "claude.local.md" | "agents.override.md" | "gemini.md" | ".cursorrules"
+        )
+    });
+    named
+        || parts.windows(2).enumerate().any(|(index, pair)| {
+            index + 2 < parts.len() && matches!(pair[0].as_str(), ".cursor" | ".claude") && pair[1] == "rules"
+        })
 }
 
 #[cfg(test)]
@@ -128,10 +143,22 @@ mod tests {
             "Agents.md",
             "x/CLAUDE.local.md",
             "AGENTS.override.md",
+            "game/GEMINI.md",
+            ".cursorrules",
+            "game/.cursor/rules/ui/style.mdc",
+            ".claude/rules/tests.md",
         ] {
             assert!(is_rules_file(Path::new(rules)), "{rules}");
         }
-        for plain in ["README.md", "agents/notes.md", "SESSION.md", "AGENTS.md.bak", "docs/claude-tips.md"] {
+        for plain in [
+            "README.md",
+            "agents/notes.md",
+            "SESSION.md",
+            "AGENTS.md.bak",
+            "docs/claude-tips.md",
+            ".cursor/rules",
+            "rules/a.md",
+        ] {
             assert!(!is_rules_file(Path::new(plain)), "{plain}");
         }
     }

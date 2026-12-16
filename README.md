@@ -177,8 +177,19 @@ is escaped and the page allows no scripts. Videos are listed, not played in the
 page: **Open videos** hands them to your system's default video player. Also
 `asscode evidence STORE JOB|CHAT`.
 **Continue in chat** on a finished job opens a chat that knows the job's
-request and answer. The CLIs' own global files (`~/.claude/CLAUDE.md`,
-`~/.codex/AGENTS.md`) are not used.
+request and answer. The CLIs never load their own global files
+(`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`); AssCode reads them only when you
+share them, as below.
+
+**Shared context from other apps** (Settings, all off by default). Switch on
+Claude Code, Claude desktop, Codex CLI, Gemini CLI, Cursor or opencode, or add a
+folder of your own and say which files in it are what. New chats and jobs that
+have a folder then get those apps' instructions, after AssCode's own and the
+project's, and can look up their memory, agents, skills and past sessions with
+the `shared_context` tool. Files are read where they are, never copied, indexed
+or changed; sign-in files are never read. The first line of a chat lists what was
+loaded, in order of precedence, and what was not and why. Also
+`asscode context STORE`. Details: [docs/context.md](docs/context.md).
 
 **Folders.** The *Folders* page lists the folders models may work in: **Add
 folder…** opens the normal folder picker, each folder can be made **Read only**
