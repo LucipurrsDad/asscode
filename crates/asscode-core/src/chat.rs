@@ -283,15 +283,24 @@ pub fn live(store: &Path, id: &str) -> Option<String> {
     fs::read_to_string(turn.join("stream.txt")).ok()
 }
 
-fn turn_prompt(store: &Path, id: &str, number: u32, turn: &Path) -> Result<(String, Vec<PathBuf>)> {
+fn turn_prompt(store: &Path, chat: &Chat, number: u32, turn: &Path) -> Result<(String, Vec<PathBuf>)> {
     let mut prompt = fs::read_to_string(turn.join("prompt.txt")).context("the message is missing")?;
-    let pending: Vec<_> =
-        turns(store, id).into_iter().filter(|(n, _)| *n < number).flat_map(|(_, dir)| updates::pending(&dir)).collect();
+    let pending: Vec<_> = turns(store, &chat.id)
+        .into_iter()
+        .filter(|(n, _)| *n < number)
+        .flat_map(|(_, dir)| updates::pending(&dir))
+        .collect();
+    let mut required = String::new();
     if !pending.is_empty() {
         let notes = pending.iter().map(fs::read_to_string).collect::<std::io::Result<Vec<_>>>()?.join("\n");
-        prompt.push_str(&format!(
+        required = format!(
             "\n\nUndelivered owner corrections from before this message (the newer request takes precedence):\n{notes}"
-        ));
+        );
+    }
+    if chat.provider == Provider::Ollama {
+        write_atomic(&turn.join(updates::LOCAL_INPUT), required.as_bytes())?;
+    } else {
+        prompt.push_str(&required);
     }
     Ok((prompt, pending))
 }
@@ -308,8 +317,10 @@ fn a_late_correction_survives_a_failed_turn_until_delivered() -> Result<()> {
         updates::steer(&first, "Keep original files")?;
         for number in [2, 3] {
             assert_eq!(send(store, id, "Continue")?, number);
-            let (prompt, pending) = turn_prompt(store, id, number, &turns(store, id).pop().unwrap().1)?;
-            assert!(prompt.contains("Continue") && prompt.contains("Keep original files"));
+            let turn = turns(store, id).pop().unwrap().1;
+            let (prompt, pending) = turn_prompt(store, &chat, number, &turn)?;
+            let input = fs::read_to_string(turn.join(updates::LOCAL_INPUT)).unwrap_or_default();
+            assert!(prompt.contains("Continue") && (prompt + &input).contains("Keep original files"));
             if number == 3 {
                 updates::acknowledge(&pending);
             }
@@ -339,7 +350,7 @@ pub fn turn_worker(store: &Path, id: &str, number: u32) -> i32 {
         }
         let _done = Done(chat_dir.join("running"));
         let mut chat = load(store, id)?;
-        let (prompt, pending) = turn_prompt(store, id, number, &turn)?;
+        let (prompt, pending) = turn_prompt(store, &chat, number, &turn)?;
         let tools = chat.policy.clone().map(|policy| ToolAccess { policy, store: store.to_path_buf() });
         let job = Job { provider: chat.provider, model: chat.model.clone(), prompt, tools };
         let mut session = chat.session.clone();

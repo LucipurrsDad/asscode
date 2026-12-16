@@ -93,13 +93,17 @@ pub fn execute(mut job: Job, dir: &Path, repository: Option<&Path>, reviewer: Op
         if let Some(repo) = repository {
             access.policy = Review::start(dir, &access.policy, repo)?;
         }
-        job.prompt.push_str("\nUse job_status to read the allowance and previous plan, save your plan, and update step statuses throughout this job if offered.");
-        job.prompt.push_str(
-            "\nAfter the last edit, run a relevant project check when available. Prefer a separate registered check \
-             or a simple test command in the project directory. Wait for background checks with bash_job until the \
-             final exit status. Report the command, actual result and scope, including failures and untested behavior. \
-             If verification is unavailable or inapplicable, say why. Never substitute a trivial command to clear a warning.",
-        );
+        if job.provider == Provider::Ollama {
+            job.prompt.push_str("\nRun a relevant check after editing. Report the command, result and limitations.");
+        } else {
+            job.prompt.push_str("\nUse job_status to read the allowance and previous plan, save your plan, and update step statuses throughout this job if offered.");
+            job.prompt.push_str(
+                "\nAfter the last edit, run a relevant project check when available. Prefer a separate registered check \
+                 or a simple test command in the project directory. Wait for background checks with bash_job until the \
+                 final exit status. Report the command, actual result and scope, including failures and untested behavior. \
+                 If verification is unavailable or inapplicable, say why. Never substitute a trivial command to clear a warning.",
+            );
+        }
     }
     let mut pending = Vec::new();
     if let Some(store) = dir.parent().and_then(Path::parent)
@@ -109,6 +113,15 @@ pub fn execute(mut job: Job, dir: &Path, repository: Option<&Path>, reviewer: Op
         pending = context.pending;
         if !context.text.is_empty() {
             fs::write(dir.join("resume.txt"), &context.text)?;
+        }
+        if job.provider == Provider::Ollama {
+            let (history, required) = context.text.split_at(context.required_at);
+            fs::write(dir.join(asscode_mcp::updates::LOCAL_INPUT), required)?;
+            if !history.is_empty() {
+                // The local loop trims from the front. Preserve the actual task.
+                job.prompt = format!("{history}\n\nOwner's original request:\n{}", job.prompt);
+            }
+        } else if !context.text.is_empty() {
             job.prompt.push_str(&format!("\n\n{}\n", context.text));
         }
     }

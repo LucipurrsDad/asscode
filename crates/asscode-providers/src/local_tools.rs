@@ -10,8 +10,12 @@
 //! line, and a long conversation is cut from the front with a note saying so.
 use crate::{Stop, Stream};
 use anyhow::anyhow;
-use asscode_mcp::client::{Reply, Tool};
+use asscode_mcp::{
+    client::{Reply, Tool},
+    updates,
+};
 use serde_json::{Value, json};
+use std::{fs, path::Path};
 
 /// The tools a local model is offered: files, search, shell and memory. Left out: web pages and search (their results
 /// do not fit a small context), view_image, open_path, ask_owner and bash_job (long background work is not intern work).
@@ -197,12 +201,27 @@ fn tail(text: &str, limit: usize) -> String {
     format!("[the start was cut to fit the local model's context]\n…{kept}")
 }
 
-/// A prompt for a local model without tools (rules, then the conversation), within its context: the rules keep their
-/// share and a long conversation loses its oldest messages first, with a note.
-pub fn fit_plain(rules: &str, prompt: &str) -> String {
+/// The latest revision request and any missed corrections have their own budget.
+fn owner_input(dir: &Path) -> Result<String, Stop> {
+    let path = dir.join(updates::LOCAL_INPUT);
+    Ok(if path.try_exists()? { fs::read_to_string(path)? } else { String::new() })
+}
+
+fn insufficient_room() -> Stop {
+    Stop::Blocked(
+        "The owner corrections do not fit this local model's context. They were not truncated or marked sent.".into(),
+    )
+}
+
+/// Plain chat without tools: keep owner input intact, shortening older history first.
+pub fn fit_plain(rules: &str, prompt: &str, dir: &Path) -> Result<String, Stop> {
+    let required = owner_input(dir)?;
     let rules = instructions(rules);
-    let room = (PROMPT_BUDGET + 1_000).saturating_sub(rules.chars().count() + 16);
-    format!("{rules}\n\n---\n\n{}", tail(prompt.trim(), room.max(1_000)))
+    let room = (PROMPT_BUDGET + 1_000).saturating_sub(rules.chars().count() + required.chars().count() + 80);
+    if room < 512 {
+        return Err(insufficient_room());
+    }
+    Ok(format!("{rules}\n\n---\n\n{}{required}", tail(prompt.trim(), room)))
 }
 
 /// The owner's instructions and notes for a local model, within its share of the budget.
@@ -216,11 +235,28 @@ pub fn instructions(text: &str) -> String {
 }
 
 /// The prompt for the next round: rules, tools, the task and the steps so far, within `PROMPT_BUDGET` characters.
-pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String {
-    let head = format!("{rules}\n\n{catalog}");
-    let foot = "\nReply with the next JSON object.";
-    let fixed = head.chars().count() + foot.len() + 64;
-    let room = PROMPT_BUDGET.saturating_sub(fixed);
+fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step], required: &str) -> Result<String, Stop> {
+    let foot = format!("{required}\nReply with the next JSON object.");
+    let available = PROMPT_BUDGET.saturating_sub(rules.chars().count() + foot.chars().count() + 132);
+    // Drop descriptions before shortening a task or losing a correction. The
+    // schema still gives the model every allowed tool and argument.
+    let mut list = catalog.to_owned();
+    let needed = task.trim().chars().count() + steps_floor(steps);
+    if available < list.chars().count() + needed.max(2_000) {
+        list = catalog
+            .lines()
+            .map(|s| s.split_once("): ").map_or(s.to_owned(), |(args, _)| format!("{args})")))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if available < list.chars().count() + needed.clamp(1_100, 3_500) {
+        list = catalog.lines().map(|s| s.split_once('(').map_or(s, |(name, _)| name)).collect::<Vec<_>>().join("\n");
+    }
+    let head = format!("{rules}\n\n{list}");
+    let room = available.saturating_sub(list.chars().count());
+    if room < 850 {
+        return Err(insufficient_room());
+    }
     // The task keeps at least a third of the room; long chats lose their oldest messages first.
     let task = tail(task.trim(), (room / 3).max(room.saturating_sub(steps_floor(steps))));
     let mut left = room.saturating_sub(task.chars().count());
@@ -242,7 +278,6 @@ pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String 
             shown.push(full);
         } else if index + 1 == steps.len() && left > 160 {
             // Never discard the newest result to make room for a big call.
-            // The first block may carry a live correction from the owner.
             let label = format!("{}. {} → {status}:\n", index + 1, step.tool);
             let content =
                 cut(step.reply.text.trim(), RESULT_LIMIT.min(left.saturating_sub(label.chars().count() + 50)));
@@ -264,8 +299,8 @@ pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String 
         }
         text.extend(shown);
     }
-    text.push_str(foot);
-    text
+    text.push_str(&foot);
+    Ok(text)
 }
 
 /// Room the steps need at least: the newest one in full.
@@ -305,6 +340,7 @@ pub fn run(
     rules: &str,
     task: &str,
     tools: &[Tool],
+    dir: &Path,
     complete: &mut dyn FnMut(&str, &str) -> Result<String, Stop>,
     call: &mut dyn FnMut(&str, Value) -> anyhow::Result<Reply>,
     stream: &mut Stream,
@@ -313,8 +349,13 @@ pub fn run(
     let catalog = catalog(tools);
     let mut steps: Vec<Step> = Vec::new();
     let mut bad_replies = 0;
+    let mut required = owner_input(dir)?;
+    let mut pending = Vec::new();
     for _ in 0..MAX_ROUNDS {
-        let reply = complete(&prompt(rules, &catalog, task, &steps), &schema)?;
+        let text = prompt(rules, &catalog, task, &steps, &required)?;
+        let reply = complete(&text, &schema)?;
+        updates::acknowledge(&pending);
+        pending.clear();
         match parse(&reply) {
             Ok(Action::Answer(mut answer)) => {
                 if answer.chars().count() >= ANSWER_LIMIT {
@@ -342,7 +383,14 @@ pub fn run(
                         is_error: true,
                     }
                 } else if tools.iter().any(|tool| tool.name == name) {
-                    call(&name, arguments.clone())?
+                    let reply = call(&name, arguments.clone())?;
+                    // Only a real AssCode result is a steering boundary. Keep the
+                    // full note out of RESULT_LIMIT, even when the command fails.
+                    pending = updates::pending(dir);
+                    for path in &pending {
+                        required.push_str(&format!("\nOwner correction (applies now): {}", fs::read_to_string(path)?));
+                    }
+                    reply
                 } else {
                     Reply { text: format!("{name} is not one of your tools"), is_error: true }
                 };
@@ -394,13 +442,14 @@ mod tests {
     fn every_prompt_fits_the_budget_and_keeps_the_newest_step() {
         let long = "x".repeat(50_000);
         let steps: Vec<Step> = (0..40).map(|n| step("read_file", &format!("result {n} {long}"))).collect();
-        let text = prompt(RULES, &catalog(&[tool("read_file")]), &format!("{long} the actual question"), &steps);
+        let text =
+            prompt(RULES, &catalog(&[tool("read_file")]), &format!("{long} the actual question"), &steps, "").unwrap();
         assert!(text.chars().count() <= PROMPT_BUDGET, "{}", text.chars().count());
         assert!(text.contains("the actual question"), "a long chat keeps its newest message");
         assert!(text.contains("40. read_file") && text.contains("result 39"), "the newest step is shown in full");
         assert!(text.contains("earlier steps not shown") || text.contains("result no longer shown"));
         // A short task and few steps are shown as they are.
-        let text = prompt(RULES, "Tools:\n", "list the folder", &[step("list_dir", "a.txt\nb.txt")]);
+        let text = prompt(RULES, "Tools:\n", "list the folder", &[step("list_dir", "a.txt\nb.txt")], "").unwrap();
         assert!(text.contains("Task:\nlist the folder") && text.contains("a.txt\nb.txt") && !text.contains("cut"));
     }
 
@@ -447,13 +496,14 @@ mod tests {
             "Owner: first message\n\n{}\n\nOwner: the newest question",
             "You (assistant): words. ".repeat(3_000)
         );
-        let text = fit_plain("Rules: be brief.", &chat);
+        let dir = tempfile::tempdir().unwrap();
+        let text = fit_plain("Rules: be brief.", &chat, dir.path()).unwrap();
         assert!(text.chars().count() <= PROMPT_BUDGET + 1_000 + 200, "{}", text.chars().count());
         assert!(text.starts_with("Rules: be brief.") && text.ends_with("Owner: the newest question"));
         assert!(
             text.contains("[the start was cut to fit the local model's context]") && !text.contains("first message")
         );
-        assert_eq!(fit_plain("R", "short chat"), "R\n\n---\n\nshort chat");
+        assert_eq!(fit_plain("R", "short chat", dir.path()).unwrap(), "R\n\n---\n\nshort chat");
     }
 
     #[test]
@@ -489,6 +539,7 @@ mod tests {
             RULES,
             "what is in a.txt?",
             &[tool("read_file")],
+            dir.path(),
             &mut scripted(vec![
                 r#"{"action":"tool","tool":"read_file","arguments":{"path":"a.txt"},"answer":""}"#,
                 r#"{"action":"tool","tool":"delete_all","arguments":{},"answer":""}"#,
@@ -506,6 +557,44 @@ mod tests {
         assert_eq!(calls.len(), 1, "an unknown tool never reaches the server");
         let text = std::fs::read_to_string(dir.path().join("stream.txt")).unwrap();
         assert!(text.contains(r#"[tool: read_file {"path":"a.txt"}]"#) && text.ends_with("a.txt says hello"), "{text}");
+    }
+
+    #[test]
+    fn a_full_correction_bypasses_the_result_cap_and_waits_for_a_model_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut stream = Stream::create(&root.join("stream.txt")).unwrap();
+        let rules = format!("{RULES}\n{}", instructions(&"s".repeat(4_000)));
+        let tools: Vec<_> = TOOLS.iter().map(|name| tool(name)).collect();
+        let correction = format!("{}keep the last line", "é".repeat(1_982));
+        fs::write(root.join(updates::LOCAL_INPUT), "\nOwner revision request: Keep XML").unwrap();
+        let mut round = 0;
+        let result = run(
+            &rules,
+            &format!("{}READ_LOG", "h".repeat(15_000)),
+            &tools,
+            root,
+            &mut |prompt, _| {
+                round += 1;
+                assert!(prompt.chars().count() <= PROMPT_BUDGET);
+                assert!(prompt.contains("READ_LOG") && prompt.contains("Keep XML"));
+                if round == 1 {
+                    return Ok(r#"{"action":"tool","tool":"read_file","arguments":{"path":"log"}}"#.into());
+                }
+                assert!(prompt.contains(&correction) && prompt.contains("LOG_OUTPUT"));
+                assert_eq!(updates::pending(root).len(), 1);
+                Err(Stop::Blocked("fixture: model unavailable".into()))
+            },
+            &mut |_, _| {
+                updates::steer(root, &correction)?;
+                Ok(Reply { text: format!("LOG_OUTPUT{}", "x".repeat(4_000)), is_error: false })
+            },
+            &mut stream,
+        );
+        assert_eq!(round, 2);
+        assert!(matches!(result, Err(Stop::Blocked(_))));
+        assert_eq!(updates::pending(root).len(), 1);
+        assert!(updates::sent(root).is_empty());
     }
 
     #[test]
@@ -530,6 +619,7 @@ mod tests {
             RULES,
             "write",
             &[write],
+            dir.path(),
             &mut |_, _| Ok(replies.next().unwrap()),
             &mut |_, arguments| {
                 written.push(arguments["content"].as_str().unwrap().to_owned());
@@ -551,6 +641,7 @@ mod tests {
             RULES,
             "loop",
             &[tool("read_file")],
+            dir.path(),
             &mut scripted(vec![same, same, same, same]),
             &mut |_, _| Ok(Reply { text: "x".into(), is_error: false }),
             &mut stream,

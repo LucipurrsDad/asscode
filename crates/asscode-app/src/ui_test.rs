@@ -57,7 +57,7 @@ fn desktop_commits_real_operator_actions() {
         .unwrap(),
     )
     .unwrap();
-    // Nothing in this test may reach a real provider: queued jobs stay queued.
+    // No supervisor or provider is launched; the test drives the queue transitions itself.
     unsafe { std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1") };
     // Settings this test saves (global instructions) go to a private config folder, never the owner's.
     let config_home = sandbox.path().join("config");
@@ -244,6 +244,31 @@ fn desktop_commits_real_operator_actions() {
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let path = PathBuf::from(path).with_file_name("queue.png");
         wait_for(|| capture_view(&window, &child, &path).is_ok());
+    }
+    // Model a live worker in this private store. The UI must target its attempt,
+    // then hide steering once the worker stops accepting input.
+    {
+        let lock = fs::File::create(store.join("supervisor.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut queue = Queue::open(&store, true).unwrap();
+        let claim = queue.claim(false).unwrap().unwrap();
+        let attempt = store.join("attempts").join(claim.attempt.to_string());
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(attempt.join("task"), &claim.key).unwrap();
+        fs::write(attempt.join("step"), claim.step_index.to_string()).unwrap();
+        queue.started(&claim.key, std::process::id()).unwrap();
+        let steer = widget::<gtk::Button>(&root, "steer-job");
+        let reason = widget::<gtk::Entry>(&root, "reason");
+        widget::<gtk::Button>(&root, "refresh").emit_clicked();
+        wait_for(|| steer.is_visible() && gtk::prelude::WidgetExt::is_visible(&reason));
+        reason.set_text("Preserve the original file");
+        steer.emit_clicked();
+        wait_for(|| edit_text(&detail).contains("Correction pending"));
+        assert_eq!(asscode_mcp::updates::history(&attempt), ["Preserve the original file"]);
+        asscode_mcp::updates::close_job(&attempt).unwrap();
+        wait_for(|| !steer.is_visible());
+        queue.finish(&claim.key, asscode_core::queue::Outcome::Blocked, None).unwrap();
+        queue.change(&claim.key, "resume", "Retry the fixture").unwrap();
     }
 
     widget::<gtk::ToggleButton>(&root, "nav-2").set_active(true);

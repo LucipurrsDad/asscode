@@ -2,6 +2,10 @@
 //! A note is claimed once, at a tool-result boundary, or carried into the next prompt.
 use super::*;
 
+/// With this private input file, AssCode itself drives the model loop and
+/// reserves prompt space for the owner separately from bounded tool output.
+pub const LOCAL_INPUT: &str = "local-owner-input.txt";
+
 pub fn steer(dir: &Path, message: &str) -> Result<()> {
     let message = message.trim();
     ensure!(
@@ -156,6 +160,10 @@ impl AssCodeTools {
     }
 
     pub(super) fn notices(&self) -> Vec<String> {
+        if self.run_dir().join(LOCAL_INPUT).is_file() {
+            // The local loop acknowledges these only after the next model call.
+            return Vec::new();
+        }
         let mut result = Vec::new();
         for path in pending(self.run_dir()) {
             if let Ok(text) = fs::read_to_string(&path)

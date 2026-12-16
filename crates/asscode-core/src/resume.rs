@@ -20,6 +20,8 @@ fn short(text: &str, limit: usize) -> String {
 
 pub(crate) struct Resume {
     pub text: String,
+    /// The tail that must not be lost when shortening history for a local model.
+    pub required_at: usize,
     pub pending: Vec<PathBuf>,
 }
 
@@ -138,15 +140,27 @@ pub(crate) fn context(store: &Path, key: &str, current: Option<&Path>) -> Result
     for text in corrections.iter().rev().take(4).rev() {
         body.push(format!("Owner correction: {text}"));
     }
-    for path in &pending {
-        body.push(format!("Owner correction (not yet delivered): {}", fs::read_to_string(path)?));
-    }
+    let mut required = Vec::new();
     if let Some(dir) = current.or_else(|| prior.last().map(|p| p.as_path()))
         && let Ok(feedback) = fs::read_to_string(dir.join("feedback.txt"))
     {
-        body.push(format!("Owner revision requests (oldest first):\n{feedback}"));
+        if let Some((earlier, latest)) = feedback.rsplit_once('\n') {
+            body.push(format!("Earlier revision requests (oldest first):\n{earlier}"));
+            required.push(format!("Owner revision request: {latest}"));
+        } else {
+            required.push(format!("Owner revision request: {feedback}"));
+        }
     }
-    Ok(Resume { text: body.join("\n"), pending })
+    for path in &pending {
+        required.push(format!("Owner correction (not yet delivered): {}", fs::read_to_string(path)?));
+    }
+    let mut text = body.join("\n");
+    let required_at = text.len();
+    for note in required {
+        text.push('\n');
+        text.push_str(&note);
+    }
+    Ok(Resume { text, required_at, pending })
 }
 
 #[cfg(test)]
@@ -179,8 +193,9 @@ mod tests {
         fs::write(next.join("feedback.txt"), "Keep the dark theme")?;
         updates::steer(&prior, "no packaging")?;
         changes::record(&prior.join("undo"), Path::new("button.rs"), None, b"draft")?;
-        let Resume { text, pending } = context(store.path(), "a", Some(&next))?;
+        let Resume { text, required_at, pending } = context(store.path(), "a", Some(&next))?;
         assert_eq!(pending.len(), 1);
+        assert!(text[required_at..].contains("no packaging") && text[required_at..].contains("Keep the dark theme"));
         for required in
             ["Blue", "cargo test: exit status 1", "Rebuild", "button.rs", "Keep the dark theme", "no packaging"]
         {
