@@ -39,7 +39,6 @@ pub fn workspace(
     content: &gtk::Box,
     appearance: Rc<RefCell<Appearance>>,
     status: &gtk::Label,
-    composited: bool,
 ) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let layers = gtk::Overlay::builder().hexpand(true).vexpand(true).build();
@@ -107,9 +106,6 @@ pub fn workspace(
         let material = &MATERIALS[state.material];
         let view = View::new(material.model, picture.width() as u32, picture.height() as u32, picture.scale_factor());
         let motion = state.motion;
-        // Window tint is still applied by GTK underneath this layer. Keep
-        // the shader legible even with the old minimum-tint preference.
-        let opacity = if composited && state.glass { 0.6 + 0.4 * state.opacity / 100. } else { 1. };
         drop(state);
 
         match frames.try_recv() {
@@ -139,13 +135,10 @@ pub fn workspace(
             }
             Err(TryRecvError::Empty) => {}
         }
-        if last_status != Some((visible, motion, opacity)) {
-            picture.set_opacity(opacity);
-            if visible == Some(view) {
-                let mode = if motion { "Live" } else { "Paused" };
-                status.set_text(&format!("{} · Vulkan · {mode}", material.name));
-                last_status = Some((visible, motion, opacity));
-            }
+        if visible == Some(view) && last_status != Some((view, motion)) {
+            let mode = if motion { "Live" } else { "Paused" };
+            status.set_text(&format!("{} · Vulkan · {mode}", material.name));
+            last_status = Some((view, motion));
         }
         // Wayland can stop granting frames to a covered window without
         // reporting MINIMIZED. Don't keep rendering into an unseen texture.

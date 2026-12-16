@@ -20,12 +20,9 @@ asscode-providers.workspace = true
 asscode-store.workspace = true
 toml.workspace = true
 libc.workspace = true
-gdk4-wayland = { version = "0.10.3", features = ["wayland_crate"] }
 gtk = { package = "gtk4", version = "0.10.3", features = ["v4_10"] }
 serde.workspace = true
 serde_json.workspace = true
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 rquickjs-core = "0.15"
 
 [build-dependencies]

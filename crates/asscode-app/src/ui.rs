@@ -4,7 +4,6 @@ use crate::{
         Action, Backend, PAGE_CHAT, PAGE_GITHUB, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS,
         PAGE_USAGE, Row, View, brief_prompt, is_task_page,
     },
-    glass,
     theme::{self, Appearance, MATERIALS},
 };
 use anyhow::{Context, Result};
@@ -371,9 +370,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
-    let supported = glass::supported(&display);
     let provider = theme::install(&display);
-    theme::apply(&provider, &appearance.borrow(), supported);
+    theme::apply(&provider, &appearance.borrow());
 
     let shell = horizontal(0);
     shell.add_css_class("mineral-workspace");
@@ -845,24 +843,16 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let motion = gtk::Switch::builder().active(appearance.borrow().motion).build();
     motion.set_widget_name("shader-motion");
     labelled(&appearance_view, "Animate material", &motion);
-    let contrast = gtk::DropDown::from_strings(&["Automatic", "Light text", "Dark text"]);
-    contrast.set_selected(appearance.borrow().contrast);
+    let contrast = gtk::DropDown::from_strings(&["Light text", "Dark text"]);
+    contrast.set_widget_name("text-contrast");
+    contrast.set_selected(appearance.borrow().contrast - 1);
     contrast.set_hexpand(true);
     labelled(&appearance_view, "Text contrast", &contrast);
     let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 35.0, 100.0, 1.0);
     opacity.set_value(appearance.borrow().opacity);
     opacity.set_draw_value(true);
     opacity.set_hexpand(true);
-    labelled(&appearance_view, "Window tint (%)", &opacity);
-    let enabled = gtk::Switch::builder().active(appearance.borrow().glass).build();
-    labelled(&appearance_view, "Compositor glass", &enabled);
-    let appearance_state = label("Checking compositor support…", "muted");
-    appearance_state.set_widget_name("compositor-state");
-    appearance_state.set_max_width_chars(44);
-    appearance_view.append(&appearance_state);
-    let desktop_effects = gtk::Button::with_label("Open KDE Desktop Effects");
-    desktop_effects.set_halign(gtk::Align::Start);
-    appearance_view.append(&desktop_effects);
+    labelled(&appearance_view, "Panel tint (%)", &opacity);
 
     let appearance_signal = {
         let appearance = Rc::clone(&appearance);
@@ -887,20 +877,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let apply_appearance = appearance_signal.clone();
     motion.connect_active_notify(move |widget| apply_appearance(&|state| state.motion = widget.is_active()));
     let apply_appearance = appearance_signal.clone();
-    contrast
-        .connect_selected_notify(move |widget| apply_appearance(&|state| state.contrast = widget.selected().min(2)));
-    let apply_appearance = appearance_signal.clone();
-    opacity.connect_value_changed(move |widget| apply_appearance(&|state| state.opacity = widget.value()));
-    enabled.connect_active_notify(move |widget| appearance_signal(&|state| state.glass = widget.is_active()));
-    let preview_notice = notice.clone();
-    desktop_effects.connect_clicked(move |_| {
-        let result = std::process::Command::new("/usr/bin/systemsettings")
-            .arg("kcm_kwin_effects")
-            .spawn()
-            .map(|_| "Opened KDE Desktop Effects.".into())
-            .context("could not open KDE Desktop Effects");
-        show_notice(&preview_notice, result);
+    contrast.connect_selected_notify(move |widget| {
+        if let choice @ 0..=1 = widget.selected() {
+            apply_appearance(&|state| state.contrast = choice + 1);
+        }
     });
+    opacity.connect_value_changed(move |widget| appearance_signal(&|state| state.opacity = widget.value()));
 
     // Settings: everything off until the owner switches it on; read again whenever the page is shown.
     let settings_view = vertical(10);
@@ -2071,7 +2053,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         reviewer.set_selected(0);
         repository.set_text("");
     });
-    let shell = crate::mineral::workspace(&win, &shell, Rc::clone(&appearance), &shader_status, supported);
+    let shell = crate::mineral::workspace(&win, &shell, Rc::clone(&appearance), &shader_status);
     win.set_child(Some(&shell));
 
     let widgets = Widgets {
@@ -2236,17 +2218,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         widgets.service.set_sensitive(!starting && !controls.borrow().loading);
         widgets.submit.set_sensitive(!controls.borrow().loading);
         let appearance = appearance.borrow();
-        let key = (appearance.material, appearance.opacity, appearance.contrast, appearance.glass, supported);
+        let key = (appearance.material, appearance.opacity, appearance.contrast);
         if theme_key != Some(key) {
-            theme::apply(&provider, &appearance, supported);
-            enabled.set_sensitive(supported);
-            appearance_state.set_text(if supported && appearance.glass {
-                "Compositor backdrop enabled. Lower the tint to let more of the desktop through."
-            } else if supported {
-                "Desktop blur is off. The material stays opaque."
-            } else {
-                "Desktop blur is unavailable. The material stays opaque."
-            });
+            theme::apply(&provider, &appearance);
             theme_key = Some(key);
         }
         glib::ControlFlow::Continue

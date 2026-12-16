@@ -56,8 +56,8 @@ pub const MATERIALS: &[Material] = &[
 pub struct Appearance {
     pub material: usize,
     pub opacity: f64,
+    /// Stored values stay compatible with the original manual options: 1 light, 2 dark.
     pub contrast: u32,
-    pub glass: bool,
     pub motion: bool,
     /// The side panel is folded away (logo button in the title bar, or F9).
     pub side_panel_hidden: bool,
@@ -65,7 +65,7 @@ pub struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { material: 0, opacity: 72.0, contrast: 0, glass: true, motion: true, side_panel_hidden: false }
+        Self { material: 0, opacity: 72.0, contrast: 1, motion: true, side_panel_hidden: false }
     }
 }
 
@@ -76,7 +76,8 @@ impl Appearance {
                 let mut value: Self = serde_json::from_slice(&bytes)?;
                 value.material = value.material.min(MATERIALS.len() - 1);
                 value.opacity = value.opacity.clamp(35.0, 100.0);
-                value.contrast = value.contrast.min(2);
+                // Retire Automatic (0) to fixed light text. Serde ignores the old glass flag.
+                value.contrast = value.contrast.clamp(1, 2);
                 Ok(value)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -128,58 +129,61 @@ fn install_fallback_icons(display: &gdk::Display) {
 
 pub fn install(display: &gdk::Display) -> gtk::CssProvider {
     install_fallback_icons(display);
+    // GTK 4.24 can request compositor blur from a theme or the user's gtk.css
+    // even when our own stylesheet doesn't. Opt out only for AssCode widgets.
+    if gtk::check_version(4, 24, 0).is_none() {
+        let opaque = gtk::CssProvider::new();
+        opaque.load_from_data("window.asscode, window.asscode * { backdrop-filter: none; }");
+        gtk::style_context_add_provider_for_display(display, &opaque, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+    }
     let provider = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     provider
 }
 
-pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance, composited: bool) {
-    provider.load_from_data(&stylesheet(appearance, composited));
+pub fn apply(provider: &gtk::CssProvider, appearance: &Appearance) {
+    provider.load_from_data(&stylesheet(appearance));
 }
 
 /// AssCode's stylesheet for an appearance.
-pub fn stylesheet(appearance: &Appearance, composited: bool) -> String {
+pub fn stylesheet(appearance: &Appearance) -> String {
     let material = &MATERIALS[appearance.material];
-    let light = match appearance.contrast {
-        1 => false,
-        2 => true,
-        _ => material.light,
-    };
-    let (ink, secondary, neutral, surface, edge) = if light {
+    let light_surface = appearance.contrast == 2;
+    let (ink, secondary, neutral, surface, edge) = if light_surface {
         ("#152338", "#36475e", "#edf1f8", "#f4f6fc", "#334967")
     } else {
         ("#f3f7ff", "#c1cde1", "#141a27", "#1b263b", "#99aacc")
     };
-    let tint = if light == material.light { material.tint } else { neutral };
-    let accent = if light == material.light {
+    let tint = if light_surface == material.light { material.tint } else { neutral };
+    let accent = if light_surface == material.light {
         material.accent
-    } else if light {
+    } else if light_surface {
         "#365787"
     } else {
         "#a2c7ff"
     };
-    let alpha = if composited && appearance.glass { appearance.opacity / 100.0 } else { 1.0 };
-    // Retain the material's relief in the reading panes. A forced opposite
-    // text polarity needs more backing than the material's intended ink.
-    let card = if light != material.light {
-        0.82
-    } else if light {
+    // Only the panels above the shader are translucent. Keep the chosen ink
+    // readable on an opposing material without switching its colour.
+    let strength = appearance.opacity / 100.;
+    let base = if light_surface != material.light {
         0.54
+    } else if light_surface {
+        0.34
     } else {
-        0.20 + 0.28 * appearance.opacity / 100.
+        0.20
     };
+    let card = base + 0.28 * strength;
+    let controls = 0.72 + 0.20 * strength;
     let sheen = format!(
         "linear-gradient(140deg, alpha({}, 0.20), alpha({}, 0.06) 52%, transparent 76%)",
         material.highlight, accent
     );
-    let blur = if composited && appearance.glass { "backdrop-filter: blur(16px);" } else { "" };
     format!(
         r#"
-window.asscode, window.asscode decoration {{ background-color: transparent; color: {ink}; }}
 window.asscode {{
+    color: {ink};
     background-image: {sheen};
-    background-color: alpha({tint}, {alpha:.2});
-    {blur}
+    background-color: {tint};
     border-radius: 15px;
 }}
 .asscode headerbar {{ background: alpha({surface}, 0.74); border-bottom: 1px solid alpha({edge}, 0.26); color: {ink}; }}
@@ -190,7 +194,7 @@ window.asscode {{
 .asscode .sidebar {{ background: alpha({surface}, 0.62); border-right: 1px solid alpha({edge}, 0.24); }}
 .asscode .material-card {{ background: alpha({surface}, {card:.2}); border: 1px solid alpha({edge}, 0.29); border-radius: 12px; }}
 .asscode .material-card .material-card {{ background: alpha({surface}, 0.14); }}
-.asscode .mineral-controls {{ background: alpha({surface}, 0.86); padding: 20px; }}
+.asscode .mineral-controls {{ background: alpha({surface}, {controls:.2}); padding: 20px; }}
 .asscode list, .asscode scrolledwindow, .asscode textview, .asscode textview text {{ background-color: transparent; color: {ink}; }}
 .asscode list row {{ border-radius: 8px; padding: 6px 9px; margin: 2px 3px; color: {ink}; }}
 .asscode list row:hover {{ background: alpha({accent}, 0.12); }}
@@ -233,7 +237,7 @@ window.asscode {{
 .asscode .detail-title {{ font-size: 16px; font-weight: 700; }}
 .asscode .error-notice {{ color: {}; font-weight: 700; }}
 "#,
-        if light { "#912e32" } else { "#ffb5bc" }
+        if light_surface { "#912e32" } else { "#ffb5bc" }
     )
 }
 
@@ -243,23 +247,39 @@ mod stylesheet_tests {
 
     /// Desktop themes may draw minimize, maximize and close as background images (MacTahoe does, hiding their icons):
     /// AssCode never sets the `background` shorthand on buttons (it would wipe those images and leave blank boxes) and
-    /// keeps its colours off the window controls. Checked for every material, light and dark, glass on and off.
+    /// keeps its colours off the window controls. Checked for every material and both manual text choices.
     #[test]
     fn window_controls_keep_the_desktop_themes_look() {
         for material in 0..MATERIALS.len() {
-            for contrast in 0..3 {
-                for composited in [false, true] {
-                    let appearance = Appearance { material, contrast, ..Appearance::default() };
-                    let css = stylesheet(&appearance, composited);
-                    for rule in css.split('}') {
-                        let Some((selector, body)) = rule.split_once('{') else { continue };
-                        if selector.contains("button") {
-                            assert!(!body.contains("background:"), "`background` shorthand on buttons: {selector}");
-                        }
+            for contrast in 1..=2 {
+                let appearance = Appearance { material, contrast, ..Appearance::default() };
+                let css = stylesheet(&appearance);
+                assert!(!css.contains("backdrop-filter"), "the desktop must not supply the material");
+                for rule in css.split('}') {
+                    let Some((selector, body)) = rule.split_once('{') else { continue };
+                    if selector.contains("button") {
+                        assert!(!body.contains("background:"), "`background` shorthand on buttons: {selector}");
                     }
-                    assert!(css.contains(".asscode windowcontrols button"), "window controls are left to the theme");
                 }
+                assert!(css.contains(".asscode windowcontrols button"), "window controls are left to the theme");
             }
+        }
+    }
+
+    #[test]
+    fn older_profiles_keep_their_manual_text_choice_and_drop_desktop_glass() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop-appearance.json");
+        for (old, expected) in [(0, 1), (1, 1), (2, 2)] {
+            fs::write(&path, format!(r#"{{"material":4,"glass":true,"contrast":{old},"motion":false}}"#)).unwrap();
+            let prefs = Appearance::load(root.path()).unwrap();
+            assert_eq!(prefs.contrast, expected);
+            assert!(!prefs.motion);
+            assert_eq!(MATERIALS[prefs.material].name, "JadeGL");
+            prefs.save(root.path()).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(saved.get("glass").is_none());
+            assert_eq!(saved["contrast"], expected);
         }
     }
 }

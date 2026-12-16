@@ -77,7 +77,7 @@ sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python gcc vulkan-header
 ```
 
 Other distributions: install the development headers too. On Debian/Ubuntu the desktop build uses
-`libgtk-4-dev libwayland-dev libvulkan-dev glslc g++ pkg-config`.
+`libgtk-4-dev libvulkan-dev glslc g++ pkg-config`.
 
 **At least one model provider.** The New job page only offers providers AssCode finds working on this
 computer; the ones it cannot use are listed with the reason, and **Refresh** looks again.
@@ -101,8 +101,8 @@ SearXNG as a library for one search at a time: no server, no open port. Models
 use it once you switch on **Web search and pages for models** in Settings (or
 answer yes when a model asks).
 
-**Optional:** a hardware Vulkan 1.3 driver with dynamic rendering for the shaders; GTK 4.24+ with Wayland
-background blur for desktop translucency; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
+**Optional:** a hardware Vulkan 1.3 driver with dynamic rendering for the shaders;
+the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
 
 Installing only installs. The first message or job for a provider runs a short safety check inside the app (a minute or
@@ -136,7 +136,7 @@ integration tests above to test a staged or installed executable.
 ## Install the GTK desktop
 
 Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launcher
-or run `asscode-desktop`. The desktop builds against GTK 4 and GDK Wayland.
+or run `asscode-desktop`. The desktop builds against GTK 4 and Vulkan.
 An optional install root stages both the binary and the desktop entry.
 
 A build installed this way is found before the AUR package. Installing or updating the package moves it (both programs,
@@ -289,8 +289,9 @@ policy, evidence and conversation exports come from the standard file chooser.
 over the moving showcase artwork across the workspace. Try LabradoriteGL for the colour sweep,
 SlimeGL for the eyes, RiptideGL for water or RetroGL for a rotating arcade. Turn off
 **Animate material** to hold a still frame while reading. Changes save automatically.
-**Compositor glass** separately lets the desktop show through on supported systems;
-the material selection is local to AssCode. If the GPU cannot run the shaders,
+**Text contrast** stays on **Light text** or **Dark text** as you switch materials.
+**Panel tint** controls how much of the shader shows through the reading panes.
+These effects are drawn entirely inside AssCode. If the GPU cannot run the shaders,
 Appearance shows the reason and the interface uses the selected colour palette.
 
 ## Model providers

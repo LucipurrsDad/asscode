@@ -22,7 +22,7 @@ jobs:
       - name: Install fixture dependencies on disposable runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap libgtk-4-dev libsqlite3-dev libwayland-dev pkg-config python3-pil xvfb xauth glslc libvulkan-dev g++
+          sudo apt-get install -y bubblewrap libgtk-4-dev libsqlite3-dev pkg-config python3-pil xvfb xauth glslc libvulkan-dev g++
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi

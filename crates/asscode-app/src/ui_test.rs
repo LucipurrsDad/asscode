@@ -49,8 +49,9 @@ fn mineral_glass_renders_in_workspace() {
     let store = sandbox.path().join("store");
     fs::create_dir(&store).unwrap();
     fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    // A saved palette from an older build: its index must still name the same material.
-    fs::write(store.join("desktop-appearance.json"), r#"{"material":7,"glass":false}"#).unwrap();
+    // A legacy request for compositor glass and automatic text must not re-enable them.
+    fs::write(store.join("desktop-appearance.json"), r#"{"material":7,"glass":true,"contrast":0,"opacity":35}"#)
+        .unwrap();
     unsafe {
         std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1");
         std::env::set_var("XDG_CONFIG_HOME", sandbox.path().join("config"));
@@ -63,6 +64,7 @@ fn mineral_glass_renders_in_workspace() {
     let picture = widget::<gtk::Picture>(&root, "mineral-layer");
     let status = widget::<gtk::Label>(&root, "shader-status");
     let material = widget::<gtk::DropDown>(&root, "material-picker");
+    let contrast = widget::<gtk::DropDown>(&root, "text-contrast");
     let motion = widget::<gtk::Switch>(&root, "shader-motion");
     let proof = std::env::var_os("ASSCODE_MATERIAL_PROOF").map(PathBuf::from);
     let texture = || picture.paintable().and_downcast::<gtk::gdk::Texture>().unwrap();
@@ -87,14 +89,37 @@ fn mineral_glass_renders_in_workspace() {
     assert!(picture.is_mapped() && !picture.can_target() && motion.is_active());
     widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);
     wait_for(|| material.is_mapped());
+    assert_eq!(contrast.model().unwrap().n_items(), 2);
+    assert_eq!(contrast.selected(), 0);
+    assert_eq!(picture.opacity(), 1.0);
     motion.set_active(false);
     wait_for(|| status.text().ends_with("Paused"));
+    // Verify the actual GTK ink stays put across a bright and a dark material.
+    let light_ink = status.color();
+    assert!(light_ink.red() > 0.6);
+    material.set_selected(4);
+    let settled = Instant::now();
+    wait_for(|| status.text().starts_with("JadeGL") && settled.elapsed() > Duration::from_millis(200));
+    assert_eq!(status.color(), light_ink);
+    contrast.set_selected(1);
+    wait_for(|| status.color().red() < 0.4);
+    let dark_ink = status.color();
+    assert_eq!(Appearance::load(&store).unwrap().contrast, 2);
+    snapshot("dark-text.png");
+    material.set_selected(0);
+    let settled = Instant::now();
+    wait_for(|| status.text().starts_with("Black OpalGL") && settled.elapsed() > Duration::from_millis(200));
+    assert_eq!(status.color(), dark_ink);
+    contrast.set_selected(0);
+    wait_for(|| status.color() == light_ink);
     let mut unique = std::collections::HashSet::new();
     for (index, item) in MATERIALS.iter().enumerate() {
         material.set_selected(index as u32);
         wait_for(|| status.text().starts_with(item.name));
         let data = pixels();
-        let samples: Vec<_> = data.as_chunks::<4>().0.iter().step_by(97).map(|p| (p[0], p[1], p[2])).collect();
+        let rgba = data.as_chunks::<4>().0;
+        assert!(rgba.iter().all(|p| p[3] == 255), "{} exposed the desktop", item.name);
+        let samples: Vec<_> = rgba.iter().step_by(97).map(|p| (p[0], p[1], p[2])).collect();
         assert!(samples.iter().collect::<std::collections::HashSet<_>>().len() > 128, "{} was flat", item.name);
         assert!(unique.insert(samples), "{} rendered another material", item.name);
         if let Some(path) = &proof {
@@ -125,8 +150,12 @@ fn mineral_glass_renders_in_workspace() {
     let start = Instant::now();
     wait_for(|| start.elapsed() > Duration::from_millis(220));
     assert_eq!(hidden, texture(), "unmapped window kept drawing");
+    // Exercise a fresh native surface as well: the app-only material must
+    // resume on it without re-enabling the old compositor preference.
+    gtk::prelude::WidgetExt::unrealize(&window);
     window.present();
     wait_for(|| picture.is_mapped() && texture() != hidden);
+    assert_eq!(picture.opacity(), 1.0);
     material.set_selected(0);
     widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
     wait_for(|| !material.is_mapped() && status.text().starts_with("Black OpalGL"));
@@ -504,7 +533,8 @@ fn desktop_commits_real_operator_actions() {
     material.set_selected(4);
     assert_eq!(Appearance::load(&store).unwrap().material, 4);
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF") {
-        wait_for(|| widget::<gtk::Label>(&root, "compositor-state").text().contains("Compositor backdrop enabled"));
+        let shader = widget::<gtk::Label>(&root, "shader-status");
+        wait_for(|| shader.text().starts_with("JadeGL") || shader.text().starts_with("Shader unavailable"));
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);

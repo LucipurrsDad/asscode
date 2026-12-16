@@ -5,7 +5,6 @@ mod context_ui;
 mod folders;
 mod folders_ui;
 mod github_ui;
-mod glass;
 mod memory_ui;
 mod mineral;
 mod notify;
