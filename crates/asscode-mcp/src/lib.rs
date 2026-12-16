@@ -536,6 +536,14 @@ impl AssCodeTools {
         }
     }
 
+    /// Serialize a group with edits and shell copy-back from parallel calls
+    /// in this attempt. Keep the lock out of the command's execution time.
+    fn edit_lock(&self) -> std::io::Result<File> {
+        let guard = File::open(&self.state.audit_path)?;
+        guard.lock()?;
+        Ok(guard)
+    }
+
     /// The one safe way to change a file: workspace-only, never protected paths, symlinks or hard-linked files;
     /// the checkpoint is saved first (or nothing is written); atomic replace keeping the file's permissions.
     /// `make` gets the current bytes (None if the file does not exist) and returns the new bytes.
@@ -544,6 +552,7 @@ impl AssCodeTools {
         path: &str,
         make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
     ) -> std::result::Result<Stored, String> {
+        let _guard = self.edit_lock().map_err(|error| error.to_string())?;
         self.store_checked_up_to(path, make, WRITE_LIMIT)
     }
 
@@ -1082,7 +1091,10 @@ impl AssCodeTools {
             output.stderr,
             if output.output_truncated { "\n[output truncated]" } else { "" }
         );
-        let (report, unchanged) = self.apply_plan(&plan, started);
+        let (report, unchanged) = {
+            let _guard = self.edit_lock().map_err(|error| error.to_string())?;
+            self.apply_plan(&plan, started)
+        };
         audit["workspace_unchanged"] = json!(unchanged);
         text.push_str(&report);
         if !plan.network && !success && needs_network(&output.stdout, &output.stderr) {
@@ -2605,6 +2617,7 @@ impl AssCodeTools {
                     format!("{report}(already applied at an earlier check)\n")
                 }
                 Err(_) => {
+                    let _edits = self.edit_lock().map_err(|error| error.to_string())?;
                     let started = UNIX_EPOCH + Duration::from_secs(spec.started);
                     let (report, unchanged) = self.apply_plan(&spec.plan, started);
                     log["workspace_unchanged"] = json!(unchanged);
@@ -3064,6 +3077,28 @@ mod bash_apply {
             record: None,
         };
         AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    #[test]
+    fn failed_checkpoint_does_not_poison_the_next_patch() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let store = tempfile::tempdir()?;
+        let tools = tools_over(ws.path(), store.path());
+        fs::write(ws.path().join("b"), "old")?;
+        let conflict = tools.state.undo.join("2.after");
+        fs::create_dir_all(&conflict)?;
+        let patch = serde_json::from_value(json!({"action":"apply","edits":[
+            {"path":"a","old_text":"","new_text":"created"},
+            {"path":"b","old_text":"old","new_text":"new"}
+        ]}))?;
+        assert!(tools.patch(&patch).is_err());
+        assert!(!ws.path().join("a").exists());
+        assert_eq!(fs::read(ws.path().join("b"))?, b"old");
+        assert!(!tools.state.undo.join("2.before").exists());
+        fs::remove_dir(conflict)?;
+        tools.patch(&patch)?;
+        assert_eq!(fs::read(ws.path().join("b"))?, b"new");
+        Ok(())
     }
 
     #[test]

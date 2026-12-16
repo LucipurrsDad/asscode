@@ -432,18 +432,7 @@ impl Backend {
                     is_task_page(self.page) && self.selection == key,
                     "task selection changed; choose the task again"
                 );
-                let attempts = asscode_mcp::changes::task_attempts(&self.store, &key);
-                ensure!(
-                    !attempts.iter().any(|d| d.join("decision").is_file()),
-                    "checkout was closed. Use the retained Git history for recovery"
-                );
-                let report = asscode_mcp::changes::undo_task(&self.store, &key)?;
-                for dir in attempts {
-                    fs::write(dir.join("undo-after-review"), [])?;
-                    if dir.join("branch.diff").exists() && !dir.join("continued").exists() {
-                        asscode_core::isolation::Review::seal(&dir)?;
-                    }
-                }
+                let report = asscode_core::isolation::undo_task(&self.store, &key)?;
                 let (restored, removed) = (report.restored.len(), report.removed.len());
                 Ok(format!("Undone: {restored} file(s) restored, {removed} created file(s) removed."))
             }
@@ -849,22 +838,23 @@ impl Backend {
                 ));
             }
             view.videos = asscode_core::evidence::videos(&self.store, &task.key).len();
+            let attempts = asscode_mcp::changes::task_attempts(&self.store, &task.key);
+            let open = asscode_mcp::changes::undo_scope(&attempts);
             view.can_continue = !attempt.join("isolation.json").exists()
                 && !matches!(task.state.as_str(), "queued" | "starting" | "running")
-                && asscode_mcp::changes::task_attempts(&self.store, &task.key)
-                    .iter()
-                    .any(|dir| dir.join("result.json").is_file());
+                && attempts.iter().any(|dir| dir.join("result.json").is_file());
             // File changes across all of this task's attempts, as diffs.
             let mut changes = Vec::new();
-            for dir in asscode_mcp::changes::task_attempts(&self.store, &task.key) {
-                changes.extend(
-                    asscode_mcp::changes::changes(&asscode_mcp::undo_dir(&dir.join("tools.jsonl"))).unwrap_or_default(),
-                );
+            for (index, dir) in attempts.iter().enumerate() {
+                let batch = asscode_mcp::changes::changes(&dir.join("undo")).unwrap_or_default();
+                if index >= attempts.len() - open.len()
+                    && !matches!(state, "queued" | "starting" | "running" | "interrupted")
+                {
+                    view.undoable += batch.iter().filter(|change| !change.undone).count();
+                }
+                changes.extend(batch);
             }
             if !changes.is_empty() {
-                if !attempt.join("decision").exists() {
-                    view.undoable = changes.iter().filter(|change| !change.undone).count();
-                }
                 view.detail.push_str(&format!("File changes ({}, {} can be undone):\n", changes.len(), view.undoable));
                 for change in &changes {
                     let state = if change.undone {
@@ -1439,7 +1429,7 @@ mod tests {
         fs::write(ws.join("new.txt"), "brand new\n").unwrap();
         backend.page = PAGE_QUEUE;
         let view = backend.view().unwrap();
-        assert_eq!(view.undoable, 2);
+        assert_eq!(view.undoable, 0, "a queued job could start while undo is in progress");
         assert!(view.detail.contains("-original line") && view.detail.contains("+changed line"));
         assert!(view.detail.contains("new.txt (new file)") && view.detail.contains("+brand new"));
         fs::write(attempt.join("plan.json"), r#"[{"step":"Build","status":"active"}]"#).unwrap();
@@ -1450,6 +1440,7 @@ mod tests {
         fs::write(attempt.join("review.txt"), "Advisory note from reviewer").unwrap();
         let view = backend.view().unwrap();
         assert!(view.detail.contains("Advisory note from reviewer") && view.can_review);
+        assert_eq!(view.undoable, 2);
         assert!(view.detail.contains("without a verified passing check") && view.detail.contains("Build"));
         let receipt =
             json!({"status":"done", "passing_check":true, "check_detail":"cargo test exited successfully (0)."});

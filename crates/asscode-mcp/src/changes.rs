@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -54,10 +54,10 @@ pub fn sha(bytes: &[u8]) -> String {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file =
-        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("bad checkpoint path")?)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
     Ok(())
 }
 
@@ -91,6 +91,8 @@ fn record_change(
     };
     fs::create_dir_all(undo)?;
     fs::set_permissions(undo, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let guard = fs::File::open(undo)?;
+    guard.lock()?;
     let seq = list(undo)?.iter().map(|c| c.seq + 1).max().unwrap_or(1);
     let checkpoint = Checkpoint {
         seq,
@@ -103,14 +105,25 @@ fn record_change(
         deleted,
         created_dirs: created_dirs.to_vec(),
     };
-    if let Some(before) = before {
-        write_new(&undo.join(format!("{seq}.before")), before)?;
+    // Publish the metadata last. On a failed save remove only the pieces we
+    // created, so partial data cannot block later writes or break rollback.
+    let mut saved = Vec::new();
+    let result = (|| -> Result<()> {
+        for (ext, data) in [("before", before), ("after", (!deleted).then_some(after))] {
+            if let Some(bytes) = data {
+                let path = undo.join(format!("{seq}.{ext}"));
+                write_new(&path, bytes)?;
+                saved.push(path);
+            }
+        }
+        write_new(&undo.join(format!("{seq}.json")), &serde_json::to_vec(&checkpoint)?)
+    })();
+    if let Err(error) = result {
+        for path in saved {
+            fs::remove_file(path).context("could not clean up incomplete checkpoint")?;
+        }
+        return Err(error);
     }
-    if !deleted {
-        write_new(&undo.join(format!("{seq}.after")), after)?;
-    }
-    // The metadata is written last: a checkpoint only counts once all its parts are on disk.
-    write_new(&undo.join(format!("{seq}.json")), &serde_json::to_vec(&checkpoint)?)?;
     Ok(seq)
 }
 
@@ -181,10 +194,17 @@ pub fn task_attempts(store: &Path, key: &str) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, dir)| dir).collect()
 }
 
+/// A decision closes the entire chain of attempts that used that checkout.
+/// Later revisions may have their own, still-open worktree.
+pub fn undo_scope(attempts: &[PathBuf]) -> &[PathBuf] {
+    let start = attempts.iter().rposition(|dir| dir.join("decision").is_file()).map_or(0, |i| i + 1);
+    &attempts[start..]
+}
+
 /// Undo every remaining file change of a task, newest attempt first. The workspace comes from the policy the
 /// task's tools used (its mcp-job.json), never from the caller.
 pub fn undo_task(store: &Path, key: &str) -> Result<UndoReport> {
-    undo_attempts(&task_attempts(store, key)).map_err(|error| {
+    undo_attempts(undo_scope(&task_attempts(store, key))).map_err(|error| {
         if error.to_string() == NOTHING_LEFT {
             anyhow::anyhow!("this task has no file changes left to undo")
         } else {
@@ -198,15 +218,23 @@ const NOTHING_LEFT: &str = "no file changes left to undo";
 /// Undo the remaining file changes of these run folders (oldest first in the list), newest first.
 pub fn undo_attempts(attempts: &[PathBuf]) -> Result<UndoReport> {
     let mut total = UndoReport::default();
+    let mut batches = Vec::new();
+    let mut expected = std::collections::HashMap::new();
     for attempt in attempts.iter().rev() {
         let undo = crate::undo_dir(&attempt.join("tools.jsonl"));
-        if changes(&undo)?.iter().all(|change| change.undone) {
+        let pending = selected(&undo, |_| true)?;
+        if pending.is_empty() {
             continue;
         }
         let job: crate::JobConfig = serde_json::from_slice(&fs::read(attempt.join("mcp-job.json"))?)
             .context("this task's tool settings are missing")?;
         let (profile, _) = asscode_policy::profile::Profile::load(&job.policy)?;
-        let report = undo_all(&undo, &profile.workspace)?;
+        validate_undo(&undo, &profile.workspace, &pending, &mut expected)?;
+        batches.push((undo, profile.workspace, pending));
+    }
+    // Check the entire revision chain before touching even the newest file.
+    for (undo, workspace, pending) in batches {
+        let report = restore(&undo, &workspace, &pending)?;
         total.restored.extend(report.restored);
         total.removed.extend(report.removed);
     }
@@ -268,23 +296,37 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
 /// Roll back only the checkpoints belonging to one patch, never adjacent tool calls.
 pub(crate) fn undo_matching(undo: &Path, workspace: &Path, select: impl Fn(u32) -> bool) -> Result<UndoReport> {
     let workspace = workspace.canonicalize()?;
-    let pending: Vec<_> = list(undo)?
+    let pending = selected(undo, select)?;
+    ensure!(!pending.is_empty(), "there is nothing to undo");
+    validate_undo(undo, &workspace, &pending, &mut Default::default())?;
+    restore(undo, &workspace, &pending).context("rollback incomplete, inspect file changes")
+}
+
+fn selected(undo: &Path, select: impl Fn(u32) -> bool) -> Result<Vec<Checkpoint>> {
+    Ok(list(undo)?
         .into_iter()
         .filter(|c| select(c.seq) && !undo.join(format!("{}.undone", c.seq)).exists())
         .rev()
-        .collect();
-    ensure!(!pending.is_empty(), "there is nothing to undo");
+        .collect())
+}
+
+fn validate_undo(
+    undo: &Path,
+    workspace: &Path,
+    pending: &[Checkpoint],
+    expected: &mut std::collections::HashMap<PathBuf, Option<String>>,
+) -> Result<()> {
     // Simulate newest-first: each file must hold what the latest pending checkpoint wrote, and after undoing that
     // one it holds its "before", which the next older checkpoint for the same file must have written.
-    let mut expected: std::collections::HashMap<String, Option<String>> = Default::default();
-    for checkpoint in &pending {
+    for checkpoint in pending {
         // A file whose folder was deleted with it (bash `rm -r`) is simply absent; its folder is recreated below.
-        let path = match target(&workspace, &checkpoint.path) {
+        let path = match target(workspace, &checkpoint.path) {
             Ok(path) => Some(path),
-            Err(_) if folder_gone_inside(&workspace, &checkpoint.path) => None,
+            Err(_) if folder_gone_inside(workspace, &checkpoint.path) => None,
             Err(error) => return Err(error.context(format!("cannot undo {}", checkpoint.path))),
         };
-        let now = match (expected.get(&checkpoint.path), &path) {
+        let key = workspace.join(&checkpoint.path);
+        let now = match (expected.get(&key), &path) {
             (Some(state), _) => state.clone(),
             (None, Some(path)) => current_sha(path).with_context(|| format!("cannot undo {}", checkpoint.path))?,
             (None, None) => None,
@@ -296,25 +338,38 @@ pub(crate) fn undo_matching(undo: &Path, workspace: &Path, select: impl Fn(u32) 
                 checkpoint.path
             );
         }
-        expected.insert(checkpoint.path.clone(), checkpoint.existed.then(|| checkpoint.before_sha.clone()));
+        if checkpoint.existed {
+            let before = fs::read(undo.join(format!("{}.before", checkpoint.seq)))?;
+            ensure!(sha(&before) == checkpoint.before_sha, "the saved copy of {} is damaged", checkpoint.path);
+        }
+        expected.insert(key, checkpoint.existed.then(|| checkpoint.before_sha.clone()));
     }
+    Ok(())
+}
+
+fn restore(undo: &Path, workspace: &Path, pending: &[Checkpoint]) -> Result<UndoReport> {
     let mut report = UndoReport::default();
-    for checkpoint in &pending {
+    for checkpoint in pending {
         if checkpoint.deleted
             && let Some(parent) = Path::new(&checkpoint.path).parent()
         {
             // The deleted file's folder may be gone too; recreate it inside the workspace.
             fs::create_dir_all(workspace.join(parent))?;
         }
-        let path = target(&workspace, &checkpoint.path)?;
+        let path = target(workspace, &checkpoint.path)?;
+        ensure!(
+            current_sha(&path)? == (!checkpoint.deleted).then(|| checkpoint.after_sha.clone()),
+            "{} changed during undo; stopped before overwriting it",
+            checkpoint.path
+        );
         if checkpoint.existed {
             let before = fs::read(undo.join(format!("{}.before", checkpoint.seq)))?;
             ensure!(sha(&before) == checkpoint.before_sha, "the saved copy of {} is damaged", checkpoint.path);
-            let temporary = path.with_file_name(format!(".asscode-undo-{}", std::process::id()));
-            let _ = fs::remove_file(&temporary);
-            write_new(&temporary, &before)?;
-            fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(checkpoint.mode & 0o777))?;
-            fs::rename(&temporary, &path)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("bad checkpoint path")?)?;
+            tmp.write_all(&before)?;
+            tmp.as_file().set_permissions(std::os::unix::fs::PermissionsExt::from_mode(checkpoint.mode & 0o777))?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&path)?;
             if !report.restored.contains(&checkpoint.path) {
                 report.restored.push(checkpoint.path.clone());
             }

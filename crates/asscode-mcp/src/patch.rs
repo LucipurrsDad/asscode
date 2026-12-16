@@ -57,6 +57,7 @@ impl AssCodeTools {
     }
 
     pub(super) fn patch(&self, args: &PatchArgs) -> Result<String> {
+        let _guard = self.edit_lock()?;
         let undo = &self.state.undo;
         if args.action == "undo" {
             ensure!(args.edits.is_empty(), "undo takes only a group");
@@ -132,12 +133,16 @@ impl AssCodeTools {
         let apply = (|| -> Result<()> {
             for (name, file) in files {
                 let saved = self
-                    .store_checked(&name, |bytes| {
-                        if bytes != file.before.as_deref().map(str::as_bytes) {
-                            return Err(format!("{name} changed during the patch"));
-                        }
-                        Ok(file.after.into_bytes())
-                    })
+                    .store_checked_up_to(
+                        &name,
+                        |bytes| {
+                            if bytes != file.before.as_deref().map(str::as_bytes) {
+                                return Err(format!("{name} changed during the patch"));
+                            }
+                            Ok(file.after.into_bytes())
+                        },
+                        WRITE_LIMIT,
+                    )
                     .map_err(anyhow::Error::msg)?;
                 let Stored::Written { seq, .. } = saved else { anyhow::bail!("unexpected rule proposal") };
                 ids.push(seq);

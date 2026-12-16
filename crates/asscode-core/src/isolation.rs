@@ -23,6 +23,28 @@ pub struct Review {
     tree: Option<PathBuf>,
 }
 
+/// Desktop and CLI undo must both refresh the combined review diff and
+/// invalidate old verification. Merged/discarded checkouts stay closed.
+pub fn undo_task(store: &Path, key: &str) -> Result<asscode_mcp::changes::UndoReport> {
+    let queue = crate::queue::Queue::open(store, false)?;
+    let task = queue.list(true)?.into_iter().find(|t| t.key == key).context("unknown task")?;
+    ensure!(
+        !matches!(task.state.as_str(), "starting" | "running" | "queued"),
+        "wait for the job to stop before undoing its changes"
+    );
+    let attempts = asscode_mcp::changes::task_attempts(store, key);
+    let open = asscode_mcp::changes::undo_scope(&attempts);
+    ensure!(!open.is_empty(), "no open checkout or changes to undo");
+    let report = asscode_mcp::changes::undo_attempts(open)?;
+    for dir in open {
+        fs::write(dir.join("undo-after-review"), [])?;
+        if dir.join("branch.diff").exists() && !dir.join("continued").exists() {
+            Review::seal(dir)?;
+        }
+    }
+    Ok(report)
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("/usr/bin/git")
         .env_clear()
@@ -276,6 +298,62 @@ fn revision_reuses_only_the_undecided_checkout_and_reviews_the_combined_diff() -
     assert!(diff.contains("+before") && diff.contains("+after"));
     Review::load(&next)?.decide(&next, true)?;
     assert!(repo.join("before").is_file() && repo.join("after").is_file());
+    Ok(())
+}
+
+#[test]
+fn undo_after_a_discard_uses_only_the_new_checkout() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let root = store.as_path();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let mut queue = crate::queue::Queue::open(root, true)?;
+    let policy = root.join("policy");
+    fs::write(&policy, format!("version=1\nworkspace={repo:?}"))?;
+    queue.add(serde_json::from_value(serde_json::json!({
+        "key":"job","title":"Revise","priority":"normal",
+        "steps":[{"kind":"provider","provider":"claude","prompt":root.join("prompt"),"timeout_secs":60,
+            "policy":policy,"repository":repo}]
+    }))?)?;
+    for n in 1..=3 {
+        if n > 1 {
+            queue.change("job", "revise", "Another change")?;
+        }
+        queue.claim(false)?.context("expected a revision")?;
+        let dir = root.join(format!("attempts/{n}"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("task"), "job")?;
+        let scoped = Review::start(&dir, &policy, &repo)?;
+        let tree = Profile::load(&scoped)?.0.workspace;
+        let file = format!("version{n}");
+        assert!(!tree.join("version1").exists());
+        fs::write(tree.join(&file), "update")?;
+        let config = serde_json::json!({"store":root,"policy":scoped,"audit":dir.join("tools.jsonl"),"tools":[]});
+        fs::write(dir.join("mcp-job.json"), serde_json::to_vec(&config)?)?;
+        asscode_mcp::changes::record(&dir.join("undo"), Path::new(&file), None, b"update")?;
+        Review::seal(&dir)?;
+        assert!(undo_task(root, "job").is_err());
+        queue.finish("job", crate::queue::Outcome::Complete, None)?;
+        if n == 1 {
+            Review::load(&dir)?.decide(&dir, false)?;
+        }
+    }
+    let last = root.join("attempts/3");
+    let tree = Review::load(&last)?.tree(&last);
+    fs::write(tree.join("version2"), "owner edit")?;
+    assert!(undo_task(root, "job").is_err());
+    assert_eq!(fs::read(tree.join("version3"))?, b"update");
+    fs::write(tree.join("version2"), "update")?;
+    let report = undo_task(root, "job")?;
+    assert_eq!(report.removed, ["version3", "version2"]);
+    assert!(!root.join("attempts/1/undo/1.undone").exists());
+    assert!(last.join("undo-after-review").exists());
+    assert!(fs::read(last.join("branch.diff"))?.is_empty());
+    Review::load(&last)?.decide(&last, true)?;
+    assert!(!repo.join("version2").exists() && !repo.join("version3").exists());
     Ok(())
 }
 

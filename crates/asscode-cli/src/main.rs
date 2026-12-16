@@ -125,7 +125,7 @@ fn run() -> Result<()> {
             }
         }
         [action, store, task] if action == "undo" => {
-            json!(asscode_mcp::changes::undo_task(Path::new(store), text(task)?)?)
+            json!(asscode_core::isolation::undo_task(Path::new(store), text(task)?)?)
         }
         [action, server, pairs @ ..] if action == "_mcp-headers" => {
             // Claude's headersHelper (see asscode_providers::claude_mcp_config): print the owner's header values,
