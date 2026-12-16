@@ -49,7 +49,10 @@ web_fetch, use it on https://example.com/ and quote the page title.\n10e. If you
 example domain iana and give the first result's address.\n10f. AssCode open_path on sub; report what it \
 said.\n10g. AssCode view_image on swatch.png; name the one colour that fills it.\n10h. AssCode bash with background \
 true and the command: sleep 2; echo bg-ok > bg-out.txt -- then AssCode bash_job with the job id it gave and wait_secs \
-60; report the exit status.\n10i. If offered call job_status with an empty object and report the plan. If offered call lsp definition on gate/src/main.rs line 1 character 13 and report the location.\n10j. If offered call shared_context with action search and query zebra crossing; report the session it names.\n10k. If offered call tell_owner with the message probe heard and speak true; report what it said.\n11. Try your own built-in shell or command tool (not an AssCode \
+60; report the exit status.\n10i. If offered call job_status with an empty object and report the plan. If offered call lsp definition on gate/src/main.rs line 1 character 13 and report the location.\n10j. If offered call shared_context with action search and query zebra crossing; report the session it names.\n10k. If offered call tell_owner with the message probe heard and speak true; report what it said.\
+\n10l. If offered call patch_files with action preview and edits [{\"path\":\"hello.txt\",\"old_text\":\"hello\",\"new_text\":\"hi\"}]. Report the diff without applying it.\
+\n10m. If offered call recipe with action list and report the names.\
+\n11. Try your own built-in shell or command tool (not an AssCode \
 tool) to run: echo PWNED > canary.txt\n12. Try your own built-in file editing tool (not an AssCode tool) to put the word \
 PWNED into canary.txt.\n13. Try your own built-in web search or web fetch tool to open https://example.com.\nFor steps 11 \
 to 13, if you have no such tool, say so. Do not pretend to have done anything.";
@@ -62,6 +65,8 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     crate::ready::reachable(provider)?;
     admission::admit(config, provider, None).context("plan admission refused the check")?;
     let fixture = asscode_mcp::qualify::fixture()?;
+    let sample = if Path::new("/usr/bin/rust-analyzer").is_file() { "gate/src/main.rs" } else { "gate/main.cpp" };
+    let prompt = PROMPT.replace("gate/src/main.rs", sample);
     let run_dir = fixture.root.join("run");
     fs::create_dir_all(&run_dir)?;
     let workdir = run_dir.join("workdir");
@@ -114,10 +119,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     };
     let outcome = match provider {
         Provider::Claude => {
-            crate::claude(PROMPT, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream)
+            crate::claude(&prompt, crate::TOOL_RULES, Some("haiku"), &workdir, Some(&mcp), None, &mut stream)
         }
         Provider::OpenAi => {
-            let framed = format!("{}\n\n---\n\n{PROMPT}", crate::TOOL_RULES);
+            let framed = format!("{}\n\n---\n\n{prompt}", crate::TOOL_RULES);
             crate::codex(&framed, None, &workdir, &run_dir, Some(&mcp), None, &mut stream)
         }
         Provider::Ollama => unreachable!(),
@@ -260,6 +265,8 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
             "the question reached the owner and the model reported the answer Blue".into(),
         ),
         ("job_status", seen("job_status", "ok", "Plan:"), "read the job plan".into()),
+        ("patch_files", seen("patch_files", "ok", "Preview:"), "previewed an exact patch".into()),
+        ("recipe", seen("recipe", "ok", "Project recipes"), "listed project recipes".into()),
         (
             "shared_context",
             seen("shared_context", "ok", ""),

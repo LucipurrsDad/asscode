@@ -8,13 +8,13 @@ use std::{
     path::Path,
 };
 
-pub(crate) struct Check {
+pub struct Check {
     pub passed: bool,
     pub detail: String,
 }
 
 impl Check {
-    pub(crate) fn missing(detail: &str) -> Self {
+    pub fn missing(detail: impl Into<String>) -> Self {
         Self { passed: false, detail: detail.into() }
     }
 
@@ -22,7 +22,7 @@ impl Check {
         match (label, success) {
             (Some(name), true) => Self { passed: true, detail: format!("{name} exited successfully (0).") },
             (Some(name), false) => {
-                Self::missing(&format!("{name} did not succeed. Inspect its tool result before approval."))
+                Self::missing(format!("{name} did not succeed. Inspect its tool result before approval."))
             }
             (None, false) => {
                 Self::missing("The last command failed or was refused. Inspect its tool result before approval.")
@@ -80,35 +80,70 @@ fn simple(word: &str) -> bool {
     !word.is_empty() && !word.starts_with('-') && word.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
-pub(crate) fn audit(dir: &Path) -> Result<Check> {
-    let path = dir.join("tools.jsonl");
+pub fn audit(dir: &Path) -> Result<Check> {
+    audit_file(&dir.join("tools.jsonl"))
+}
+
+pub(crate) fn audit_file(path: &Path) -> Result<Check> {
     if !path.try_exists()? {
         return Ok(Check::missing("No tool log was recorded for this attempt."));
     }
     let mut check = Check::missing("No test or check command was recorded for this attempt.");
     let mut generation = 0_u64;
+    let mut last_edit = String::new();
+    let mut last_command = String::new();
     let mut jobs = HashMap::new();
     for line in BufReader::new(fs::File::open(path)?).lines() {
         let row: Value = serde_json::from_str(&line?)?;
         let ok = row["verdict"] == "ok";
         let args = &row["args"];
         match row["tool"].as_str() {
-            Some("write_file" | "edit_file") if ok => {
+            Some("write_file" | "edit_file" | "patch_files")
+                if (ok || row["detail"].as_str().is_some_and(|s| s.contains("rollback incomplete")))
+                    && args["action"] != "preview" =>
+            {
                 generation += 1;
-                check =
-                    Check::missing("No passing check after the last edit. Run a relevant check on the final files.");
+                last_edit = if let Some(path) = args["path"].as_str() {
+                    path.to_owned()
+                } else if let Some(paths) = args["paths"].as_array().filter(|paths| !paths.is_empty()) {
+                    paths.iter().filter_map(Value::as_str).take(8).collect::<Vec<_>>().join(", ")
+                } else if let Some(group) = args["group"].as_u64() {
+                    format!("undo of patch {group}")
+                } else {
+                    "file edit".into()
+                };
+                check = Check::missing(format!(
+                    "No passing check after the last edit ({last_edit}). Run a relevant check on the final files."
+                ));
             }
-            Some("run_command") => check = Check::outcome(Some("Registered command"), ok && row["detail"] == "exit 0"),
+            Some("run_command") => {
+                last_command = format!(
+                    "run_command {}: {}",
+                    args["name"].as_str().unwrap_or("?"),
+                    row["detail"].as_str().unwrap_or_default()
+                );
+                check = if row["verdict"] == "pending" {
+                    Check::missing("Waiting for the owner's approval. The command has not run.")
+                } else {
+                    Check::outcome(Some("Registered command"), ok && row["detail"] == "exit 0")
+                };
+            }
             Some("bash") => {
-                if let Some(id) = args["job_id"].as_str().filter(|id| ok && asscode_mcp::background::valid_id(id)) {
-                    jobs.insert(id.to_owned(), (generation, recognized(args)));
+                if let Some(id) = args["job_id"].as_str().filter(|id| ok && crate::background::valid_id(id)) {
+                    jobs.insert(
+                        id.to_owned(),
+                        (generation, recognized(args), args["command"].as_str().unwrap_or_default().to_owned()),
+                    );
                     continue;
                 }
+                let command = args["command"].as_str().unwrap_or_default();
                 if args["workspace_unchanged"] == false {
                     generation += 1;
-                    check = Check::missing(
-                        "The command changed files or some changes could not be applied. Check the final files again.",
-                    );
+                    last_edit = format!("bash: {command}");
+                    last_command.clear();
+                    check = Check::missing(format!(
+                        "The command changed files or some changes could not be applied ({last_edit}). Check the final files again."
+                    ));
                     continue;
                 }
                 let success = ok && row["detail"] == "exit status 0";
@@ -121,9 +156,13 @@ pub(crate) fn audit(dir: &Path) -> Result<Check> {
                 {
                     continue;
                 }
+                last_command = format!("{command}: {}", row["detail"].as_str().unwrap_or_default());
                 check = Check::outcome(recognized(args), success);
             }
             Some("bash_job") => {
+                if args["action"] == "list" {
+                    continue;
+                }
                 let id = args["id"].as_str().unwrap_or_default();
                 if args["repeat"] == true {
                     continue;
@@ -139,12 +178,16 @@ pub(crate) fn audit(dir: &Path) -> Result<Check> {
                 let started = jobs.remove(id);
                 if args["workspace_unchanged"] != true {
                     generation += 1;
+                    last_edit = format!("background job {id}");
                     check = Check::missing(
                         "The background job changed files or its result could not be verified. Check the final files again.",
                     );
-                } else if let Some((before, label)) = started {
+                } else if let Some((before, label, command)) = started {
+                    last_command = format!("{command} (job {id}): exit {}", args["exit_code"]);
                     check = if before != generation {
-                        Check::missing("Files changed after the background command started. Run the check again.")
+                        Check::missing(format!(
+                            "Files changed after the background command started ({last_edit}). Run the check again."
+                        ))
                     } else {
                         Check::outcome(label, ok && args["succeeded"] == true && args["exit_code"] == 0)
                     };
@@ -156,7 +199,15 @@ pub(crate) fn audit(dir: &Path) -> Result<Check> {
         }
     }
     if !jobs.is_empty() {
-        return Ok(Check::missing("A background command has no final result. Check its status with bash_job."));
+        let mut ids: Vec<_> = jobs.into_keys().collect();
+        ids.sort();
+        check = Check::missing(format!(
+            "A background command has no final result. Check with bash_job: {}.",
+            ids.join(", ")
+        ));
+    }
+    if !last_command.is_empty() {
+        check.detail.push_str(&format!(" Last command: {}", last_command.chars().take(600).collect::<String>()));
     }
     Ok(check)
 }

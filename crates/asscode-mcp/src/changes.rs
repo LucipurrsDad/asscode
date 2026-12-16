@@ -262,14 +262,22 @@ fn current_sha(path: &Path) -> Result<Option<String>> {
 /// Undo every change not yet undone, newest first. Checks all files first and changes nothing if any of them
 /// was modified after the model wrote it.
 pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
+    undo_matching(undo, workspace, |_| true)
+}
+
+/// Roll back only the checkpoints belonging to one patch, never adjacent tool calls.
+pub(crate) fn undo_matching(undo: &Path, workspace: &Path, select: impl Fn(u32) -> bool) -> Result<UndoReport> {
     let workspace = workspace.canonicalize()?;
-    let pending: Vec<Change> = changes(undo)?.into_iter().filter(|change| !change.undone).rev().collect();
+    let pending: Vec<_> = list(undo)?
+        .into_iter()
+        .filter(|c| select(c.seq) && !undo.join(format!("{}.undone", c.seq)).exists())
+        .rev()
+        .collect();
     ensure!(!pending.is_empty(), "there is nothing to undo");
     // Simulate newest-first: each file must hold what the latest pending checkpoint wrote, and after undoing that
     // one it holds its "before", which the next older checkpoint for the same file must have written.
     let mut expected: std::collections::HashMap<String, Option<String>> = Default::default();
-    for change in &pending {
-        let checkpoint = &change.checkpoint;
+    for checkpoint in &pending {
         // A file whose folder was deleted with it (bash `rm -r`) is simply absent; its folder is recreated below.
         let path = match target(&workspace, &checkpoint.path) {
             Ok(path) => Some(path),
@@ -291,8 +299,7 @@ pub fn undo_all(undo: &Path, workspace: &Path) -> Result<UndoReport> {
         expected.insert(checkpoint.path.clone(), checkpoint.existed.then(|| checkpoint.before_sha.clone()));
     }
     let mut report = UndoReport::default();
-    for change in &pending {
-        let checkpoint = &change.checkpoint;
+    for checkpoint in &pending {
         if checkpoint.deleted
             && let Some(parent) = Path::new(&checkpoint.path).parent()
         {

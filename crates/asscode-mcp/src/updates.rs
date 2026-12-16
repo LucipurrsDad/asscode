@@ -1,0 +1,172 @@
+//! Owner input travels over private attempt/turn files, never through the writable project.
+//! A note is claimed once, at a tool-result boundary, or carried into the next prompt.
+use super::*;
+
+pub fn steer(dir: &Path, message: &str) -> Result<()> {
+    let message = message.trim();
+    ensure!(
+        !message.is_empty() && message.chars().count() <= 2000 && !message.contains('\0'),
+        "give a correction of 1–2,000 characters"
+    );
+    let _lock = input_lock(dir)?;
+    ensure!(!dir.join("input-closed").exists(), "the job just stopped taking corrections; review its result");
+    let inbox = dir.join("steering");
+    fs::create_dir_all(&inbox)?;
+    let mut note = tempfile::NamedTempFile::new_in(&inbox)?;
+    note.write_all(message.as_bytes())?;
+    note.as_file().sync_all()?;
+    let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    note.persist_noclobber(inbox.join(format!("{id}.pending")))?;
+    Ok(())
+}
+
+// Serialize the final check for undelivered notes with the desktop's submit.
+fn input_lock(dir: &Path) -> Result<File> {
+    let guard = File::open(dir)?;
+    guard.lock()?;
+    Ok(guard)
+}
+
+pub fn close_job(dir: &Path) -> Result<()> {
+    let _lock = input_lock(dir)?;
+    File::create_new(dir.join("input-closed"))?;
+    Ok(())
+}
+
+fn notes(dir: &Path, all: bool) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(dir.join("steering"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "pending" || all && ext == "sent"))
+        .collect();
+    files.sort();
+    files
+}
+
+pub fn pending(dir: &Path) -> Vec<PathBuf> {
+    notes(dir, false)
+}
+
+pub fn history(dir: &Path) -> Vec<String> {
+    notes(dir, true).into_iter().filter_map(|p| fs::read_to_string(p).ok()).collect()
+}
+
+pub fn sent(dir: &Path) -> Vec<String> {
+    notes(dir, true)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "sent"))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect()
+}
+
+pub fn acknowledge(files: &[PathBuf]) {
+    for path in files {
+        let _ = fs::rename(path, path.with_extension("sent"));
+    }
+}
+
+pub fn status(dir: &Path) -> Option<&'static str> {
+    let notes = notes(dir, true);
+    if notes.iter().any(|p| p.extension().is_some_and(|ext| ext == "pending")) {
+        Some("Correction pending: next tool result or next turn.")
+    } else {
+        (!notes.is_empty()).then_some("Correction sent to the agent.")
+    }
+}
+
+/// Namespace detached jobs by chat or task and the active policy. A change of
+/// project or isolated checkout must not pull another overlay into this attempt.
+pub(crate) fn scope(store: &Path, dir: &Path, fingerprint: &str) -> String {
+    let key = if dir.parent().is_some_and(|p| p == store.join("attempts")) {
+        fs::read_to_string(dir.join("task")).ok().map(|key| format!("task:{key}"))
+    } else {
+        dir.strip_prefix(store.join("chats"))
+            .ok()
+            .and_then(|p| p.components().next())
+            .map(|c| format!("chat:{}", c.as_os_str().to_string_lossy()))
+    };
+    changes::sha(format!("{}\n{fingerprint}", key.unwrap_or_else(|| format!("run:{}", dir.display()))).as_bytes())
+}
+
+impl AssCodeTools {
+    pub(super) fn run_dir(&self) -> &Path {
+        self.state.undo.parent().expect("audit has a parent")
+    }
+
+    pub(super) fn job_index(&self) -> PathBuf {
+        self.state.store.join("job-index").join(&self.state.scope)
+    }
+
+    /// Discovery never collects results. Only bash_job status may apply changes.
+    pub(super) fn jobs(&self, notify: bool) -> Vec<String> {
+        let mut files: Vec<_> = fs::read_dir(self.job_index())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|id| background::valid_id(id))
+            .collect();
+        files.sort_by_key(|s| std::cmp::Reverse((s.len(), s.clone())));
+        let mut lines = Vec::new();
+        let mut history = Vec::new();
+        for id in files {
+            let root = background::jobs_dir(&self.state.store).join(&id);
+            if !root.is_dir() || notify && root.join("notified").exists() {
+                continue;
+            }
+            let done =
+                fs::read(root.join("done.json")).ok().and_then(|b| serde_json::from_slice::<background::Done>(&b).ok());
+            let collected = root.join("applied.txt").exists();
+            let state = if let Some(result) = done {
+                let outcome = if result.timed_out {
+                    "timed out".into()
+                } else if !result.error.is_empty() {
+                    "could not run".into()
+                } else if let Some(code) = result.code {
+                    format!("exit {code}")
+                } else {
+                    "stopped".into()
+                };
+                if notify && (File::create_new(root.join("notified")).is_err() || collected) {
+                    continue;
+                }
+                format!("finished: {outcome}, {}", if collected { "collected" } else { "collect with bash_job" })
+            } else if notify {
+                continue;
+            } else if background::runner(&root).is_some() {
+                "running".into()
+            } else {
+                "interrupted, no result".into()
+            };
+            let label = fs::read_to_string(self.job_index().join(&id)).unwrap_or_default();
+            let entry = format!("{id}: {state} — {label}");
+            if collected {
+                history.push(entry);
+            } else {
+                lines.push(entry);
+            }
+            if notify && lines.len() == 5 {
+                break;
+            }
+        }
+        lines.extend(history);
+        lines
+    }
+
+    pub(super) fn notices(&self) -> Vec<String> {
+        let mut result = Vec::new();
+        for path in pending(self.run_dir()) {
+            if let Ok(text) = fs::read_to_string(&path)
+                && fs::rename(&path, path.with_extension("sent")).is_ok()
+            {
+                result.push(format!("Owner correction (applies now): {text}"));
+            }
+        }
+        for job in self.jobs(true) {
+            result.push(format!("Background job {job}"));
+        }
+        result
+    }
+}

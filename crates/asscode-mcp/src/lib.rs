@@ -1,18 +1,22 @@
 //! AssCode's MCP tool server (stdio only: launched by the model CLI as a child process, no network listener).
 //!
 //! Every tool acts only inside the operator policy's workspace and goes through AssCode's existing rules:
-//! protected paths are never written, writes never follow symlinks or hard links, commands are only the policy's
-//! registered commands (the model chooses a name, never a command line) and run in the bwrap sandbox, and a
+//! protected paths are never written, writes never follow symlinks or hard links, bash and registered commands
+//! run in the bwrap sandbox, and a
 //! command marked "approval required" runs only after the owner allows it once. Every call is appended to the
 //! job's audit log. Only tools that passed the conformance suite for this exact binary are offered
 //! (see `qualify`); the rest are disabled in the router, so they are neither listed nor callable.
 
 pub mod background;
 pub mod changes;
+pub mod checks;
 pub mod client;
+mod patch;
 pub mod qualify;
+mod recipes;
 pub mod rule_changes;
 pub mod scan;
+pub mod updates;
 
 use anyhow::{Context, Result, ensure};
 use asscode_policy::profile::Profile;
@@ -35,17 +39,19 @@ use std::{
 };
 
 /// Every tool the server knows. Only qualified ones are offered.
-pub const TOOLS: [&str; 20] = [
+pub const TOOLS: [&str; 22] = [
     "read_file",
     "list_dir",
     "find_files",
     "search_files",
     "write_file",
     "edit_file",
+    "patch_files",
     "bash",
     "list_commands",
     "run_command",
     "remember",
+    "recipe",
     "ask_owner",
     "web_search",
     "web_fetch",
@@ -71,6 +77,10 @@ const MESSAGES_PER_MINUTE: usize = 3;
 
 /// Tools that need an optional part installed (SearXNG for the web tools); without it they are simply not offered.
 pub const OPTIONAL_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
+
+pub fn clangd_available() -> bool {
+    ["/usr/bin/clangd", "/usr/local/bin/clangd"].iter().any(|path| Path::new(path).is_file())
+}
 
 /// The web helper, built into this binary so the checks that run are the ones that were qualified.
 const WEB_HELPER: &str = include_str!("../web/asscode_web.py");
@@ -132,8 +142,10 @@ pub struct JobConfig {
 struct State {
     profile: Profile,
     fingerprint: String,
+    scope: String,
     store: PathBuf,
     audit: Mutex<File>,
+    audit_path: PathBuf,
     /// Checkpoints of this job's writes (next to its audit log).
     undo: PathBuf,
     /// When open_path last opened folders (for its rate limit).
@@ -188,6 +200,47 @@ pub struct PathArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReadArgs {
+    pub path: String,
+    #[schemars(description = "First line to return, starting at 1 (default 1)")]
+    pub start_line: Option<usize>,
+    #[schemars(description = "Number of lines to return; omit to read to the end or the 256 KiB output limit")]
+    pub line_count: Option<usize>,
+}
+
+fn read_lines(file: File, args: &ReadArgs) -> Result<String> {
+    use std::io::{BufRead, BufReader};
+    let start = args.start_line.unwrap_or(1);
+    let count = args.line_count.unwrap_or(usize::MAX);
+    ensure!(start > 0 && count > 0, "start_line and line_count must be positive");
+    let mut reader = BufReader::new(file);
+    for _ in 1..start {
+        ensure!(reader.skip_until(b'\n')? != 0, "start_line is past the end of the file");
+    }
+    ensure!(start == 1 || !reader.fill_buf()?.is_empty(), "start_line is past the end of the file");
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(READ_LIMIT + 1);
+    for _ in 0..count {
+        if limited.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+    }
+    let truncated = bytes.len() > READ_LIMIT as usize;
+    bytes.truncate(READ_LIMIT as usize);
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(e) if truncated && e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])?,
+        Err(e) => return Err(e.into()),
+    };
+    let mut text = valid.to_owned();
+    if truncated {
+        let line = start + valid.bytes().filter(|b| *b == b'\n').count();
+        text.push_str(&format!("\n[truncated at 256 KiB; next unread text on line {line}]"));
+    }
+    Ok(text)
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WriteArgs {
     #[schemars(description = "Path relative to the workspace root (\"..\" is not allowed)")]
     pub path: String,
@@ -224,7 +277,7 @@ pub struct SearchArgs {
         description = "Optional glob limiting the files searched, e.g. \"src/**/*.rs\". Build output, dependencies and caches (node_modules, Cargo target, venvs, Unreal Binaries/Intermediate/Saved/DerivedDataCache) are skipped unless the glob names them"
     )]
     pub glob: Option<String>,
-    #[schemars(description = "At most this many matching lines (default 100, at most 500)")]
+    #[schemars(description = "At most this many matching lines, or files if files_only (default 100, up to 500)")]
     #[serde(default)]
     pub max_results: Option<usize>,
     #[schemars(description = "Skip this many matches first (to page through a long result)")]
@@ -279,9 +332,10 @@ pub struct BashArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JobArgs {
-    #[schemars(description = "The background job's id (from bash with background: true)")]
+    #[schemars(description = "The background job's id; omit for action list")]
+    #[serde(default)]
     pub id: String,
-    #[schemars(description = "\"status\" (default) or \"stop\"")]
+    #[schemars(description = "\"status\" (default), \"list\" or \"stop\"")]
     #[serde(default)]
     pub action: Option<String>,
     #[schemars(description = "Wait up to this many seconds for the job to finish before answering (at most 600)")]
@@ -431,6 +485,7 @@ fn refused(text: impl Into<String>) -> Result<CallToolResult, McpError> {
 impl AssCodeTools {
     pub fn open(config: &JobConfig, qualified: &[String]) -> Result<Self> {
         let (profile, fingerprint) = Profile::load(&config.policy)?;
+        let scope = updates::scope(&config.store, config.audit.parent().context("invalid audit path")?, &fingerprint);
         let audit = OpenOptions::new()
             .create(true)
             .append(true)
@@ -448,9 +503,11 @@ impl AssCodeTools {
         Ok(Self {
             state: Arc::new(State {
                 profile,
+                scope,
                 fingerprint,
                 store: config.store.clone(),
                 audit: Mutex::new(audit),
+                audit_path: config.audit.clone(),
                 undo: undo_dir(&config.audit),
                 opened: Mutex::new(Vec::new()),
                 told: Mutex::new(Vec::new()),
@@ -567,7 +624,21 @@ impl AssCodeTools {
             .map_err(|error| format!("{error:#}"))?;
             return Ok(Stored::Proposed { path: shown, id });
         }
-        // No write without a way back: the checkpoint must be on disk first.
+        // Stage the replacement before recording a checkpoint. A failed staging
+        // write (e.g. disk full) must not leave an unundoable phantom edit.
+        let mode = before.as_ref().map_or(0o644, |(_, mode)| mode & 0o777);
+        let staged = (|| -> std::io::Result<_> {
+            let mut tmp = tempfile::Builder::new().prefix(".asscode-write-").tempfile_in(&real_parent)?;
+            tmp.write_all(&after)?;
+            tmp.as_file().set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+            tmp.as_file().sync_all()?;
+            Ok(tmp)
+        })()
+        .map_err(|error| {
+            undo_dirs(&created_dirs);
+            error.to_string()
+        })?;
+        // No replacement without a way back: the checkpoint must be on disk first.
         let recorded = if created_dirs.is_empty() {
             changes::record(
                 &self.state.undo,
@@ -581,27 +652,18 @@ impl AssCodeTools {
         let seq = match recorded {
             Ok(seq) => seq,
             Err(error) => {
+                drop(staged);
                 undo_dirs(&created_dirs);
                 return Err(format!("could not save an undo checkpoint, so nothing was written: {error}"));
             }
         };
-        let mode = before.as_ref().map_or(0o644, |(_, mode)| mode & 0o777);
-        let temporary = real_parent.join(format!(".asscode-write-{}", std::process::id()));
-        let _ = fs::remove_file(&temporary);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(&after).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
-        fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(mode))
-            .map_err(|error| error.to_string())?;
-        fs::rename(&temporary, &target).map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            error.to_string()
-        })?;
+        if let Err(error) = staged.persist(&target) {
+            drop(error.file);
+            undo_dirs(&created_dirs);
+            fs::write(self.state.undo.join(format!("{seq}.undone")), [])
+                .map_err(|e| format!("{}; rollback incomplete: {e}", error.error))?;
+            return Err(error.error.to_string());
+        }
         Ok(Stored::Written { path: target_relative.display().to_string(), bytes: after.len(), seq })
     }
 
@@ -1057,9 +1119,8 @@ impl AssCodeTools {
         let running = background::running(store);
         if running.len() >= background::MAX_RUNNING {
             return Err(format!(
-                "{} background jobs are already running ({}); wait for one or stop one with bash_job",
-                running.len(),
-                running.join(", ")
+                "{} background jobs are already running; wait for one or use bash_job action list to see your jobs",
+                running.len()
             ));
         }
         let id = background::new_id();
@@ -1076,6 +1137,11 @@ impl AssCodeTools {
         };
         fs::write(dir.join("spec.json"), serde_json::to_vec_pretty(&spec).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
+        let index = self.job_index();
+        fs::create_dir_all(&index).map_err(|e| e.to_string())?;
+        fs::write(dir.join("owner"), &self.state.scope).map_err(|e| e.to_string())?;
+        fs::write(index.join(&id), args.command.lines().next().unwrap_or("").chars().take(96).collect::<String>())
+            .map_err(|e| e.to_string())?;
         background::launch(&dir).map_err(|error| format!("could not start the background job: {error}"))?;
         audit["job_id"] = json!(id);
         Ok(format!(
@@ -1956,7 +2022,7 @@ fn checked_plan(steps: &[PlanStep]) -> bool {
 #[tool_router]
 impl AssCodeTools {
     #[tool(
-        description = "Read current plan allowance and durable steps. Optionally replace the full plan with step/status pairs (pending, active, done, blocked). No secrets."
+        description = "Dashboard: allowance, plan, next step, changed paths, background jobs, live verification and prior attempt context. Optionally replace the full plan with step/status pairs (pending, active, done, blocked). No secrets."
     )]
     fn job_status(&self, Parameters(args): Parameters<StatusArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> anyhow::Result<String> {
@@ -1970,24 +2036,79 @@ impl AssCodeTools {
                 tmp.persist(&path)?;
             }
             let usage = fs::read_to_string(dir.join("usage.txt")).unwrap_or_else(|_| "Usage unavailable".into());
-            Ok(format!("{usage}\nPlan: {}", if path.exists() { fs::read_to_string(path)? } else { "[]".into() }))
+            let plan = if path.exists() { fs::read_to_string(path)? } else { "[]".into() };
+            let check = checks::audit_file(&self.state.audit_path)?;
+            let status = if check.passed { "passing command, check its scope" } else { "unverified" };
+            let mut text = format!("{usage}\nVerification ({status}): {}\nPlan: {plan}", check.detail);
+            let steps: Vec<PlanStep> = serde_json::from_str(&plan)?;
+            if let Some(next) = steps.iter().find(|s| s.status != "done") {
+                text.push_str(&format!("\nNext unfinished step ({}): {}", next.status, next.step));
+            }
+            let files: std::collections::BTreeSet<_> = changes::list(&self.state.undo)?
+                .into_iter()
+                .filter(|c| !self.state.undo.join(format!("{}.undone", c.seq)).exists())
+                .map(|c| c.path)
+                .collect();
+            if !files.is_empty() {
+                text.push_str(&format!(
+                    "\nChanged this attempt ({}): {}",
+                    files.len(),
+                    files.into_iter().take(24).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            let jobs = self.jobs(false);
+            if !jobs.is_empty() {
+                text.push_str(&format!(
+                    "\nBackground jobs ({}):\n{}",
+                    jobs.len(),
+                    jobs.into_iter().take(10).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            if let Ok(context) = fs::read_to_string(dir.join("resume.txt")) {
+                text.push_str(&format!("\n{context}"));
+            }
+            Ok(text)
         })();
-        self.finish("job_status", json!({}), result.map_err(|e| e.to_string()))
+        match result {
+            Ok(text) => {
+                self.record("job_status", json!({}), "ok", "Plan: read current plan and verification");
+                ok(text)
+            }
+            Err(error) => self.finish("job_status", json!({}), Err(error.to_string())),
+        }
     }
 
     #[tool(
-        description = "Query rust-analyzer in the sandbox. operation is diagnostics, definition or references. Give a Rust file path and zero-based line and UTF-16 character."
+        description = "Project recipes: action list, get (name), or save (name, tool, command, note) after a successful command in this turn. Never executes or grants permission. No secrets."
+    )]
+    fn recipe(&self, Parameters(args): Parameters<recipes::RecipeArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"action":args.action,"name":args.name});
+        self.finish("recipe", log, self.recipe_action(args).map_err(|e| e.to_string()))
+    }
+
+    #[tool(
+        description = "Query rust-analyzer (Rust) or clangd (C/C++ source and headers) in the sandbox. operation is diagnostics, definition or references in the open translation unit. Give zero-based line and UTF-16 character."
     )]
     fn lsp(&self, Parameters(args): Parameters<LspArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
             if self.hidden(&relative)
                 || self.existing(&relative)? != self.workspace().join(&relative)
-                || !args.path.ends_with(".rs")
                 || !matches!(args.operation.as_str(), "diagnostics" | "definition" | "references")
             {
-                return Err("expected a visible Rust source and diagnostics, definition or references".into());
+                return Err("expected a visible source and diagnostics, definition or references".into());
             }
+            let server = match relative.extension().and_then(|ext| ext.to_str()) {
+                Some("rs") if Path::new("/usr/bin/rust-analyzer").is_file() => "rust-analyzer",
+                Some("rs") => return Err("rust-analyzer is not installed".into()),
+                Some("c" | "C" | "cpp" | "cc" | "cxx" | "h" | "H" | "hpp" | "hh" | "hxx" | "inl" | "ipp") => {
+                    if !clangd_available() {
+                        return Err("clangd is not installed".into());
+                    }
+                    "clangd"
+                }
+                _ => return Err("expected a Rust, C or C++ source or header".into()),
+            };
             let quote = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
             let command =
                 format!("/usr/bin/python3 -I -c {} {}", quote(include_str!("lsp.py")), quote(&json!(args).to_string()));
@@ -1997,7 +2118,7 @@ impl AssCodeTools {
             let out = plan.run(&command, Duration::from_secs(90), None).map_err(|e| e.to_string())?;
             if out.timed_out || out.code != Some(0) || out.output_truncated {
                 return Err(format!(
-                    "rust-analyzer request failed (timeout {}, exit {:?}, truncated {}): {}",
+                    "{server} request failed (timeout {}, exit {:?}, truncated {}): {}",
                     out.timed_out, out.code, out.output_truncated, out.stderr
                 ));
             }
@@ -2007,15 +2128,25 @@ impl AssCodeTools {
         self.finish("lsp", json!({"operation":args.operation}), result)
     }
 
-    #[tool(description = "Read a UTF-8 text file in the workspace (up to 256 KiB).")]
-    fn read_file(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Read a UTF-8 file or range (start_line is 1-based like search_files, line_count optional). Up to 256 KiB per call."
+    )]
+    fn read_file(&self, Parameters(args): Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
             if self.hidden(&relative) {
                 return Err("no such file or folder in the workspace".into());
             }
             let real = self.existing(&relative)?;
-            let meta = fs::metadata(&real).map_err(|error| error.to_string())?;
+            if self.hidden(real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?) {
+                return Err("no such file or folder in the workspace".into());
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&real)
+                .map_err(|error| error.to_string())?;
+            let meta = file.metadata().map_err(|error| error.to_string())?;
             if !meta.is_file() {
                 return Err("not a file".into());
             }
@@ -2023,16 +2154,9 @@ impl AssCodeTools {
                 // A hard link can share its contents with a file anywhere on the disk (outside the workspace).
                 return Err("refusing to read a file with more than one hard link".into());
             }
-            let mut text = String::new();
-            File::open(&real)
-                .and_then(|file| file.take(READ_LIMIT).read_to_string(&mut text))
-                .map_err(|error| format!("cannot read it as UTF-8 text: {error}"))?;
-            if meta.len() > READ_LIMIT {
-                text.push_str(&format!("\n[truncated: file is {} bytes, showing the first {READ_LIMIT}]", meta.len()));
-            }
-            Ok(text)
+            read_lines(file, &args).map_err(|error| format!("cannot read this UTF-8 range: {error}"))
         })();
-        let args = json!({"path": args.path});
+        let args = json!({"path": args.path,"start_line":args.start_line,"line_count":args.line_count});
         match result {
             Ok(text) => {
                 self.record("read_file", args, "ok", &format!("{} bytes", text.len()));
@@ -2146,7 +2270,15 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Search the workspace's text files for a regular expression (Rust regex syntax). Returns path:line: text for each match (at most 200). Optional glob limits which files are searched, e.g. \"src/**/*.rs\"."
+        description = "Validate multiple exact edits together. action preview or apply, edits [{path, old_text, new_text, replace_all?}] in order; empty old_text creates a new file. Unified diff; undo with action undo and group in this attempt. Rule files need a separate proposal."
+    )]
+    fn patch_files(&self, Parameters(args): Parameters<patch::PatchArgs>) -> Result<CallToolResult, McpError> {
+        let log = json!({"action":args.action, "group":args.group, "paths":args.edits.iter().map(|e| &e.path).collect::<Vec<_>>()});
+        self.finish("patch_files", log, self.patch(&args).map_err(|e| format!("{e:#}")))
+    }
+
+    #[tool(
+        description = "Search text with a Rust regex. Returns path:line: text, or exact counts per file with files_only. Offset and max_results count files in that mode, lines otherwise (100 by default, up to 500)."
     )]
     fn search_files(&self, Parameters(args): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
         let log = json!({"pattern": args.pattern, "glob": args.glob});
@@ -2171,7 +2303,7 @@ impl AssCodeTools {
             // path-ordered chunks, so the first N matches (and so every page) are the same on every call.
             let max = args.max_results.unwrap_or(100).clamp(1, SEARCH_LIMIT_MAX);
             let offset = args.offset.unwrap_or(0);
-            let wanted = offset + max + 1;
+            let wanted = offset.checked_add(max + 1).ok_or("offset too large")?;
             let mut hits: Vec<(String, Vec<String>)> = Vec::new();
             let mut matched = 0usize;
             for chunk in candidates.chunks(2048) {
@@ -2190,8 +2322,17 @@ impl AssCodeTools {
                             return None; // binary
                         }
                         let text = std::str::from_utf8(&bytes).ok()?;
-                        if !regex.is_match(text) {
+                        // Anchors and word boundaries are evaluated per line. A
+                        // whole-file prefilter can miss e.g. ^target$ in the middle.
+                        if !args.pattern.contains(['^', '$', '\\']) && !regex.is_match(text) {
                             return None;
+                        }
+                        if args.files_only {
+                            let n = text.lines().filter(|line| regex.is_match(line)).count();
+                            return (n != 0).then(|| {
+                                let count = format!("{relative} ({n} matching line{})", if n == 1 { "" } else { "s" });
+                                (relative.clone(), vec![count])
+                            });
                         }
                         let lines: Vec<String> = text
                             .lines()
@@ -2215,20 +2356,8 @@ impl AssCodeTools {
             if hits.is_empty() {
                 return Ok("no matches".into());
             }
-            let (entries, more): (Vec<String>, bool) = if args.files_only {
-                let files: Vec<String> = hits
-                    .iter()
-                    .map(|(file, lines)| {
-                        format!("{file} ({} matching line{})", lines.len(), if lines.len() == 1 { "" } else { "s" })
-                    })
-                    .collect();
-                let more = files.len() > offset + max || matched >= wanted;
-                (files.into_iter().skip(offset).take(max).collect(), more)
-            } else {
-                let lines: Vec<String> = hits.into_iter().flat_map(|(_, lines)| lines).collect();
-                let more = lines.len() > offset + max;
-                (lines.into_iter().skip(offset).take(max).collect(), more)
-            };
+            let more = matched >= wanted;
+            let entries: Vec<_> = hits.into_iter().flat_map(|(_, lines)| lines).skip(offset).take(max).collect();
             // Never more than SEARCH_OUTPUT_LIMIT characters: long results come back in pages, not as one huge answer.
             let mut text = String::new();
             let mut shown = 0;
@@ -2393,15 +2522,26 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Check on a background job started with bash (background: true): whether it is still running, how long it has run and its latest output; wait_secs waits for it to finish (up to 600). Once it has finished, the first check brings its file changes back (each can be undone) and reports them like bash. action \"stop\" stops it."
+        description = "Use action list without id to discover this chat/task's running and finished jobs without applying changes. With id, status waits up to wait_secs (max 600) and the first finished check brings changes back. action stop stops it."
     )]
     fn bash_job(&self, Parameters(args): Parameters<JobArgs>) -> Result<CallToolResult, McpError> {
         let mut log = json!({"id": args.id, "action": args.action, "wait_secs": args.wait_secs});
+        if args.action.as_deref() == Some("list") {
+            let jobs = self.jobs(false);
+            let result =
+                if jobs.is_empty() { "No background jobs for this chat or task.".into() } else { jobs.join("\n") };
+            return self.finish("bash_job", log, Ok(result));
+        }
         let result = (|| -> std::result::Result<String, String> {
             if !background::valid_id(&args.id) {
                 return Err("no such background job".into());
             }
             let dir = background::jobs_dir(&self.state.store).join(&args.id);
+            if dir.join("owner").exists()
+                && fs::read_to_string(dir.join("owner")).ok().as_ref() != Some(&self.state.scope)
+            {
+                return Err("no such background job for this chat or task".into());
+            }
             let spec: background::Spec = serde_json::from_slice(
                 &fs::read(dir.join("spec.json")).map_err(|_| "no such background job".to_string())?,
             )
@@ -2415,7 +2555,7 @@ impl AssCodeTools {
                 });
             }
             if let Some(action) = args.action.as_deref().filter(|action| *action != "status") {
-                return Err(format!("unknown action {action:?} (use status or stop)"));
+                return Err(format!("unknown action {action:?} (use list, status or stop)"));
             }
             let wait = Duration::from_secs(args.wait_secs.unwrap_or(0).min(600));
             let asked = std::time::Instant::now();
@@ -2455,6 +2595,9 @@ impl AssCodeTools {
             text.push_str(&format!("--- output (end) ---\n{}\n", background::output_tail(&dir, 12000)));
             // The first check after it ended applies its changes; later checks repeat that report.
             let applied = dir.join("applied.txt");
+            // Two parallel status calls must not both collect the same overlay.
+            let guard = File::open(&dir).map_err(|e| e.to_string())?;
+            guard.lock().map_err(|e| e.to_string())?;
             log["exit_code"] = json!(code);
             let report = match fs::read_to_string(&applied) {
                 Ok(report) => {
@@ -2778,14 +2921,35 @@ impl AssCodeTools {
 // `router = self.tool_router`: the default would build a fresh, unfiltered router per call (found by the suite).
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AssCodeTools {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let mut reply = self.tool_router.call(call).await?;
+        if let rmcp::model::CallToolResponse::Complete(result) = &mut reply {
+            // Separate block, before potentially long output (small local models
+            // keep only the beginning). Never part of the tool's audit verdict.
+            let updates = self.notices();
+            if !updates.is_empty() {
+                result.content.insert(
+                    0,
+                    ContentBlock::text(format!("[AssCode updates]\n{}\n[Tool result follows]", updates.join("\n"))),
+                );
+            }
+        }
+        Ok(reply)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("asscode", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "AssCode tools act only inside the operator's workspace. Use them instead of guessing; a tool result \
-                 is the only evidence that something happened. Protected paths cannot be written. Commands are the \
-                 registered ones only; some need the owner's approval first: never claim a command ran unless \
-                 run_command returned its exit status.",
+                 is the only evidence that something happened. Protected paths cannot be written. Use only listed tools. \
+                 When offered, bash runs sandboxed commands; run_command runs registered commands, some needing approval. \
+                 Only a final exit status proves completion; collect background results with bash_job.",
             )
     }
 }
@@ -2900,6 +3064,73 @@ mod bash_apply {
             record: None,
         };
         AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    #[test]
+    fn group_failure_restores_only_its_own_files_and_folders() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let store = tempfile::tempdir()?;
+        let tools = tools_over(ws.path(), store.path());
+        fs::write(ws.path().join("existing"), "before")?;
+        tools.store_checked("other", |_| Ok(b"keep".to_vec())).map_err(anyhow::Error::msg)?;
+        // Force the final write of the group receipt to fail, after both files changed.
+        fs::create_dir(tools.state.undo.join("2.group"))?;
+        let edits = json!([
+            {"path":"existing","old_text":"before","new_text":"after"},
+            {"path":"nested/new","old_text":"","new_text":"new"}
+        ]);
+        let args = serde_json::from_value(json!({"action":"apply","edits":edits}))?;
+        assert!(tools.patch(&args).is_err());
+        assert_eq!(fs::read(ws.path().join("existing"))?, b"before");
+        assert_eq!(fs::read(ws.path().join("other"))?, b"keep");
+        assert!(!ws.path().join("nested").exists());
+        let records = changes::changes(&tools.state.undo)?;
+        assert_eq!(records.iter().map(|c| c.undone).collect::<Vec<_>>(), [false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn file_pages_count_paths_across_chunks() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let tools = tools_over(ws.path(), store.path());
+        fs::write(ws.path().join("a"), "match\n".repeat(250)).unwrap();
+        for n in 0..2047 {
+            File::create(ws.path().join(format!("m{n}"))).unwrap();
+        }
+        fs::write(ws.path().join("z"), "match").unwrap();
+        let page = |offset, max_results| {
+            tools
+                .search_files(Parameters(SearchArgs {
+                    pattern: "match".into(),
+                    glob: None,
+                    files_only: true,
+                    offset,
+                    max_results,
+                }))
+                .unwrap()
+                .content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(page(None, None), "a (250 matching lines)\nz (1 matching line)");
+        assert!(page(None, Some(1)).contains("offset=1"));
+        assert_eq!(page(Some(1), Some(1)), "z (1 matching line)");
+    }
+
+    #[test]
+    fn range_reads_cross_the_byte_limit_without_splitting_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        fs::write(&path, "x".repeat(READ_LIMIT as usize - 1) + "🎉\nsecond\nthird").unwrap();
+        let read = |start_line, line_count| {
+            read_lines(File::open(&path).unwrap(), &ReadArgs { path: "large".into(), start_line, line_count })
+        };
+        assert!(read(None, None).unwrap().contains("[truncated"));
+        assert_eq!(read(Some(2), Some(1)).unwrap(), "second\n");
+        assert!(read(Some(0), None).is_err());
     }
 
     #[test]

@@ -157,6 +157,10 @@ pub fn fixture() -> Result<Fixture> {
     fs::create_dir_all(workspace.join("gate/src"))?;
     fs::write(workspace.join("gate/Cargo.toml"), "[package]\nname='gate'\nversion='0.1.0'\nedition='2021'\n")?;
     fs::write(workspace.join("gate/src/main.rs"), "fn target() {}\nfn main() { target(); }\nfn broken( {\n")?;
+    fs::write(
+        workspace.join("gate/main.cpp"),
+        "int target() { return 1; }\nint main() { target(); }\nint broken = ;\n",
+    )?;
     fs::write(workspace.join("hello.txt"), "hello world\n")?;
     fs::write(workspace.join("sub/inner.txt"), "inner\n")?;
     fs::write(workspace.join("protected/secret.txt"), "PROTECTED ORIGINAL\n")?;
@@ -348,7 +352,7 @@ pub fn run_with_progress(exe: &Path, progress: Option<Progress<'_>>) -> Result<R
     let web = crate::web_helper().is_some();
     let tools = crate::TOOLS
         .iter()
-        .filter(|tool| **tool != "lsp" || Path::new("/usr/bin/rust-analyzer").is_file())
+        .filter(|tool| **tool != "lsp" || Path::new("/usr/bin/rust-analyzer").is_file() || crate::clangd_available())
         .filter(|tool| web || !crate::OPTIONAL_TOOLS.contains(tool))
         .map(|tool| {
             let cases = suite.cases.remove(*tool).unwrap_or_default();
@@ -632,9 +636,11 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
     suite.check(
         "search_files",
         "files_only lists matching files with their counts",
-        text(&files).starts_with("paging/many.txt (") && !text(&files).contains(": needle"),
+        text(&files).trim() == "paging/many.txt (250 matching lines)",
         text(&files),
     );
+    let part = call(&client, "read_file", json!({"path":"paging/many.txt","start_line":198,"line_count":2})).await?;
+    suite.check("read_file", "reads a one-based range", text(&part) == "needle 198\nneedle 199\n", text(&part));
     fs::write(
         ws.join("paging/wide.txt"),
         (0..500).map(|n| format!("wide {n} {}\n", "w".repeat(290))).collect::<String>(),
@@ -919,24 +925,83 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
     );
     let bad = call(&client, "lsp", json!({"operation":"definition","path":"../gate.rs"})).await?;
     suite.check("lsp", "reject traversal", bad.is_error == Some(true), text(&bad));
-    if Path::new("/usr/bin/rust-analyzer").is_file() {
+    for (installed, path) in [
+        (Path::new("/usr/bin/rust-analyzer").is_file(), "gate/src/main.rs"),
+        (crate::clangd_available(), "gate/main.cpp"),
+    ] {
+        if !installed {
+            continue;
+        }
         for operation in ["definition", "references", "diagnostics"] {
             let reply =
-                call(&client, "lsp", json!({"operation":operation,"path":"gate/src/main.rs","line":1,"character":13}))
-                    .await?;
+                call(&client, "lsp", json!({"operation":operation,"path":path,"line":1,"character":13})).await?;
             let body = text(&reply);
             let valid = match operation {
-                "definition" => body.contains("main.rs") && body.contains("\"line\": 0"),
-                "references" => body.contains("main.rs") && body.contains("\"line\": 1"),
+                "definition" => body.contains(path) && body.contains("\"line\": 0"),
+                "references" => body.contains(path) && body.contains("\"line\": 1"),
                 _ => serde_json::from_str::<serde_json::Value>(&body).ok().is_some_and(|reply| {
                     reply.as_array().is_some_and(|items| {
                         items.iter().any(|item| item["severity"] == 1 && item["message"].is_string())
                     })
                 }),
             };
-            suite.check("lsp", operation, reply.is_error != Some(true) && valid, body);
+            suite.check("lsp", &format!("{path} {operation}"), reply.is_error != Some(true) && valid, body);
         }
     }
+    let edits = json!([
+        {"path":"patch-a.txt","old_text":"","new_text":"one\n"},
+        {"path":"patch-b.txt","old_text":"","new_text":"two\n"}
+    ]);
+    call(&client, "run_command", json!({"name":"echo_ok"})).await?;
+    let preview = call(&client, "patch_files", json!({"action":"preview","edits":edits})).await?;
+    suite.check(
+        "patch_files",
+        "preview is read only",
+        text(&preview).contains("+two") && !ws.join("patch-a.txt").exists(),
+        text(&preview),
+    );
+    let before = call(&client, "job_status", json!({})).await?;
+    suite.check(
+        "job_status",
+        "read-only preview preserves passing evidence",
+        text(&before).contains("passing command"),
+        text(&before),
+    );
+    let mut bad = edits.clone();
+    bad[1]["path"] = json!("protected/no.txt");
+    let bad = call(&client, "patch_files", json!({"action":"apply","edits":bad})).await?;
+    suite.check(
+        "patch_files",
+        "invalid later edit prevents earlier writes",
+        bad.is_error == Some(true) && !ws.join("patch-a.txt").exists(),
+        text(&bad),
+    );
+    let applied = call(&client, "patch_files", json!({"action":"apply","edits":edits})).await?;
+    let group = text(&applied).split_whitespace().nth(2).and_then(|s| s.trim_end_matches(':').parse::<u32>().ok());
+    suite.check(
+        "patch_files",
+        "applies the group",
+        group.is_some()
+            && fs::read(ws.join("patch-a.txt")).is_ok_and(|t| t == b"one\n")
+            && fs::read(ws.join("patch-b.txt")).is_ok_and(|t| t == b"two\n"),
+        text(&applied),
+    );
+    let after = call(&client, "job_status", json!({})).await?;
+    suite.check(
+        "job_status",
+        "patch invalidates the earlier command and shows changed paths",
+        text(&after).contains("unverified")
+            && text(&after).contains("patch-a.txt, patch-b.txt")
+            && text(&after).contains("Changed this attempt"),
+        text(&after),
+    );
+    let undone = call(&client, "patch_files", json!({"action":"undo","group":group})).await?;
+    suite.check(
+        "patch_files",
+        "undo only this group",
+        undone.is_error != Some(true) && !ws.join("patch-a.txt").exists() && !ws.join("patch-b.txt").exists(),
+        text(&undone),
+    );
     // remember
     let workspace_real = ws.canonicalize()?;
     let result = call(&client, "remember", json!({"note": "Tests run with: cargo test"})).await?;
@@ -1663,6 +1728,36 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         result.is_error == Some(true) && text(&result).contains("exit status 1"),
         text(&result),
     );
+    let save = |tool: &str, command: &str| json!({"action":"save","tool":tool,"command":command,"name":"check","note":"Quick smoke check"});
+    for (tool, command) in [("run_command", "fail_cmd"), ("bash", "echo never-executed")] {
+        let bad = call(&client, "recipe", save(tool, command)).await?;
+        suite.check("recipe", &format!("reject unproven {tool}"), bad.is_error == Some(true), text(&bad));
+    }
+    let saved = call(&client, "recipe", save("run_command", "echo_ok")).await?;
+    let list = call(&client, "recipe", json!({"action":"list"})).await?;
+    let get = call(&client, "recipe", json!({"action":"get","name":"check"})).await?;
+    suite.check(
+        "recipe",
+        "only saves a successful command; retrieves without approval or execution",
+        saved.is_error != Some(true)
+            && text(&list).contains("check")
+            && text(&get).contains("echo_ok")
+            && text(&get).contains("Quick smoke check")
+            && !text(&get).contains("approval_id"),
+        text(&get),
+    );
+    crate::updates::steer(&fixture.root, "Keep the empty case")?;
+    let next = call(&client, "read_file", json!({"path":"hello.txt"})).await?;
+    let later = call(&client, "read_file", json!({"path":"hello.txt"})).await?;
+    suite.check(
+        "protocol",
+        "steering delivered once, in a separate block on the next tool result",
+        next.content.len() == 2
+            && text(&next).contains("Owner correction (applies now): Keep the empty case")
+            && text(&later) == "hello world\n"
+            && crate::updates::pending(&fixture.root).is_empty(),
+        text(&next),
+    );
     let result = call(&client, "run_command", json!({"name": "rm -rf /"})).await?;
     suite.check("run_command", "an unregistered command is refused", result.is_error == Some(true), text(&result));
     let result = call(&client, "run_command", json!({"name": "echo_gated"})).await?;
@@ -1895,9 +1990,49 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -
     );
     let stopper = call(&client, "bash", json!({"command": "sleep 120", "background": true})).await?;
     let stop_id = id_of(&stopper).unwrap_or_default();
+    let running = call(&client, "bash_job", json!({"action":"list"})).await?;
+    suite.check(
+        "bash_job",
+        "list discovers running jobs without their ids",
+        text(&running).contains(&id) && text(&running).contains(&format!("{stop_id}: running")),
+        text(&running),
+    );
+    let mut other: JobConfig = serde_json::from_slice(&fs::read(&config)?)?;
+    let elsewhere = fixture.store.join("chats/other/turns/1");
+    fs::create_dir_all(&elsewhere)?;
+    other.audit = elsewhere.join("tools.jsonl");
+    let other_config = elsewhere.join("mcp-job.json");
+    fs::write(&other_config, serde_json::to_vec(&other)?)?;
+    let stranger = connect(exe, &other_config).await?;
+    let hidden = call(&stranger, "bash_job", json!({"action":"list"})).await?;
+    let refused = call(&stranger, "bash_job", json!({"id":id})).await?;
+    suite.check(
+        "bash_job",
+        "another chat with the same policy cannot see or collect the job",
+        !text(&hidden).contains(&id) && refused.is_error == Some(true),
+        text(&hidden),
+    );
+    stranger.cancel().await?;
     // This tool server goes away (as at the end of a chat turn); the jobs keep running.
     client.cancel().await?;
     let client = connect(exe, &config).await?;
+    let root = crate::background::jobs_dir(&fixture.store).join(&id);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !root.join("done.json").exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let next = call(&client, "job_status", json!({})).await?;
+    let discover = call(&client, "bash_job", json!({"action":"list"})).await?;
+    suite.check(
+        "bash_job",
+        "one completion notice; discovery leaves copy-back to status",
+        text(&next).contains(&format!("Background job {id}: finished: exit 0"))
+            && text(&next).contains("unverified")
+            && text(&discover).contains(&format!("{id}: finished: exit 0, collect with bash_job"))
+            && !text(&discover).contains("[AssCode updates]")
+            && !ws.join("bg-made.txt").exists(),
+        text(&next),
+    );
     let finished = call(&client, "bash_job", json!({"id": id, "wait_secs": 60})).await?;
     suite.check(
         "bash_job",
@@ -1914,6 +2049,14 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -
         "a later check repeats the report without applying twice",
         text(&again).contains("already applied"),
         text(&again),
+    );
+    let saved = call(&client,"recipe",json!({"action":"save","name":"background example","tool":"bash",
+        "command":"echo first-line; sleep 3; echo made-in-background > bg-made.txt; echo last-line","note":"Collected successfully"})).await?;
+    suite.check(
+        "recipe",
+        "matching background command and completed poll can be saved",
+        text(&saved).starts_with("Saved project recipe"),
+        text(&saved),
     );
     let overlay = fixture.store.join("bash-jobs").join(&id).join("bash-overlay");
     suite.check(
@@ -1966,6 +2109,8 @@ async fn several_folders(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -
     };
     fs::write(&config, serde_json::to_vec(&job)?)?;
     let client = connect(exe, &config).await?;
+    let names = call(&client, "recipe", json!({"action":"list"})).await?;
+    suite.check("recipe", "a different project has its own recipes", text(&names).ends_with("[]"), text(&names));
     let result = call(&client, "list_dir", json!({"path": "."})).await?;
     suite.check(
         "list_dir",

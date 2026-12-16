@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// The tools a local model is offered: files, search, shell and memory. Left out: web pages and search (their results
 /// do not fit a small context), view_image, open_path, ask_owner and bash_job (long background work is not intern work).
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "read_file",
     "list_dir",
     "find_files",
@@ -26,6 +26,7 @@ pub const TOOLS: [&str; 10] = [
     "list_commands",
     "run_command",
     "remember",
+    "recipe",
 ];
 
 /// Characters per prompt (under 3,000 tokens for code and JSON), leaving room for the longest reply in 4,096 tokens.
@@ -47,7 +48,8 @@ instead of guessing; state as fact only what a tool result showed you. Never say
 its exit status. Prefer edit_file for small changes; every change can be undone by the owner. Rule files (AGENTS.md, \
 CLAUDE.md) change only with the owner's approval: never work around that. A file's content in one call is at most 2,400 \
 characters: change big files with edit_file in pieces. If a tool refuses, do not retry the same \
-call; say what was refused. Keep the answer short and to the point.";
+call; say what was refused. Follow owner corrections delivered with tool results. Save recipes only on request. \
+Keep the answer short and to the point.";
 
 pub enum Action {
     Tool { name: String, arguments: Value, thought: String },
@@ -238,6 +240,14 @@ pub fn prompt(rules: &str, catalog: &str, task: &str, steps: &[Step]) -> String 
         if hidden == 0 && full.chars().count() <= left {
             left -= full.chars().count();
             shown.push(full);
+        } else if index + 1 == steps.len() && left > 160 {
+            // Never discard the newest result to make room for a big call.
+            // The first block may carry a live correction from the owner.
+            let label = format!("{}. {} → {status}:\n", index + 1, step.tool);
+            let content =
+                cut(step.reply.text.trim(), RESULT_LIMIT.min(left.saturating_sub(label.chars().count() + 50)));
+            shown.push(format!("{label}{content}\n"));
+            left = 0;
         } else if hidden == 0 && short.chars().count() <= left {
             left -= short.chars().count();
             shown.push(short);

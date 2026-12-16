@@ -1,5 +1,5 @@
 pub mod chat;
-pub mod checks;
+pub use asscode_mcp::checks;
 pub mod continuation;
 pub mod evidence;
 pub mod github;

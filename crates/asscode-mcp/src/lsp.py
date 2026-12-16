@@ -1,4 +1,4 @@
-"""One short-lived rust-analyzer session inside AssCode's existing bash sandbox."""
+"""One short-lived rust-analyzer or clangd session in the existing bash sandbox."""
 import json
 from pathlib import Path
 import subprocess
@@ -6,8 +6,19 @@ import sys
 
 request = json.loads(sys.argv[1])
 source = Path(request['path']).resolve(strict=True)
-root = next((p for p in source.parents if (p / 'Cargo.toml').is_file()), source.parent)
-server = subprocess.Popen(['/usr/bin/rust-analyzer'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+rust = source.suffix == '.rs'
+if rust:
+    root = next((p for p in source.parents if (p / 'Cargo.toml').is_file()), source.parent)
+    command = ['/usr/bin/rust-analyzer']
+    language = 'rust'
+else:
+    # Let clangd resolve per-file flags from compile_commands.json, including build/.
+    root = next((p for p in source.parents if any((p / name).is_file() for name in
+                 ['compile_commands.json', 'build/compile_commands.json', 'CMakeLists.txt'])), source.parent)
+    executable = next(p for p in ['/usr/bin/clangd', '/usr/local/bin/clangd'] if Path(p).is_file())
+    command = [executable, '--background-index=false', '--log=error', '-j=2']
+    language = 'c' if source.suffix == '.c' else 'cpp'
+server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
 
 def send(**message):
@@ -43,6 +54,8 @@ def wait(wanted):
             ready = msg['params']['quiescent']
         elif method == 'textDocument/publishDiagnostics' and msg['params']['uri'] == source.as_uri():
             published = msg['params']['diagnostics']
+            if not rust:
+                ready = True  # clangd publishes even an empty set after the first parse
         elif msg.get('id') == wanted:
             if 'error' in msg:
                 raise RuntimeError(msg['error'])
@@ -54,11 +67,11 @@ def wait(wanted):
 try:
     send(id=1, method='initialize', params=dict(processId=None, rootUri=root.as_uri(),
          capabilities={'experimental': {'serverStatusNotification': True}},
-         initializationOptions={'cargo': {'offline': True}, 'procMacro': {'enable': False}}))
+         initializationOptions={'cargo': {'offline': True}, 'procMacro': {'enable': False}} if rust else {}))
     wait(1)
     send(method='initialized', params={})
     doc = {'uri': source.as_uri()}
-    send(method='textDocument/didOpen', params={'textDocument': dict(doc, languageId='rust', version=1, text=source.read_text())})
+    send(method='textDocument/didOpen', params={'textDocument': dict(doc, languageId=language, version=1, text=source.read_text())})
     result = wait('ready')
     operation = request['operation']
     if operation != 'diagnostics':
