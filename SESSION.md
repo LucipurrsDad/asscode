@@ -1,5 +1,7 @@
 # Session
 
+**2026-12-16 — 1.0.6.** The owner tested the app and accepted it for GitHub and the AUR. Contains the owner's earlier unreleased edits, shared context, Automatic self assign, the GitHub page and tell_owner. Both plan CLIs passed `asscode qualify` on the owner's machine with the build before tell_owner. The AUR recipe is pinned in a separate commit, as docs/releasing.md asks. `docs/github-review-push.md`, the AUR preflight notes and the EngineWire review stay local.
+
 **2026-12-16 — tell_owner, source only.** A model can show a notification and say it aloud, after the owner allows it. Tests, GTK run, Clippy and tool qualification passed on a copy, with stand-ins for the notification service and espeak-ng. Not tested: a real popup and real sound. The PKGBUILD needs `espeak-ng` as an optional dependency, next to `github-cli`.
 
 **2026-12-16 — Automatic self assign: folders are the truth, source only.** The owner's first test queued nothing, because an unregistered brief beside a ledger was held back. The ledger check is gone, the owner can choose the model, and the switch looks for work at once and then every 3 seconds. Checked with the real desktop, supervisor and queue on a copy: an unregistered brief beside a ledger was running within 2 seconds of the window opening (its stand-in model server then refused the request). Still not tested with a real plan.
