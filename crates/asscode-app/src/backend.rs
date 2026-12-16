@@ -814,6 +814,7 @@ impl Backend {
                     view.detail.push_str("Earlier review predates Undo. Inspect the current diff.\n");
                 }
                 if let Ok(text) = fs::read_to_string(attempt.join(file)) {
+                    let text = if file == "plan.json" { plan_checklist(&text).unwrap_or(text) } else { text };
                     view.detail.push_str(&format!("{label}\n{text}\n\n"));
                 }
             }
@@ -1167,8 +1168,47 @@ fn transcript(export: &Value) -> Result<String> {
     Ok(conversation)
 }
 
+/// A job's saved plan (`plan.json`, from the job_status tool) as a checklist instead of raw JSON. `None` when the
+/// file is not a plan; the raw text is shown then.
+fn plan_checklist(text: &str) -> Option<String> {
+    let steps: Vec<Value> = serde_json::from_str(text).ok()?;
+    if steps.is_empty() {
+        return None;
+    }
+    let mut done = 0;
+    let mut lines = Vec::new();
+    for step in &steps {
+        let name = step["step"].as_str()?;
+        let (mark, note) = match step["status"].as_str()? {
+            "done" => {
+                done += 1;
+                ("✓", "")
+            }
+            "active" => ("▶", "  (in progress)"),
+            "blocked" => ("✗", "  (blocked)"),
+            _ => ("○", ""),
+        };
+        lines.push(format!("{mark} {name}{note}"));
+    }
+    Some(format!("{done} of {} steps done\n{}", steps.len(), lines.join("\n")))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_plan_reads_as_a_checklist() {
+        let plan = r#"[{"step":"Read the brief","status":"done"},{"step":"Build","status":"active"},
+            {"step":"Live checks","status":"blocked"},{"step":"Review page","status":"pending"}]"#;
+        assert_eq!(
+            super::plan_checklist(plan).as_deref(),
+            Some(
+                "1 of 4 steps done\n✓ Read the brief\n▶ Build  (in progress)\n✗ Live checks  (blocked)\n○ Review page"
+            )
+        );
+        assert_eq!(super::plan_checklist("[]"), None);
+        assert_eq!(super::plan_checklist("not json"), None);
+    }
+
     /// A supervisor that goes away without the owner's Stop (the previous window's, finishing its shutdown) is
     /// replaced; after the owner's Stop it stays stopped. Uses the real desktop binary (cargo build first).
     #[test]

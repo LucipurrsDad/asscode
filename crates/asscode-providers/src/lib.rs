@@ -212,18 +212,37 @@ fn codex_models() -> Vec<(String, String)> {
 }
 
 pub fn detect(config: &Config) -> Vec<Status> {
-    Provider::ALL
-        .into_iter()
-        .map(|provider| {
-            let mut status =
-                Status { provider: provider.id().into(), label: provider.label().into(), ..Status::default() };
-            if let Err(error) = probe(provider, config, &mut status) {
-                status.available = false;
-                status.note = format!("{error:#}");
-            }
-            status
-        })
-        .collect()
+    Provider::ALL.into_iter().map(|provider| detect_provider(config, provider)).collect()
+}
+
+/// One provider's status, as `detect` reports it.
+pub fn detect_provider(config: &Config, provider: Provider) -> Status {
+    let mut status = Status { provider: provider.id().into(), label: provider.label().into(), ..Status::default() };
+    if let Err(error) = probe(provider, config, &mut status) {
+        status.available = false;
+        status.note = format!("{error:#}");
+    }
+    status
+}
+
+/// What to do when Ollama is not usable (it is optional; `asscode qualify` prints these). Empty when it works.
+pub fn ollama_hints(status: &Status) -> Vec<String> {
+    if status.available {
+        return vec![];
+    }
+    let mut hints = vec![format!("Ollama (optional, local models): {}", status.note)];
+    if status.note.contains("not reachable") {
+        hints.push(
+            "Start it, now and at every login: systemctl --user enable --now ollama \
+             (installed as a system service instead: sudo systemctl enable --now ollama)"
+                .into(),
+        );
+    }
+    hints.push(
+        "Get a model: ollama pull <model> (for example qwen2.5-coder:7b), then try it: ollama run <model>".into(),
+    );
+    hints.push("AssCode lists the new models the next time it starts.".into());
+    hints
 }
 
 fn probe(provider: Provider, config: &Config, status: &mut Status) -> Result<()> {
@@ -378,14 +397,17 @@ pub struct Mcp {
     pub externals: Vec<External>,
 }
 
-/// One of the owner's own MCP servers, resolved for a run (header values read from their files).
+/// One of the owner's own MCP servers, resolved for a run. Header values stay in the owner's files: each CLI reads
+/// them when it connects (Claude through `asscode _mcp-headers`, Codex from its own environment), so no run folder,
+/// profile or config ever holds a copy, not even after a job is killed.
 #[derive(Clone, Debug, Default)]
 pub struct External {
     pub name: String,
     pub url: Option<String>,
     pub command: Option<PathBuf>,
     pub args: Vec<String>,
-    pub headers: std::collections::BTreeMap<String, String>,
+    /// Header name → the owner's file holding its value (checked readable and well-formed at job start).
+    pub header_files: std::collections::BTreeMap<String, PathBuf>,
     pub tools: Vec<String>,
 }
 
@@ -427,27 +449,85 @@ pub fn external_servers(access: &ToolAccess) -> std::result::Result<Vec<External
     let (profile, _) = asscode_policy::profile::Profile::load(&access.policy).map_err(Stop::Failed)?;
     let mut servers = Vec::new();
     for (name, server) in profile.mcp_servers {
-        let mut headers = std::collections::BTreeMap::new();
-        for (header, file) in &server.headers_from_files {
-            let value = fs::read_to_string(file).map_err(|_| {
-                Stop::Blocked(format!("the token file for your MCP server {name} ({}) cannot be read", file.display()))
-            })?;
-            let value = value.trim();
-            if value.is_empty() || value.len() > 4096 || value.contains(['\n', '\r']) {
-                return Err(Stop::Blocked(format!("the token file for your MCP server {name} is empty or malformed")));
-            }
-            headers.insert(header.clone(), value.to_owned());
+        for file in server.headers_from_files.values() {
+            read_header(&name, file)?;
         }
         servers.push(External {
             name,
             url: server.url,
             command: server.command,
             args: server.args,
-            headers,
+            header_files: server.headers_from_files,
             tools: server.tools,
         });
     }
     Ok(servers)
+}
+
+/// One header value from the owner's file, checked the same way at job start and whenever a CLI connects.
+pub fn read_header(server: &str, file: &Path) -> std::result::Result<String, Stop> {
+    let value = fs::read_to_string(file).map_err(|_| {
+        Stop::Blocked(format!("the token file for your MCP server {server} ({}) cannot be read", file.display()))
+    })?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > 4096 || value.contains(['\n', '\r']) {
+        return Err(Stop::Blocked(format!("the token file for your MCP server {server} is empty or malformed")));
+    }
+    Ok(value.to_owned())
+}
+
+/// `asscode _mcp-headers SERVER [HEADER FILE]…`: the JSON object of headers Claude's `headersHelper` must print,
+/// read from the owner's own files at the moment Claude connects.
+pub fn headers_json(server: &str, pairs: &[(String, PathBuf)]) -> Result<String> {
+    let mut headers = serde_json::Map::new();
+    for (header, file) in pairs {
+        ensure!(
+            !header.is_empty() && header.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "invalid header name"
+        );
+        ensure!(file.is_absolute(), "header files must be absolute paths");
+        let value = read_header(server, file).map_err(|stop| match stop {
+            Stop::Blocked(reason) => anyhow::anyhow!(reason),
+            Stop::Failed(error) => error,
+        })?;
+        headers.insert(header.clone(), value.into());
+    }
+    Ok(Value::Object(headers).to_string())
+}
+
+/// Claude's `headersHelper` for one server: a shell command line that runs `asscode _mcp-headers` on the owner's files.
+fn headers_helper(exe: &Path, external: &External) -> String {
+    let mut words = vec![exe.display().to_string(), "_mcp-headers".to_owned(), external.name.clone()];
+    for (header, file) in &external.header_files {
+        words.push(header.clone());
+        words.push(file.display().to_string());
+    }
+    words.iter().map(|word| shell_quote(word)).collect::<Vec<_>>().join(" ")
+}
+
+/// One shell word, single-quoted (paths such as `Unreal Projects` contain spaces).
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// The variable through which Codex reads one header value: set for that run's codex process only.
+fn header_env(server: usize, header: usize) -> String {
+    format!("ASSCODE_MCP_HEADER_{server}_{header}")
+}
+
+/// Claude's MCP configuration for a run: AssCode's own server and the owner's servers. It holds no header values.
+fn claude_mcp_config(mcp: &Mcp) -> Value {
+    let mut servers = serde_json::Map::new();
+    servers.insert("asscode".into(), json!({"type": "stdio", "command": mcp.exe, "args": ["_mcp", mcp.job_config]}));
+    for external in &mcp.externals {
+        let server = match &external.url {
+            Some(url) if external.header_files.is_empty() => json!({"type": "http", "url": url}),
+            Some(url) => json!({"type": "http", "url": url, "headersHelper": headers_helper(&mcp.exe, external)}),
+            None => json!({"type": "stdio", "command": external.command, "args": external.args}),
+        };
+        servers.insert(external.name.clone(), server);
+    }
+    json!({"mcpServers": servers})
 }
 
 pub fn prepare_mcp(access: &ToolAccess, dir: &Path, requested: Option<&[&str]>) -> std::result::Result<Mcp, Stop> {
@@ -1071,22 +1151,8 @@ pub fn claude(
     let mcp_config = match mcp {
         Some(mcp) => {
             let path = mcp.job_config.with_file_name("claude-mcp.json");
-            let mut servers = serde_json::Map::new();
-            servers.insert(
-                "asscode".into(),
-                json!({"type": "stdio", "command": mcp.exe, "args": ["_mcp", mcp.job_config]}),
-            );
-            for external in &mcp.externals {
-                servers.insert(
-                    external.name.clone(),
-                    match &external.url {
-                        Some(url) => json!({"type": "http", "url": url, "headers": external.headers}),
-                        None => json!({"type": "stdio", "command": external.command, "args": external.args}),
-                    },
-                );
-            }
-            // Holds header tokens: private, and removed as soon as the run ends.
-            write_private(&path, &serde_json::to_vec(&json!({"mcpServers": servers}))?)?;
+            // No header values in it: Claude asks `asscode _mcp-headers` for them when it connects.
+            write_private(&path, &serde_json::to_vec(&claude_mcp_config(mcp))?)?;
             Some(path)
         }
         None => None,
@@ -1278,15 +1344,20 @@ hooks = false\ncode_mode_host = false\nskill_mcp_dependency_install = false\n\n[
             mcp.job_config.display().to_string(),
             list(&mcp.tools)
         ));
-        for external in &mcp.externals {
+        for (index, external) in mcp.externals.iter().enumerate() {
             profile.push_str(&format!("\n[mcp_servers.{}]\n", external.name));
             match (&external.url, &external.command) {
                 (Some(url), _) => {
                     profile.push_str(&format!("url = {url:?}\n"));
-                    if !external.headers.is_empty() {
-                        let headers: Vec<String> =
-                            external.headers.iter().map(|(key, value)| format!("{key:?} = {value:?}")).collect();
-                        profile.push_str(&format!("http_headers = {{ {} }}\n", headers.join(", ")));
+                    if !external.header_files.is_empty() {
+                        // Names of variables, not values: Codex reads them from its environment (see `codex`).
+                        let headers: Vec<String> = external
+                            .header_files
+                            .keys()
+                            .enumerate()
+                            .map(|(header, key)| format!("{key:?} = {:?}", header_env(index, header)))
+                            .collect();
+                        profile.push_str(&format!("env_http_headers = {{ {} }}\n", headers.join(", ")));
                     }
                 }
                 (None, Some(command)) => {
@@ -1359,7 +1430,14 @@ pub fn codex(
         }
     }
     args.push("-");
-    let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
+    // The owner's header values, read from their files now, live only in this codex process's environment.
+    let mut headers = Vec::new();
+    for (index, external) in mcp.map(|mcp| mcp.externals.as_slice()).unwrap_or_default().iter().enumerate() {
+        for (header, file) in external.header_files.values().enumerate() {
+            headers.push((header_env(index, header), read_header(&external.name, file)?));
+        }
+    }
+    let mut child = process::spawn_streaming_with(&exe, &args, workdir, prompt, &headers)?;
     let reader = BufReader::new(child.stdout.take().context("no codex output")?);
     let mut observed = Observed::default();
     for line in reader.lines() {
@@ -1721,13 +1799,19 @@ mod launch_tests {
         with_external.externals.push(External {
             name: "enginewire".into(),
             url: Some("http://127.0.0.1:3000/mcp".into()),
-            headers: [("X-MCP-Capability-Token".to_string(), "secret".to_string())].into(),
+            header_files: [("X-MCP-Capability-Token".to_string(), PathBuf::from("/t/capability-token"))].into(),
             tools: vec!["unreal".into()],
             ..Default::default()
         });
         let external: toml::Value =
             toml::from_str(&codex_profile(Some(&with_external))).expect("valid TOML with an external server");
         assert_eq!(external["mcp_servers"]["enginewire"]["enabled_tools"][0].as_str(), Some("unreal"));
+        assert_eq!(
+            external["mcp_servers"]["enginewire"]["env_http_headers"]["X-MCP-Capability-Token"].as_str(),
+            Some("ASSCODE_MCP_HEADER_0_0"),
+            "Codex reads the value from its environment"
+        );
+        assert!(external["mcp_servers"]["enginewire"].get("http_headers").is_none());
         assert_eq!(external["mcp_servers"]["enginewire"]["required"].as_bool(), Some(false));
         assert!(
             with_external.allows("mcp__enginewire__unreal")
@@ -1784,5 +1868,72 @@ mod launch_tests {
         assert!(enforce_builtins_off(&owner, Provider::Claude, None).is_err());
         let stranger = Observed { init_tools: Some(vec!["mcp__other__unreal".into()]), ..Default::default() };
         assert!(enforce_builtins_off(&stranger, Provider::Claude, Some(&mcp)).is_err());
+    }
+
+    /// The EngineWire acceptance: the token stays in its own file. Neither CLI's config holds it; Claude's helper
+    /// prints it from that file when Claude connects (run here through a shell, as Claude runs it).
+    #[test]
+    fn header_tokens_never_leave_their_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Unreal Projects/it's here");
+        fs::create_dir_all(&folder).unwrap();
+        let token = folder.join("capability-token");
+        fs::write(&token, "s3cret-value\n").unwrap();
+        let mcp = Mcp {
+            exe: "/bin/echo".into(),
+            job_config: "/s/attempts/1/mcp-job.json".into(),
+            audit: "/s/attempts/1/tools.jsonl".into(),
+            tools: vec!["read_file".into()],
+            externals: vec![External {
+                name: "enginewire".into(),
+                url: Some("http://127.0.0.1:3000/mcp".into()),
+                header_files: [("X-MCP-Capability-Token".to_string(), token.clone())].into(),
+                tools: vec!["unreal".into()],
+                ..Default::default()
+            }],
+        };
+        let config = claude_mcp_config(&mcp);
+        let codex = codex_profile(Some(&mcp));
+        assert!(!config.to_string().contains("s3cret-value") && !codex.contains("s3cret-value"));
+        let server = &config["mcpServers"]["enginewire"];
+        assert!(server.get("headers").is_none());
+        // With /bin/echo as the "asscode" binary, the helper prints its own arguments: they must survive the shell
+        // intact (spaces and a quote in the path).
+        let helper = server["headersHelper"].as_str().unwrap();
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(helper).output().unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(printed.trim_end(), format!("_mcp-headers enginewire X-MCP-Capability-Token {}", token.display()));
+        let json: Value = serde_json::from_str(
+            &headers_json("enginewire", &[("X-MCP-Capability-Token".into(), token.clone())]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json, json!({"X-MCP-Capability-Token": "s3cret-value"}));
+    }
+
+    #[test]
+    fn ollama_hints_name_the_usual_fixes() {
+        let down = Status { note: "Ollama is not reachable at http://127.0.0.1:11434".into(), ..Status::default() };
+        let hints = ollama_hints(&down).join("\n");
+        assert!(hints.contains("systemctl --user enable --now ollama") && hints.contains("ollama pull"), "{hints}");
+        let empty =
+            Status { note: "Ollama has no models installed (`ollama pull <model>`)".into(), ..Status::default() };
+        let hints = ollama_hints(&empty).join("\n");
+        assert!(!hints.contains("systemctl") && hints.contains("ollama run <model>"), "{hints}");
+        assert!(ollama_hints(&Status { available: true, ..Status::default() }).is_empty());
+    }
+
+    #[test]
+    fn the_header_helper_refuses_bad_files_and_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        fs::write(&empty, " \n").unwrap();
+        let two_lines = dir.path().join("two");
+        fs::write(&two_lines, "a\nb").unwrap();
+        for file in [empty, two_lines, dir.path().join("missing")] {
+            assert!(headers_json("s", &[("X-Token".into(), file)]).is_err());
+        }
+        assert!(headers_json("s", &[("X-Token".into(), PathBuf::from("relative/file"))]).is_err());
+        assert!(headers_json("s", &[("Bad Header".into(), dir.path().join("x"))]).is_err());
+        assert_eq!(headers_json("s", &[]).unwrap(), "{}");
     }
 }

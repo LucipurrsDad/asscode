@@ -104,6 +104,19 @@ fn run() -> Result<()> {
         [action, store, task] if action == "undo" => {
             json!(asscode_mcp::changes::undo_task(Path::new(store), text(task)?)?)
         }
+        [action, server, pairs @ ..] if action == "_mcp-headers" => {
+            // Claude's headersHelper (see asscode_providers::claude_mcp_config): print the owner's header values,
+            // read from their own files now, as one JSON object.
+            anyhow::ensure!(pairs.len() % 2 == 0, "usage: asscode _mcp-headers SERVER [HEADER FILE]...");
+            let pairs = pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[header, file]| Ok((text(header)?.to_owned(), std::path::PathBuf::from(file))))
+                .collect::<Result<Vec<_>>>()?;
+            println!("{}", asscode_providers::headers_json(text(server)?, &pairs)?);
+            return Ok(());
+        }
         [action, config] if action == "_mcp" => {
             return asscode_mcp::serve_stdio(Path::new(config));
         }
@@ -359,6 +372,15 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
         .chain(record.protocol.cases.iter().filter(|case| !case.passed).map(|case| format!("protocol: {}", case.name)))
         .collect();
     summary["failed_cases"] = json!(failed);
+    // Ollama has no CLI to check; when it is not usable, say how to get it going (it stays optional).
+    let ollama = asscode_providers::Config::load()
+        .map(|config| asscode_providers::detect_provider(&config, asscode_providers::Provider::Ollama))
+        .ok();
+    let ollama_hints = ollama.as_ref().map(asscode_providers::ollama_hints).unwrap_or_default();
+    if let Some(status) = &ollama {
+        summary["ollama"] =
+            json!({"available": status.available, "models": status.models, "note": status.note, "hints": ollama_hints});
+    }
     summary["record"] = json!(asscode_mcp::qualify::record_path());
     if pretty {
         // Every provider is optional: a CLI that is missing, signed out or failing is simply not used.
@@ -403,6 +425,18 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
                 let detail: String = case.detail.chars().take(400).collect();
                 if !detail.trim().is_empty() {
                     println!("     {}", progress::dim(detail.trim()));
+                }
+            }
+        }
+        match &ollama {
+            Some(status) if status.available => println!(
+                "   {} {}",
+                progress::dim("–"),
+                progress::dim(&format!("Ollama: {} local model(s) ready", status.models.len()))
+            ),
+            _ => {
+                for hint in &ollama_hints {
+                    println!("   {} {}", progress::dim("–"), progress::dim(hint));
                 }
             }
         }

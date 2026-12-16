@@ -1,5 +1,6 @@
 ```text
 asscode/
+├── AGENTS.md                  # Proposed architecture and troubleshooting map, pending owner approval
 ├── .github/workflows/ci.yml   # CI: fmt, clippy -D warnings, build, tests (GTK under Xvfb), red-team suites
 ├── .github/workflows/release.yml # On a v* tag: tarball, SHA256, Sigstore build provenance, GitHub release
 ├── rustfmt.toml               # max_width 120
@@ -25,6 +26,9 @@ asscode/
 │   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
 │   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP); screenshots/ for the README
+│   ├── aur-preflight-1.0.4.md # AssCode 6d01095 release build, staged payload and outstanding AUR checks
+│   ├── github-review-push.md  # Proposed one-time owner approval for a reviewed GitHub push
+│   ├── enginewire-review.html # Live test blockers, token handling evidence and provider checklist
 │   └── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
 ├── packaging/                 # aur/ (PKGBUILD, install script that qualifies), launcher .desktop, asscode-usage-meter.service, tarball install.sh, release-notes/
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
@@ -34,6 +38,7 @@ asscode/
 │   │   ├── check.py           # Verify the archive, batch files and test vectors, compare Vulkan against hashlib
 │   │   ├── batch.cpp          # Dispatch the compute shader on a hardware Vulkan device and return digest words
 │   │   └── sha256.comp        # SHA-256 compression, one padded message per invocation
+│   └── enginewire-check.sh    # Owner-side release pair preflight and isolated desktop test stages
 └── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions, web helper, fake_ollama.py (CI only)
     ├── gate5_budget.py        # Synthetic depleted meter and two queued provider steps, no model requests
     └── gate5_providers.py     # Opt-in installed desktop test with both plan providers and reciprocal reviews

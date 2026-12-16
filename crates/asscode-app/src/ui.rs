@@ -402,6 +402,15 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     side_meters.set_widget_name("side-meters");
     side_meters.set_margin_top(6);
     side.append(&side_meters);
+    // A click on the side panel's plan bars opens the Usage page, which has the details (reset times, notes).
+    if let Some(usage_nav) =
+        nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_USAGE).map(|(item, _)| item.clone())
+    {
+        let click = gtk::GestureClick::new();
+        click.connect_released(move |_, _, _, _| usage_nav.set_active(true));
+        side_meters.add_controller(click);
+        side_meters.set_cursor_from_name(Some("pointer"));
+    }
     shell.append(&sidebar);
     {
         let show = {
@@ -477,7 +486,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     content.append(&notice);
     content.append(&store_path);
 
-    let work = horizontal(10);
+    // The divider between the list and the details can be dragged; the list never gets narrower than 246 px.
+    let work = gtk::Paned::new(gtk::Orientation::Horizontal);
+    work.set_resize_start_child(false);
+    work.set_shrink_start_child(false);
+    work.set_resize_end_child(true);
+    work.set_shrink_end_child(false);
     stack.add_named(&work, Some("browser"));
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).build();
     list.set_widget_name("records");
@@ -488,7 +502,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     scroll.add_css_class("material-card");
-    work.append(&scroll);
+    scroll.set_margin_end(5);
+    work.set_start_child(Some(&scroll));
     let details = vertical(7);
     margins(&details, 11);
     let card = vertical(0);
@@ -496,7 +511,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     card.set_hexpand(true);
     card.set_vexpand(true);
     card.append(&details);
-    work.append(&card);
+    card.set_margin_start(5);
+    work.set_end_child(Some(&card));
     let detail_title = label("", "detail-title");
     let detail_status = label("", "muted");
     let progress = gtk::ProgressBar::builder().show_text(true).build();

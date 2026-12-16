@@ -145,7 +145,19 @@ pub fn spawn_login(exe: &Path) -> Result<Child> {
 }
 
 pub fn spawn_streaming(exe: &Path, args: &[&str], workdir: &Path, prompt: &str) -> Result<Child> {
+    spawn_streaming_with(exe, args, workdir, prompt, &[])
+}
+
+/// Like `spawn_streaming`, with variables for this one process only (the owner's MCP header values for Codex).
+pub fn spawn_streaming_with(
+    exe: &Path,
+    args: &[&str],
+    workdir: &Path,
+    prompt: &str,
+    vars: &[(String, String)],
+) -> Result<Child> {
     let mut child = command(exe, args, Some(workdir))
+        .envs(vars.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
