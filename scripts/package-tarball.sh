@@ -13,12 +13,14 @@ cargo build --locked --release -p asscode-cli -p asscode-app
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/$name"
-install -Dm755 target/release/asscode "$root/bin/asscode"
-install -Dm755 target/release/asscode-desktop "$root/bin/asscode-desktop"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/asscode" "$root/bin/asscode"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/asscode-desktop" "$root/bin/asscode-desktop"
 install -Dm644 crates/asscode-app/assets/asscode.svg "$root/share/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"
 install -Dm755 scripts/install-web-search.sh "$root/share/asscode/install-web-search.sh"
 install -Dm755 packaging/tarball-install.sh "$root/install.sh"
 install -Dm644 LICENSE "$root/LICENSE"
+mkdir -p "$root/share/licenses/asscode"
+cp -r crates/asscode-app/assets/mineral "$root/share/licenses/asscode/"
 install -Dm644 README.md "$root/README.md"
 cp -r docs "$root/docs"
 

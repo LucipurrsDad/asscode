@@ -13,7 +13,7 @@ translated or copied OpenCode source.
 | ![Folders page](docs/screenshots/folders.png) | ![Settings page](docs/screenshots/settings.png) |
 | **Folders:** the folders models may see, each optionally read-only. Nothing else on the computer is visible to them. | **Settings:** network, your own MCP servers, web search and the GPU for bash, each off until you switch it on (shown with network on). |
 | ![Memory page](docs/screenshots/memory.png) | ![Appearance page](docs/screenshots/appearance.png) |
-| **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** palettes and the KDE glass effect. |
+| **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** 16 Mineral Glass shaders over a moving backdrop, with a pause switch. |
 
 ## Install
 
@@ -23,7 +23,7 @@ translated or copied OpenCode source.
 git clone https://github.com/TheAssFoundation/asscode && cd asscode/packaging/aur && makepkg -si
 ```
 
-**Any x86_64 Linux** with GTK 4.10+, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
+**Any x86_64 Linux** with GTK 4.10+, the Vulkan loader, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
 but its bash tools stay off): download `asscode-<version>-x86_64-linux.tar.gz` from the
 [releases](https://github.com/TheAssFoundation/asscode/releases), then
 
@@ -64,6 +64,8 @@ AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with 
 | --- | --- | --- |
 | Rust 1.89 or newer (cargo) | builds AssCode | `rust` (or rustup) |
 | GTK 4.10 or newer | the desktop app | `gtk4` |
+| Vulkan loader and C++ runtime | the desktop app, including when using the palette fallback | `vulkan-icd-loader` `libstdc++` |
+| C++17, Vulkan 1.3 headers and `glslc` | build the desktop renderer and embed its shaders | `gcc` `vulkan-headers` `shaderc` |
 | SQLite 3 | handoffs, sessions, approvals | `sqlite` |
 | Bubblewrap 0.11 or newer (`/usr/bin/bwrap`) | the sandbox; 0.11 added the overlay the bash tool uses | `bubblewrap` |
 | Unprivileged user namespaces and overlayfs (kernel 5.11 or newer) | bwrap needs both; enabled on most current distro kernels | (kernel) |
@@ -71,11 +73,11 @@ AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with 
 | Python 3 | web search (SearXNG) and the test suites | `python` |
 
 ```sh
-sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python
+sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python gcc vulkan-headers vulkan-icd-loader shaderc
 ```
 
-Other distributions: the same libraries, plus the GTK 4 development headers (for example `libgtk-4-dev` on
-Debian/Ubuntu, `gtk4-devel` on Fedora).
+Other distributions: install the development headers too. On Debian/Ubuntu the desktop build uses
+`libgtk-4-dev libwayland-dev libvulkan-dev glslc g++ pkg-config`.
 
 **At least one model provider.** The New job page only offers providers AssCode finds working on this
 computer; the ones it cannot use are listed with the reason, and **Refresh** looks again.
@@ -99,8 +101,8 @@ SearXNG as a library for one search at a time: no server, no open port. Models
 use it once you switch on **Web search and pages for models** in Settings (or
 answer yes when a model asks).
 
-**Optional:** KDE Plasma's blur effect (or any compositor offering Wayland background blur) with GTK 4.24 for the
-glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
+**Optional:** a hardware Vulkan 1.3 driver with dynamic rendering for the shaders; GTK 4.24+ with Wayland
+background blur for desktop translucency; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
 
 Installing only installs. The first message or job for a provider runs a short safety check inside the app (a minute or
@@ -281,12 +283,15 @@ folder (your `to-do tasks` folder by default, or one picked with **Choose
 folder…**, remembered): its brief files and subfolders, **↑ Up** to go back.
 A brief shows its ledger status, or "not registered" when it is not in a
 handoff ledger; click it to read it. Checkpoints are picked from a list, and
-policy, evidence and conversation exports come from the standard file chooser. Its Appearance page applies material
-palettes to the whole GTK interface and can request the real compositor
-background effect. On KDE, the optical material follows the active **Mineral
-Glass** setting. The native backdrop uses GTK 4.24 or newer and a compositor
-that advertises the Wayland background-effect blur capability. The selected
-solid palette works without it.
+policy, evidence and conversation exports come from the standard file chooser.
+
+**Appearance.** Choose a **Material shader** to render [Mineral Glass](crates/asscode-app/assets/mineral/README.md)
+over the moving showcase artwork across the workspace. Try LabradoriteGL for the colour sweep,
+SlimeGL for the eyes, RiptideGL for water or RetroGL for a rotating arcade. Turn off
+**Animate material** to hold a still frame while reading. Changes save automatically.
+**Compositor glass** separately lets the desktop show through on supported systems;
+the material selection is local to AssCode. If the GPU cannot run the shaders,
+Appearance shows the reason and the interface uses the selected colour palette.
 
 ## Model providers
 

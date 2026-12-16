@@ -7,6 +7,7 @@ mod folders_ui;
 mod github_ui;
 mod glass;
 mod memory_ui;
+mod mineral;
 mod notify;
 mod questions_ui;
 mod sign_in;

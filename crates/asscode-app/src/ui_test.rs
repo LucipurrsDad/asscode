@@ -42,6 +42,106 @@ fn wait_for(condition: impl Fn() -> bool) {
 }
 
 #[test]
+#[ignore = "requires GTK and hardware Vulkan 1.3; run separately from the other GTK test"]
+fn mineral_glass_renders_in_workspace() {
+    gtk::init().unwrap();
+    let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
+    let store = sandbox.path().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    // A saved palette from an older build: its index must still name the same material.
+    fs::write(store.join("desktop-appearance.json"), r#"{"material":7,"glass":false}"#).unwrap();
+    unsafe {
+        std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1");
+        std::env::set_var("XDG_CONFIG_HOME", sandbox.path().join("config"));
+    }
+    let app = gtk::Application::new(Some("org.asscode.Desktop.MaterialTest"), gtk::gio::ApplicationFlags::NON_UNIQUE);
+    app.register(gtk::gio::Cancellable::NONE).unwrap();
+    open(&app, store.clone(), None).unwrap();
+    let window = app.active_window().unwrap().downcast::<gtk::ApplicationWindow>().unwrap();
+    let root = window.clone().upcast::<gtk::Widget>();
+    let picture = widget::<gtk::Picture>(&root, "mineral-layer");
+    let status = widget::<gtk::Label>(&root, "shader-status");
+    let material = widget::<gtk::DropDown>(&root, "material-picker");
+    let motion = widget::<gtk::Switch>(&root, "shader-motion");
+    let proof = std::env::var_os("ASSCODE_MATERIAL_PROOF").map(PathBuf::from);
+    let texture = || picture.paintable().and_downcast::<gtk::gdk::Texture>().unwrap();
+    let pixels = || {
+        let image = texture();
+        let stride = image.width() as usize * 4;
+        let mut rgba = vec![0; stride * image.height() as usize];
+        image.download(&mut rgba, stride);
+        rgba
+    };
+    let snapshot = |name: &str| {
+        if let Some(path) = &proof {
+            let child = window.child().unwrap();
+            let settled = Instant::now();
+            wait_for(|| {
+                settled.elapsed() > Duration::from_millis(210)
+                    && capture_view(&window, &child, &path.join(name)).is_ok()
+            });
+        }
+    };
+    wait_for(|| status.text().contains("RubyGL · Vulkan · Live"));
+    assert!(picture.is_mapped() && !picture.can_target() && motion.is_active());
+    widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);
+    wait_for(|| material.is_mapped());
+    motion.set_active(false);
+    wait_for(|| status.text().ends_with("Paused"));
+    let mut unique = std::collections::HashSet::new();
+    for (index, item) in MATERIALS.iter().enumerate() {
+        material.set_selected(index as u32);
+        wait_for(|| status.text().starts_with(item.name));
+        let data = pixels();
+        let samples: Vec<_> = data.as_chunks::<4>().0.iter().step_by(97).map(|p| (p[0], p[1], p[2])).collect();
+        assert!(samples.iter().collect::<std::collections::HashSet<_>>().len() > 128, "{} was flat", item.name);
+        assert!(unique.insert(samples), "{} rendered another material", item.name);
+        if let Some(path) = &proof {
+            texture().save_to_png(path.join(format!("{index:02}.png"))).unwrap();
+        }
+        if matches!(index, 0 | 4 | 9 | 13 | 14) {
+            snapshot(&format!("ui-{index:02}.png"));
+        }
+    }
+    assert!(!Appearance::load(&store).unwrap().motion);
+    let frozen = texture();
+    let start = Instant::now();
+    wait_for(|| start.elapsed() > Duration::from_millis(220));
+    assert_eq!(frozen, texture(), "paused shader kept drawing");
+    motion.set_active(true);
+    for index in [1, 9, 13, 14, 15] {
+        material.set_selected(index);
+        wait_for(|| status.text().starts_with(MATERIALS[index as usize].name) && status.text().ends_with("Live"));
+        let first = pixels();
+        let start = Instant::now();
+        wait_for(|| start.elapsed() > Duration::from_millis(300) && first != pixels());
+        if index == 9 {
+            snapshot("live.png");
+        }
+    }
+    window.set_visible(false);
+    let hidden = texture();
+    let start = Instant::now();
+    wait_for(|| start.elapsed() > Duration::from_millis(220));
+    assert_eq!(hidden, texture(), "unmapped window kept drawing");
+    window.present();
+    wait_for(|| picture.is_mapped() && texture() != hidden);
+    material.set_selected(0);
+    widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
+    wait_for(|| !material.is_mapped() && status.text().starts_with("Black OpalGL"));
+    snapshot("workspace.png");
+    motion.set_active(false);
+    wait_for(|| status.text().ends_with("Paused"));
+    let initial = (picture.width(), texture());
+    window.set_default_size(1250, 810);
+    wait_for(|| picture.width() != initial.0 && texture() != initial.1);
+    motion.set_active(true);
+    assert!(Appearance::load(&store).unwrap().motion);
+    window.close();
+}
+
+#[test]
 #[ignore = "requires a GTK display; run locally on Wayland or under Xvfb"]
 fn desktop_commits_real_operator_actions() {
     gtk::init().unwrap();

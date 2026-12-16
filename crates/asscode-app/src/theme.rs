@@ -9,6 +9,8 @@ use std::{
 };
 
 pub struct Material {
+    /// Mineral Glass optical model. The saved picker order predates this renderer.
+    pub model: u32,
     pub name: &'static str,
     pub tint: &'static str,
     accent: &'static str,
@@ -17,22 +19,36 @@ pub struct Material {
 }
 
 pub const MATERIALS: &[Material] = &[
-    Material { name: "Black OpalGL", tint: "#202340", accent: "#87b6f8", highlight: "#ad87ec", light: false },
-    Material { name: "Classic Glass", tint: "#283748", accent: "#9abbec", highlight: "#c7ddf0", light: false },
-    Material { name: "LiquidGL", tint: "#203b50", accent: "#83d0ed", highlight: "#9fe4dd", light: false },
-    Material { name: "Milky OpalGL", tint: "#e3e4ee", accent: "#375481", highlight: "#b992d4", light: true },
-    Material { name: "JadeGL", tint: "#b9d7cb", accent: "#245943", highlight: "#6cb99b", light: true },
-    Material { name: "PatinaGL", tint: "#264038", accent: "#84d4bc", highlight: "#cd8d63", light: false },
-    Material { name: "SapphireGL", tint: "#18294c", accent: "#97b5ff", highlight: "#8376e1", light: false },
-    Material { name: "RubyGL", tint: "#452232", accent: "#ffc2d4", highlight: "#e16c9a", light: false },
-    Material { name: "AmberGL", tint: "#503723", accent: "#ffcf8d", highlight: "#d88f42", light: false },
-    Material { name: "LabradoriteGL", tint: "#273a46", accent: "#90d5ea", highlight: "#89a4ed", light: false },
-    Material { name: "ObsidianGL", tint: "#201e2a", accent: "#bcb0df", highlight: "#7f71a3", light: false },
-    Material { name: "FluoriteGL", tint: "#d2cfeb", accent: "#52397c", highlight: "#aa92d0", light: true },
-    Material { name: "AgateGL", tint: "#e0cdb3", accent: "#6c4420", highlight: "#ca9b62", light: true },
-    Material { name: "SlimeGL", tint: "#203b28", accent: "#b9ec8c", highlight: "#58bf75", light: false },
-    Material { name: "RiptideGL", tint: "#17394a", accent: "#85dfdb", highlight: "#52aacf", light: false },
-    Material { name: "RetroGL", tint: "#252d30", accent: "#acf0a0", highlight: "#6bbc7b", light: false },
+    Material { model: 3, name: "Black OpalGL", tint: "#202340", accent: "#87b6f8", highlight: "#ad87ec", light: false },
+    Material {
+        model: 0,
+        name: "Classic Glass",
+        tint: "#283748",
+        accent: "#9abbec",
+        highlight: "#c7ddf0",
+        light: false,
+    },
+    Material { model: 1, name: "LiquidGL", tint: "#203b50", accent: "#83d0ed", highlight: "#9fe4dd", light: false },
+    Material { model: 2, name: "Milky OpalGL", tint: "#e3e4ee", accent: "#375481", highlight: "#b992d4", light: true },
+    Material { model: 4, name: "JadeGL", tint: "#b9d7cb", accent: "#245943", highlight: "#6cb99b", light: true },
+    Material { model: 5, name: "PatinaGL", tint: "#264038", accent: "#84d4bc", highlight: "#cd8d63", light: false },
+    Material { model: 6, name: "SapphireGL", tint: "#18294c", accent: "#97b5ff", highlight: "#8376e1", light: false },
+    Material { model: 12, name: "RubyGL", tint: "#452232", accent: "#ffc2d4", highlight: "#e16c9a", light: false },
+    Material { model: 7, name: "AmberGL", tint: "#503723", accent: "#ffcf8d", highlight: "#d88f42", light: false },
+    Material {
+        model: 8,
+        name: "LabradoriteGL",
+        tint: "#273a46",
+        accent: "#90d5ea",
+        highlight: "#89a4ed",
+        light: false,
+    },
+    Material { model: 9, name: "ObsidianGL", tint: "#201e2a", accent: "#bcb0df", highlight: "#7f71a3", light: false },
+    Material { model: 10, name: "FluoriteGL", tint: "#d2cfeb", accent: "#52397c", highlight: "#aa92d0", light: true },
+    Material { model: 11, name: "AgateGL", tint: "#e0cdb3", accent: "#6c4420", highlight: "#ca9b62", light: true },
+    Material { model: 13, name: "SlimeGL", tint: "#203b28", accent: "#b9ec8c", highlight: "#58bf75", light: false },
+    Material { model: 14, name: "RiptideGL", tint: "#17394a", accent: "#85dfdb", highlight: "#52aacf", light: false },
+    Material { model: 15, name: "RetroGL", tint: "#252d30", accent: "#acf0a0", highlight: "#6bbc7b", light: false },
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -42,13 +58,14 @@ pub struct Appearance {
     pub opacity: f64,
     pub contrast: u32,
     pub glass: bool,
+    pub motion: bool,
     /// The side panel is folded away (logo button in the title bar, or F9).
     pub side_panel_hidden: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { material: 0, opacity: 72.0, contrast: 0, glass: true, side_panel_hidden: false }
+        Self { material: 0, opacity: 72.0, contrast: 0, glass: true, motion: true, side_panel_hidden: false }
     }
 }
 
@@ -142,6 +159,15 @@ pub fn stylesheet(appearance: &Appearance, composited: bool) -> String {
         "#a2c7ff"
     };
     let alpha = if composited && appearance.glass { appearance.opacity / 100.0 } else { 1.0 };
+    // Retain the material's relief in the reading panes. A forced opposite
+    // text polarity needs more backing than the material's intended ink.
+    let card = if light != material.light {
+        0.82
+    } else if light {
+        0.54
+    } else {
+        0.20 + 0.28 * appearance.opacity / 100.
+    };
     let sheen = format!(
         "linear-gradient(140deg, alpha({}, 0.20), alpha({}, 0.06) 52%, transparent 76%)",
         material.highlight, accent
@@ -157,8 +183,14 @@ window.asscode {{
     border-radius: 15px;
 }}
 .asscode headerbar {{ background: alpha({surface}, 0.74); border-bottom: 1px solid alpha({edge}, 0.26); color: {ink}; }}
-.asscode .sidebar {{ background: alpha({surface}, 0.64); border-right: 1px solid alpha({edge}, 0.24); }}
-.asscode .material-card {{ background: alpha({surface}, 0.73); border: 1px solid alpha({edge}, 0.29); border-radius: 12px; }}
+.asscode .mineral-workspace {{
+    background: linear-gradient(to bottom, alpha({neutral}, 0.86), alpha({neutral}, 0.68) 76px,
+        transparent 125px, transparent 82%, alpha({neutral}, 0.82) 95%);
+}}
+.asscode .sidebar {{ background: alpha({surface}, 0.62); border-right: 1px solid alpha({edge}, 0.24); }}
+.asscode .material-card {{ background: alpha({surface}, {card:.2}); border: 1px solid alpha({edge}, 0.29); border-radius: 12px; }}
+.asscode .material-card .material-card {{ background: alpha({surface}, 0.14); }}
+.asscode .mineral-controls {{ background: alpha({surface}, 0.86); padding: 20px; }}
 .asscode list, .asscode scrolledwindow, .asscode textview, .asscode textview text {{ background-color: transparent; color: {ink}; }}
 .asscode list row {{ border-radius: 8px; padding: 6px 9px; margin: 2px 3px; color: {ink}; }}
 .asscode list row:hover {{ background: alpha({accent}, 0.12); }}
@@ -167,6 +199,13 @@ window.asscode {{
     color: {ink}; background-color: alpha({neutral}, 0.52);
     border: 1px solid alpha({edge}, 0.30); border-radius: 8px;
 }}
+/* A desktop theme's white button gradient otherwise covers the material
+   and makes light ink invisible. Scope this below the native title bar. */
+.asscode .mineral-workspace button, .asscode .mineral-workspace entry {{
+    background-image: none; text-shadow: none; box-shadow: none;
+}}
+.asscode .sidebar button {{ min-height: 23px; padding: 3px 8px; }}
+.asscode .mineral-workspace scale value {{ color: {ink}; }}
 .asscode button:checked, .asscode button.suggested-action {{
     background-color: alpha({accent}, 0.22); border-color: alpha({accent}, 0.60); color: {ink};
 }}

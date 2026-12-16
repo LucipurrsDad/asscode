@@ -376,6 +376,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     theme::apply(&provider, &appearance.borrow(), supported);
 
     let shell = horizontal(0);
+    shell.add_css_class("mineral-workspace");
     let sidebar = vertical(8);
     sidebar.set_width_request(182);
     sidebar.add_css_class("sidebar");
@@ -823,29 +824,41 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     composer.append(&save_row);
     let composing_json = Rc::new(Cell::new(false));
 
-    let appearance_view = vertical(10);
-    margins(&appearance_view, 17);
+    let appearance_view = vertical(13);
+    appearance_view.set_halign(gtk::Align::Start);
+    appearance_view.set_valign(gtk::Align::Start);
+    appearance_view.set_width_request(424);
     appearance_view.add_css_class("material-card");
+    appearance_view.add_css_class("mineral-controls");
     stack.add_named(&appearance_view, Some("appearance"));
     appearance_view.append(&label("Mineral Glass", "detail-title"));
-    appearance_view.append(&label("The window requests the compositor’s background effect. Choose the actual optical material in KDE. These palettes coordinate the entire GTK interface.", "muted"));
+    let shader_status = label("Preparing the material…", "muted");
+    shader_status.set_widget_name("shader-status");
+    shader_status.set_max_width_chars(42);
+    appearance_view.append(&shader_status);
     let material_names: Vec<_> = MATERIALS.iter().map(|material| material.name).collect();
     let materials = gtk::DropDown::from_strings(&material_names);
     materials.set_widget_name("material-picker");
     materials.set_selected(appearance.borrow().material as u32);
-    labelled(&appearance_view, "Material palette", &materials);
+    materials.set_hexpand(true);
+    labelled(&appearance_view, "Material shader", &materials);
+    let motion = gtk::Switch::builder().active(appearance.borrow().motion).build();
+    motion.set_widget_name("shader-motion");
+    labelled(&appearance_view, "Animate material", &motion);
     let contrast = gtk::DropDown::from_strings(&["Automatic", "Light text", "Dark text"]);
     contrast.set_selected(appearance.borrow().contrast);
+    contrast.set_hexpand(true);
     labelled(&appearance_view, "Text contrast", &contrast);
     let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 35.0, 100.0, 1.0);
     opacity.set_value(appearance.borrow().opacity);
     opacity.set_draw_value(true);
     opacity.set_hexpand(true);
-    labelled(&appearance_view, "Window tint opacity (%)", &opacity);
+    labelled(&appearance_view, "Window tint (%)", &opacity);
     let enabled = gtk::Switch::builder().active(appearance.borrow().glass).build();
     labelled(&appearance_view, "Compositor glass", &enabled);
     let appearance_state = label("Checking compositor support…", "muted");
     appearance_state.set_widget_name("compositor-state");
+    appearance_state.set_max_width_chars(44);
     appearance_view.append(&appearance_state);
     let desktop_effects = gtk::Button::with_label("Open KDE Desktop Effects");
     desktop_effects.set_halign(gtk::Align::Start);
@@ -871,6 +884,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             apply_appearance(&|state| state.material = material);
         }
     });
+    let apply_appearance = appearance_signal.clone();
+    motion.connect_active_notify(move |widget| apply_appearance(&|state| state.motion = widget.is_active()));
     let apply_appearance = appearance_signal.clone();
     contrast
         .connect_selected_notify(move |widget| apply_appearance(&|state| state.contrast = widget.selected().min(2)));
@@ -2056,6 +2071,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         reviewer.set_selected(0);
         repository.set_text("");
     });
+    let shell = crate::mineral::workspace(&win, &shell, Rc::clone(&appearance), &shader_status, supported);
     win.set_child(Some(&shell));
 
     let widgets = Widgets {
@@ -2223,19 +2239,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         let key = (appearance.material, appearance.opacity, appearance.contrast, appearance.glass, supported);
         if theme_key != Some(key) {
             theme::apply(&provider, &appearance, supported);
+            enabled.set_sensitive(supported);
             appearance_state.set_text(if supported && appearance.glass {
-                "Compositor backdrop enabled. The actual material follows KDE Desktop Effects."
+                "Compositor backdrop enabled. Lower the tint to let more of the desktop through."
             } else if supported {
-                "Compositor backdrop disabled for AssCode."
+                "Desktop blur is off. The material stays opaque."
             } else {
-                "Compositor blur is unavailable. AssCode is using the selected solid palette."
+                "Desktop blur is unavailable. The material stays opaque."
             });
             theme_key = Some(key);
         }
         glib::ControlFlow::Continue
     });
     if let Some(path) = preview {
-        let app = app.clone();
         let win = win.clone();
         let shell = shell.clone();
         glib::timeout_add_local_once(Duration::from_millis(1100), move || {
@@ -2243,7 +2259,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 eprintln!("Could not capture GTK preview: {error:#}");
                 std::process::exit(1);
             }
-            app.quit();
+            win.close();
         });
     }
     let closing = closer;
@@ -2451,7 +2467,7 @@ impl Widgets {
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
             PAGE_USAGE => "Usage Meter readings for Claude and OpenAI.".into(),
             PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),
-            _ => "App-wide palettes, contrast, and GTK translucency.".into(),
+            _ => "Choose a material for the whole workspace. Changes are saved automatically.".into(),
         };
         self.heading.set_text(&heading);
         if is_task_page(control.page)

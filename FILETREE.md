@@ -10,7 +10,28 @@ asscode/
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
 │   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), shared context settings (context_ui.rs), the GitHub page and sign-in (github_ui.rs), messages models show or speak (announce.rs), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
-│   │   └── src/backend/automatic.rs # The high, normal and low priority folders, and Automatic self assign
+│   │   ├── src/backend/automatic.rs # The high, normal and low priority folders, and Automatic self assign
+│   │   ├── build.rs            # Compile three Vulkan shaders and the native material renderer
+│   │   ├── src/mineral.rs      # GTK background, worker lifetime, pause and frame scheduling
+│   │   ├── src/mineral/
+│   │   │   ├── renderer.rs     # Logical sizes, Vulkan bindings and embedded QuickJS animation host
+│   │   │   └── vulkan.cpp      # Offscreen device, backdrop and specialized material pipelines
+│   │   └── assets/mineral/
+│   │       ├── README.md       # Upstream revision, credit, build and hardware test
+│   │       ├── pane.vert       # Full-screen triangle for both passes
+│   │       ├── showcase.frag   # Animated Chapter I demo artwork
+│   │       ├── pane.frag       # Presets, uniforms, lens and material dispatch
+│   │       └── upstream/
+│   │           ├── {distort,highlight}.glsl # Classic lens and edge lighting
+│   │           ├── optical-{backdrop,material}.glsl # Colour transfer, sampling and optical models
+│   │           ├── {liquid,opal,mineral,geological}-material.glsl # Surface shaders
+│   │           ├── {fleck-optics,gemstone-optics,crystal-plates,gem-cut}.glsl # Inclusions, facets and plates
+│   │           ├── {animated-material,slime,riptide,retro}.glsl # Living materials and their shared host
+│   │           ├── slime-eyes.js  # Eye poses and gaze
+│   │           ├── retro-games.js # Fixed-step arcade simulations
+│   │           ├── NOTICE.md      # Mineral Glass attribution
+│   │           ├── {GPL-2.0,AGPL-3.0}.txt # Upstream license texts
+│   │           └── {QuickJS,rquickjs}-LICENSE # Embedded ECMAScript engine and bindings notices
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions; progress.rs (qualify rows)
 │   ├── asscode-context/       # Shared context from other apps: built-in rules (lib.rs), deny list (guard.rs), finding and reading files (read.rs), history search (history.rs)
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision, chats (chat.rs), evidence pages (evidence.rs)

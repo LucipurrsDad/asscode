@@ -10,6 +10,11 @@ From the repository root run `scripts/aur-publish.sh --check`. It checks `.SRCIN
 
 To select a new source revision, start with an already pushed, reviewed commit. Keep the subsequent packaging change separate. A commit cannot contain the hash of its own archive.
 
+For the first pin with the Mineral Glass renderer, add `vulkan-icd-loader` and `libstdc++` to `depends`,
+`vulkan-headers`, `shaderc` and `gcc` to `makedepends`, and include the material sources and license
+notices under `/usr/share/licenses/asscode/mineral` as in `scripts/package-tarball.sh`. Include the
+individual GPL-3.0-only, AGPL-3.0-or-later and MIT terms alongside the workspace license.
+
 ```bash
 revision=$(git rev-parse --verify 'HEAD^{commit}')
 archive="asscode-$revision.tar.gz"
@@ -31,7 +36,7 @@ Keep package tests enabled. The mock Ollama test needs permission to bind an eph
 
 Run `scripts/aur-publish.sh --check-gpu` on a Linux x86_64 machine with a hardware Vulkan compute device, Python 3.10+, `g++`, Vulkan headers and loader, `glslc` and `spirv-val`. It performs the standard source checks first. It compiles the local helper and shader in a temporary directory, then compares the Vulkan SHA-256 result for each regular file, the complete compressed archive and boundary vectors with Python's `hashlib.sha256`. A missing GPU, unsupported input, short result or mismatch fails the optional command. It never publishes.
 
-One invocation processes one message. SHA-256 chains blocks within each message, so large individual files limit parallelism. The optional verifier caps messages at 2 MiB minus 9 bytes, total uncompressed file data at 48 MiB and the batch at 8192 entries including test vectors and the archive. It reads regular files directly from the verified archive in memory. Users installing AssCode need none of the GPU tooling.
+One invocation processes one message. SHA-256 chains blocks within each message, so large individual files limit parallelism. The optional verifier caps messages at 2 MiB minus 9 bytes, total uncompressed file data at 48 MiB and the batch at 8192 entries including test vectors and the archive. It reads regular files directly from the verified archive in memory. The checksum helper and `spirv-val` are independent of the desktop renderer.
 
 ## GitHub releases
 
