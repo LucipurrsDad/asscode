@@ -327,6 +327,13 @@ pub fn last_check_count() -> usize {
     })
 }
 
+/// The saved record when this very build passed all its tools' checks (so they need not run again).
+pub fn current_tools(exe: &Path) -> Option<Record> {
+    let record = load()?;
+    let passed = record.protocol.passed && !record.tools.is_empty() && record.tools.values().all(|tool| tool.passed);
+    (passed && record.binary == digest(exe).ok()?).then_some(record)
+}
+
 pub fn run_with_progress(exe: &Path, progress: Option<Progress<'_>>) -> Result<Record> {
     let fixture = fixture()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;

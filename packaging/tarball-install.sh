@@ -39,17 +39,5 @@ Categories=Development;
 StartupNotify=true
 EOF
 printf 'AssCode installed in %s/bin.\n' "$prefix"
-report="$("$prefix/bin/asscode" qualify --tools-only 2>/dev/null || true)"
-off="$(printf '%s' "$report" | grep -o '"[a-z_]*":false' | cut -d'"' -f2 | grep -v -x -e protocol | paste -sd, - || true)"
-if [ -z "$report" ]; then
-    printf 'Tool qualification could not run; tools stay off. Details: %s/bin/asscode qualify --tools-only\n' "$prefix" >&2
-elif [ -n "$off" ]; then
-    printf 'AssCode tools qualified, except (off, they failed their checks here): %s. Details: %s/bin/asscode qualify --tools-only\n' "$off" "$prefix" >&2
-else
-    printf 'AssCode tools qualified for this build.\n'
-fi
-printf ':: Checking your claude / codex CLIs (asscode qualify; one small request on each plan you are signed in to)\n'
-if ! "$prefix/bin/asscode" qualify; then
-    printf 'Some checks failed or a CLI is not signed in yet; what failed stays off. Sign in, then run: asscode qualify\n' >&2
-fi
+printf 'Open it, sign in to Claude or Codex under Settings, and send a message: the first one for each provider runs a\nshort safety check inside the app.\n'
 printf 'Optional web search for models: %s/share/asscode/install-web-search.sh\n' "$prefix"

@@ -150,16 +150,21 @@ fn run() -> Result<()> {
             return asscode_mcp::qualify::serve_candidate(Path::new(config));
         }
         [action, options @ ..] if action == "qualify" => {
-            let tools_only = options.iter().any(|flag| flag == "--tools-only");
-            let json_out = options.iter().any(|flag| flag == "--json");
-            let rows = options.iter().any(|flag| flag == "--rows");
-            anyhow::ensure!(
-                options
-                    .iter()
-                    .all(|flag| ["--tools-only", "--json", "--rows"].contains(&flag.to_str().unwrap_or_default())),
-                "usage: asscode qualify [--tools-only] [--json | --rows]"
-            );
-            return qualify(tools_only, json_out, rows);
+            let usage = "usage: asscode qualify [--tools-only | --for claude|openai|ollama] [--json | --rows]";
+            let (mut tools_only, mut json_out, mut rows, mut only) = (false, false, false, None);
+            let mut options = options.iter();
+            while let Some(flag) = options.next() {
+                match flag.to_str().unwrap_or_default() {
+                    "--tools-only" => tools_only = true,
+                    "--json" => json_out = true,
+                    "--rows" => rows = true,
+                    "--for" => {
+                        only = Some(asscode_providers::Provider::parse(text(options.next().context(usage)?)?)?);
+                    }
+                    _ => bail!(usage),
+                }
+            }
+            return qualify(tools_only, json_out, rows, only);
         }
         [action, attempt, step] if action == "_provider" => {
             std::process::exit(supervisor::provider_worker(Path::new(attempt), text(step)?));
@@ -236,12 +241,16 @@ fn run() -> Result<()> {
 /// Run the MCP tool conformance suite against this binary, then (unless --tools-only) the provider CLI
 /// built-in-tools check, and save the qualification record. Exit 1 if anything required failed.
 /// Rows with progress bars on a terminal; JSON when asked for or when the output goes to a program.
-fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
+/// `only`: just what this provider needs. The tools' own checks are skipped when this build has passed them.
+fn qualify(tools_only: bool, json_out: bool, rows: bool, only: Option<asscode_providers::Provider>) -> Result<()> {
     let terminal = io::stdout().is_terminal();
     let pretty = !json_out && (terminal || rows);
     progress::set_live(terminal);
     let exe = env::current_exe()?;
-    let mut record = if pretty {
+    let known = only.and_then(|_| asscode_mcp::qualify::current_tools(&exe));
+    let mut record = if let Some(record) = known {
+        record
+    } else if pretty {
         println!(
             "{}",
             progress::bold(&format!(
@@ -297,6 +306,9 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
         let config = asscode_providers::Config::load()?;
         let mut clis = serde_json::Map::new();
         for provider in [asscode_providers::Provider::Claude, asscode_providers::Provider::OpenAi] {
+            if only.is_some_and(|only| only != provider) {
+                continue;
+            }
             // A provider's own temporary trouble (capacity, overload, rate limits) is not a verdict on the CLI:
             // try again a little later, up to twice, before recording anything.
             let transient = |report: &anyhow::Result<asscode_mcp::qualify::CliReport>| {
@@ -316,9 +328,9 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
                     // The model skipped writing its tool list (step 0 of the check prompt): not a verdict on the CLI.
                     || text.contains("listed []")
             };
-            let row = format!("{} CLI", provider.label());
+            let row = cli_row(provider.id());
             let probe = || {
-                let busy = pretty.then(|| progress::Busy::start(&row, "one small request on your plan"));
+                let busy = pretty.then(|| progress::Busy::start(row, "one small request on your plan"));
                 let report = asscode_providers::probe::builtin_tools(&config, provider, &exe);
                 if let Some(busy) = busy {
                     busy.stop();
@@ -326,13 +338,15 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
                 report
             };
             let mut report = probe();
-            for wait in [30, 90] {
+            // With the owner waiting for an answer, once and soon.
+            for wait in if only.is_some() { &[10][..] } else { &[30, 90][..] } {
+                let wait = *wait;
                 if !transient(&report) {
                     break;
                 }
                 if pretty {
                     progress::finish(
-                        &row,
+                        row,
                         false,
                         &format!("temporary trouble on {}'s side; trying again in {wait} s", provider.label()),
                     );
@@ -345,7 +359,7 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
             if pretty {
                 match &report {
                     Ok(report) => progress::finish(
-                        &row,
+                        row,
                         report.passed,
                         &if report.passed {
                             report.version.clone()
@@ -356,13 +370,11 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
                         },
                     ),
                     Err(error) if format!("{error:#}").contains("plan admission refused") => progress::skip(
-                        &row,
+                        row,
                         "not checked: no plan-limit reading (the Usage Meter is not querying plan limits; nothing was sent)",
                     ),
-                    Err(error) if optional_miss(error) => {
-                        progress::skip(&row, &format!("skipped, optional: {error:#}"))
-                    }
-                    Err(error) => progress::finish(&row, false, &format!("{error:#}")),
+                    Err(error) if optional_miss(error) => progress::skip(row, &format!("skipped, optional: {error:#}")),
+                    Err(error) => progress::finish(row, false, &format!("{error:#}")),
                 }
             }
             let value = match &report {
@@ -410,7 +422,7 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
         let mut usable = Vec::new();
         let mut unused = Vec::new();
         for (id, cli) in summary["clis"].as_object().into_iter().flatten() {
-            let name = if id == "claude" { "Claude CLI" } else { "OpenAI CLI" };
+            let name = cli_row(id);
             if cli["passed"] == true {
                 usable.push(name.to_string());
             } else if let Some(error) = cli["error"].as_str() {
@@ -472,6 +484,11 @@ fn qualify(tools_only: bool, json_out: bool, rows: bool) -> Result<()> {
 }
 
 /// A CLI check that could not run because the CLI is not set up: an optional provider, not a failure.
+/// The CLI by its product and the command it is run as.
+fn cli_row(id: &str) -> &'static str {
+    if id == "claude" { "Claude Code (claude)" } else { "Codex (codex)" }
+}
+
 fn optional_miss(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_ascii_lowercase();
     ["not installed", "not signed in", "not logged in", "log in", "login", "sign in"]

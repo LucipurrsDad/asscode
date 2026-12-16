@@ -1132,7 +1132,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
 
-    settings_view.append(&label("Claude sign-in", "detail-title"));
+    let sign_ins = label("Claude sign-in", "detail-title");
+    settings_view.append(&sign_ins);
     let claude_state = label("Checking…", "muted");
     claude_state.set_widget_name("claude-login-state");
     claude_state.set_wrap(true);
@@ -1372,40 +1373,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                         Err(finished) => {
                             button.set_sensitive(true);
                             if finished {
-                                // Prove Codex with this build before it is used (one small request on the ChatGPT plan).
-                                codex_state.set_text("Signed in. Checking that Codex keeps its own tools off and AssCode's tools work through it…");
-                                let (send, receive) = mpsc::channel();
-                                thread::spawn(move || {
-                                    let result = asscode_providers::asscode_exe()
-                                        .ok_or_else(|| "the asscode command is not installed".to_owned())
-                                        .and_then(|exe| {
-                                            std::process::Command::new(exe).arg("qualify").output().map_err(|error| error.to_string())
-                                        })
-                                        .map(|output| {
-                                            let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-                                            summary["clis"]["openai"].clone()
-                                        });
-                                    let _ = send.send(result);
-                                });
-                                let codex_state = codex_state.clone();
-                                let check_codex = Rc::clone(&check_codex);
-                                let refresh = refresh.clone();
-                                glib::timeout_add_local(Duration::from_millis(300), move || match receive.try_recv() {
-                                    Ok(result) => {
-                                        match result {
-                                            Ok(openai) if openai["passed"] == true && openai["tools_through_mcp"] == true => check_codex(),
-                                            Ok(openai) => codex_state.set_text(&format!(
-                                                "Signed in, but Codex did not pass AssCode's check, so it is not used: {}",
-                                                openai["error"].as_str().map(String::from).unwrap_or_else(|| openai.to_string())
-                                            )),
-                                            Err(error) => codex_state.set_text(&format!("Signed in, but the check could not run: {error}")),
-                                        }
-                                        refresh.emit_clicked();
-                                        glib::ControlFlow::Break
-                                    }
-                                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                                    Err(_) => glib::ControlFlow::Break,
-                                });
+                                // Its safety check runs by itself with the first message or job that uses it.
+                                check_codex();
+                                refresh.emit_clicked();
                             } else {
                                 codex_state.set_text("The Codex sign-in did not finish. Try again.");
                             }
@@ -1504,10 +1474,37 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         });
     }
 
+    let away: Rc<RefCell<Vec<asscode_providers::Status>>> = Rc::default();
+    // Claude and Codex have to be signed in before anything goes to them.
+    let gate = {
+        let settings_nav =
+            nav.iter().zip(&nav_pages).find(|(_, page)| **page == PAGE_SETTINGS).map(|(item, _)| item.clone());
+        let (view, sign_ins) = (settings_view.clone(), sign_ins.clone());
+        crate::sign_in::Gate::new(
+            win.clone(),
+            Rc::new(move || {
+                if let Some(nav) = &settings_nav {
+                    nav.set_active(true);
+                }
+                // Once Settings is laid out: scroll to the sign-ins.
+                let (view, sign_ins) = (view.clone(), sign_ins.clone());
+                glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                    if let (Some(scroll), Some(at)) = (
+                        view.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>(),
+                        sign_ins.compute_point(&view, &gtk::graphene::Point::zero()),
+                    ) {
+                        scroll.vadjustment().set_value(f64::from(at.y()));
+                    }
+                });
+            }),
+        )
+    };
     let chat_page = crate::chat_ui::build(
         store.clone(),
         win.clone(),
         Rc::clone(&providers),
+        Rc::clone(&away),
+        gate.clone(),
         {
             let controls = Rc::clone(&controls);
             Rc::new(move || {
@@ -1986,9 +1983,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let submit_brief = Rc::clone(&brief_path);
     let submit_notice = notice.clone();
     let submit_tools = use_tools.clone();
+    let submit_gate = gate.clone();
+    let submit_away = Rc::clone(&away);
     submit.connect_clicked(move |_| {
         let content = edit_text(&submit_input);
         if !composing_json.get() && submit_provider.selected() == 0 {
+            // Nothing is set up yet: start with a sign-in.
+            let first = submit_away.borrow().first().and_then(|status| {
+                asscode_providers::Provider::parse(&status.provider).ok().filter(|_| chosen.borrow().is_empty())
+            });
+            if let Some(provider) = first {
+                submit_gate.check(provider, |_| {});
+                return;
+            }
             show_notice(
                 &submit_notice,
                 Err(anyhow::anyhow!("Choose a provider (Claude, OpenAI or Ollama) before queueing.")),
@@ -2006,10 +2013,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 (status.provider.clone(), status.models.get(model.selected() as usize).cloned().unwrap_or_default())
             })
             .unwrap_or_default();
-        dispatch(if composing_json.get() {
-            Action::TaskJson(content)
+        if composing_json.get() {
+            dispatch(Action::TaskJson(content));
         } else {
-            Action::Local {
+            let wanted = asscode_providers::Provider::parse(&provider);
+            let job = Action::Local {
                 title: submit_title.text().to_string(),
                 prompt: content,
                 provider,
@@ -2024,8 +2032,21 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 priority: priority.selected().min(2) as i32,
                 brief: submit_brief.borrow().clone(),
                 use_tools: submit_tools.is_active(),
+            };
+            let (dispatch, reviewer, repository) = (dispatch.clone(), reviewer.clone(), repository.clone());
+            let queue = move || {
+                dispatch(job);
+                reviewer.set_selected(0);
+                repository.set_text("");
+            };
+            match wanted {
+                Ok(provider) => {
+                    submit_gate.check(provider, move |_| queue());
+                }
+                Err(_) => queue(),
             }
-        });
+            return;
+        }
         reviewer.set_selected(0);
         repository.set_text("");
     });
@@ -2096,6 +2117,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     .iter()
                     .filter(|status| !status.available)
                     .map(|status| format!("{} ({})", status.label, status.note))
+                    .collect();
+                *away.borrow_mut() = list
+                    .iter()
+                    .filter(|status| !status.available && status.provider != asscode_providers::Provider::Ollama.id())
+                    .cloned()
                     .collect();
                 *providers.borrow_mut() = list.into_iter().filter(|status| status.available).collect();
                 let names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();

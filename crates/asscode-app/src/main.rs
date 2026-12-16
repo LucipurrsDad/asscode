@@ -9,6 +9,7 @@ mod glass;
 mod memory_ui;
 mod notify;
 mod questions_ui;
+mod sign_in;
 mod theme;
 mod ui;
 

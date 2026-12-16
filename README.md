@@ -52,8 +52,7 @@ before building. Review the recipe and its source revision before installing. Th
 bytes but cannot identify who published the recipe. GitHub release binaries have separate SHA-256 files
 and keyless GitHub Actions provenance. No personal GPG key or GPU is required. See [release checks](docs/releasing.md).
 
-Then, once per user and after every update: `asscode qualify --tools-only` (checks the tools against this build), sign
-in to the CLIs you use (`claude`, `codex`) and run `asscode qualify`.
+Then open AssCode, sign in to Claude or Codex under **Settings** and send a message.
 
 ## What you need
 
@@ -104,8 +103,10 @@ answer yes when a model asks).
 glass look; the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
 
-Installing (below) runs `asscode qualify` for you: it tests every tool and checks each CLI you have, and AssCode
-only offers what passed. Run it again after updating `claude` or `codex`.
+Installing only installs. The first message or job for a provider runs a short safety check inside the app (a minute or
+two, one small request on that plan), shows that it is running, and then goes ahead by itself. If you are not signed in
+yet, AssCode says so first and opens the sign-in in Settings. The check runs again by itself after AssCode, `claude` or
+`codex` is updated. `asscode qualify` in a terminal runs the whole check by hand.
 
 ## Build and verify
 
@@ -309,8 +310,8 @@ marked approval-required wait for you on the Approvals page. Every file change i
 The **Settings** page (everything off by default) lets bash use the network, and lets the model use your own MCP
 servers from the policy, for example an Unreal editor's EngineWire; when a command needs network while it is off,
 AssCode asks you. The CLIs' own tools stay off. Nothing is offered until it
-has passed `asscode qualify` for this exact build and this exact CLI version; after updating `claude` or `codex`,
-run `asscode qualify` again. Details: [docs/tools.md](docs/tools.md).
+has passed the safety check for this exact build and this exact CLI version, which runs by itself with the first
+message after an update. Details: [docs/tools.md](docs/tools.md).
 
 Run the GTK operator-action test on a display with
 `cargo test --locked -p asscode-app -- --ignored`. On headless Linux use

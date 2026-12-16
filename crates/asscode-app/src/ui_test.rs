@@ -470,6 +470,47 @@ fn desktop_commits_real_operator_actions() {
         );
         chat_provider.set_selected(0);
     }
+    // Codex is offered before it is set up. Sending to it asks for the sign-in, sends nothing, keeps the text and leads
+    // to Settings.
+    let away = (1..chat_provider.model().unwrap().n_items()).find(|index| {
+        let name = chat_provider.model().unwrap().item(*index).and_downcast::<gtk::StringObject>().unwrap().string();
+        name.ends_with("(not signed in yet)")
+    });
+    if let Some(index) = away {
+        let chats = asscode_core::chat::list(&store).len();
+        chat_provider.set_selected(index);
+        input.buffer().set_text("Keep this text.");
+        widget::<gtk::Button>(&root, "chat-send").emit_clicked();
+        let dialog = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .find(|window| window.widget_name() == "sign-in-dialog" && window.is_visible())
+        };
+        wait_for(|| dialog().is_some());
+        if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SIGN_IN") {
+            let dialog = dialog().unwrap().downcast::<gtk::Window>().unwrap();
+            let paintable = gtk::WidgetPaintable::new(dialog.child().as_ref());
+            wait_for(|| paintable.intrinsic_width() > 0);
+            let (width, height) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+            let node = snapshot.to_node().unwrap();
+            dialog.native().unwrap().renderer().unwrap().render_texture(node, None).save_to_png(path).unwrap();
+        }
+        let text = || {
+            let buffer = input.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
+        };
+        assert_eq!(text(), "Keep this text.");
+        assert_eq!(asscode_core::chat::list(&store).len(), chats, "nothing was sent");
+        widget::<gtk::Button>(&dialog().unwrap(), "sign-in-open").emit_clicked();
+        wait_for(|| dialog().is_none() && widget::<gtk::Label>(&root, "claude-login-state").is_mapped());
+        assert_eq!(text(), "Keep this text.");
+        widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
+        wait_for(|| input.is_mapped());
+        input.buffer().set_text("");
+        chat_provider.set_selected(0);
+    }
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_CHAT") {
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();

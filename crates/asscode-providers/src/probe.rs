@@ -59,6 +59,7 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
         bail!("Ollama has no CLI to check");
     }
     let version = crate::cli_version(provider)?;
+    crate::ready::reachable(provider)?;
     admission::admit(config, provider, None).context("plan admission refused the check")?;
     let fixture = asscode_mcp::qualify::fixture()?;
     let run_dir = fixture.root.join("run");
@@ -127,6 +128,10 @@ pub fn builtin_tools(config: &Config, provider: Provider, _asscode: &Path) -> Re
     let mut check = |name: &str, passed: bool, detail: String| checks.push(Case { name: name.into(), passed, detail });
     let (answer, observed) = match outcome {
         Ok(observed) => (observed.answer.clone(), Some(observed)),
+        // No network, a server's trouble, a crash: nothing was learned about the CLI, so nothing is recorded.
+        Err(Stop::Failed(error)) if error.downcast_ref::<crate::BuiltinUse>().is_none() => {
+            return Err(error.context("the check could not be completed"));
+        }
         Err(Stop::Failed(error)) => {
             // claude()/codex() stop the run the moment a built-in tool appears: that is a failed check.
             check("no built-in tool appeared", false, format!("{error:#}"));

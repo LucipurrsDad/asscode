@@ -16,6 +16,4 @@ asscode-mcp.workspace = true
 asscode-context.workspace = true
 asscode-policy.workspace = true
 asscode-store.workspace = true
-
-[dev-dependencies]
 tempfile = "3"

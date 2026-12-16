@@ -12,7 +12,9 @@ mod http;
 pub mod local_tools;
 pub mod probe;
 mod process;
+mod ready;
 pub use process::find as find_program;
+pub use ready::{CHECKING, ensure_ready, sign_in_needed};
 
 use anyhow::{Context, Result, bail, ensure};
 use asscode_context::{
@@ -316,10 +318,7 @@ pub fn claude_login() -> Result<std::process::Child> {
 fn claude_auth(exe: &Path) -> Result<String> {
     let output = process::run_captured(exe, &["auth", "status"], Duration::from_secs(15))?;
     let status: Value = serde_json::from_str(output.trim()).context("unexpected `claude auth status` output")?;
-    ensure!(
-        status["loggedIn"] == true,
-        "the claude CLI is not signed in; run `claude` and sign in with your Claude plan"
-    );
+    ensure!(status["loggedIn"] == true, "Claude is not signed in yet: press Log in to Claude on the Settings page");
     match status["authMethod"].as_str() {
         Some("claude.ai") => Ok("Claude plan (claude.ai login)".into()),
         Some(other) => bail!(
@@ -337,7 +336,7 @@ fn codex_auth(exe: &Path) -> Result<String> {
     } else if text.to_ascii_lowercase().contains("api key") {
         bail!("the codex CLI is signed in with an API key, which bills per token; run `codex login` with ChatGPT")
     } else {
-        bail!("Codex is not signed in for AssCode yet: press Log in to Codex on the Settings page ({text})")
+        bail!("Codex is not signed in for AssCode yet: press Log in to Codex on the Settings page")
     }
 }
 
@@ -620,75 +619,24 @@ pub fn cli_version(provider: Provider) -> Result<String> {
     Ok(process::run_captured(&exe, &["--version"], Duration::from_secs(15))?.trim().to_owned())
 }
 
-/// Run `asscode qualify` for this build and the installed CLIs, once at a time across jobs (a lock next to the
-/// record); a job that waited for another job's run uses its result. Errors leave the record as it was.
-fn qualify_now() {
-    let Some(exe) = asscode_exe() else { return };
-    let Some(record) = asscode_mcp::qualify::record_path() else { return };
-    let _ = record.parent().map(fs::create_dir_all);
-    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(record.with_extension("lock"));
-    let Ok(lock) = lock else { return };
-    if lock.lock().is_err() {
-        return;
+/// A CLI did something AssCode had switched off or not allowed. Only this counts against a CLI in the built-in-tools
+/// check; every other error (no network, a server's trouble) says nothing about it.
+#[derive(Debug)]
+pub struct BuiltinUse(String);
+
+impl BuiltinUse {
+    fn error(text: String) -> anyhow::Error {
+        anyhow::Error::new(Self(text))
     }
-    let before = fs::metadata(&record).and_then(|meta| meta.modified()).ok();
-    let started = std::time::SystemTime::now();
-    // Another job may have finished a run while this one waited for the lock.
-    if before.is_some_and(|time| started.duration_since(time).is_ok_and(|age| age < Duration::from_secs(60))) {
-        return;
-    }
-    let _ = std::process::Command::new(exe)
-        .args(["qualify", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
-/// This CLI version must have passed AssCode's built-in-tools check (`asscode qualify`).
-fn cli_qualified(provider: Provider, with_tools: bool) -> std::result::Result<(), Stop> {
-    let version = cli_version(provider).map_err(|error| Stop::Blocked(format!("{error:#}")))?;
-    let record = asscode_mcp::qualify::load().unwrap_or_default();
-    let binary = asscode_exe().and_then(|exe| asscode_mcp::qualify::digest(&exe).ok());
-    cli_verdict(&record, provider, &version, binary.as_deref(), with_tools)
-}
-
-/// What the record says about this CLI version with the build that is running (`binary`, its SHA-256). A record of
-/// another build says nothing, however well that one did: the caller then checks this one.
-fn cli_verdict(
-    record: &asscode_mcp::qualify::Record,
-    provider: Provider,
-    version: &str,
-    binary: Option<&str>,
-    with_tools: bool,
-) -> std::result::Result<(), Stop> {
-    let proven = |report: &&asscode_mcp::qualify::CliReport| {
-        !report.binary.is_empty()
-            && report.binary == record.binary
-            && binary.is_none_or(|binary| binary == report.binary)
-    };
-    match record.clis.get(provider.id()).filter(proven) {
-        Some(report)
-            if report.version == version
-                && report.passed
-                && (!with_tools || report.tools.values().any(|works| *works)) =>
-        {
-            Ok(())
-        }
-        Some(report) if report.version == version && report.passed => Err(Stop::Blocked(format!(
-            "{} {version} keeps its built-in tools off, but AssCode's tools did not work through it in the check; run `asscode qualify`",
-            provider.label()
-        ))),
-        Some(report) if report.version == version => Err(Stop::Blocked(format!(
-            "{} {version} FAILED AssCode's built-in-tools check; it is not used until a version passes (see `asscode qualify`)",
-            provider.label()
-        ))),
-        _ => Err(Stop::Blocked(format!(
-            "{} {version} has not been checked yet (it may be new): run `asscode qualify` before using it",
-            provider.label()
-        ))),
+impl std::fmt::Display for BuiltinUse {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
     }
 }
+
+impl std::error::Error for BuiltinUse {}
 
 /// Run a job in `dir` (a fresh private attempt directory). Text appears in `dir/stream.txt` as it arrives; the
 /// answer is written to `dir/result.json` as `{"answer", "provider", "model"}`.
@@ -705,17 +653,7 @@ pub fn run_chat(job: &Job, dir: &Path, workdir: &Path, session: &mut Session) ->
 fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> std::result::Result<String, Stop> {
     let config = Config::load().map_err(Stop::Failed)?;
     let model = job.model.as_deref().filter(|model| !model.is_empty() && *model != "default");
-    if job.provider != Provider::Ollama {
-        match cli_qualified(job.provider, job.tools.is_some()) {
-            // A CLI that updated itself, or a new AssCode build: check it now instead of refusing (one small request
-            // on each plan), then decide again on the new record.
-            Err(Stop::Blocked(reason)) if reason.contains("has not been checked yet") => {
-                qualify_now();
-                cli_qualified(job.provider, job.tools.is_some())?;
-            }
-            other => other?,
-        }
-    }
+    ensure_ready(job.provider, job.tools.is_some(), dir)?;
     if let Err(reason) = admission::admit(&config, job.provider, model) {
         return Err(Stop::Blocked(format!("{reason:#}")));
     }
@@ -1311,10 +1249,10 @@ pub fn claude(
                 if let Some(native) = listed.iter().find(|tool| !declared(tool)) {
                     process::stop(&mut child);
                     observed.init_tools = Some(listed.clone());
-                    return Err(Stop::Failed(anyhow::anyhow!(
+                    return Err(Stop::Failed(BuiltinUse::error(format!(
                         "Claude offered its built-in tool {native:?} at startup although AssCode switched built-in \
-                         tools off; the CLI has changed, so AssCode stopped before the model ran. Run `asscode qualify`."
-                    )));
+                         tools off; the CLI has changed, so AssCode stopped before the model ran."
+                    ))));
                 }
                 observed.init_tools = Some(listed);
                 observed.session = event["session_id"].as_str().map(String::from);
@@ -1355,15 +1293,15 @@ pub fn claude(
                             process::stop(&mut child);
                             observed.native_tool_uses.push(name.clone());
                             if name.starts_with("mcp__") {
-                                return Err(Stop::Failed(anyhow::anyhow!(
+                                return Err(Stop::Failed(BuiltinUse::error(format!(
                                     "Claude tried {name:?}, an MCP tool you did not allow (only the tools listed in the \
                                      policy's [mcp_servers] are); AssCode stopped the job."
-                                )));
+                                ))));
                             }
-                            return Err(Stop::Failed(anyhow::anyhow!(
+                            return Err(Stop::Failed(BuiltinUse::error(format!(
                                 "Claude used its built-in tool {name:?} although AssCode switched built-in tools off; \
-                                 AssCode stopped it. Run `asscode qualify`."
-                            )));
+                                 AssCode stopped it."
+                            ))));
                         }
                     }
                 }
@@ -1436,7 +1374,7 @@ pub fn codex_profile(mcp: Option<&Mcp>) -> String {
     let mut profile = String::from(
         "# Written by AssCode for one run and removed afterwards. Every tool-producing Codex feature is off;\n\
 # code mode fails closed without its host, so its remaining exec entry point cannot run anything.\n\
-web_search = \"disabled\"\n\n[features]\napps = false\nbrowser_use = false\nbrowser_use_external = false\n\
+approval_policy = \"never\"\nweb_search = \"disabled\"\n\n[features]\napps = false\nbrowser_use = false\nbrowser_use_external = false\n\
 computer_use = false\ngoals = false\nimage_generation = false\nplugins = false\nremote_plugin = false\n\
 shell_tool = false\nview_image = false\nsleep_tool = false\ntool_suggest = false\nin_app_browser = false\n\
 hooks = false\ncode_mode_host = false\nskill_mcp_dependency_install = false\n\n[agents]\nenabled = false\n\n\
@@ -1561,10 +1499,9 @@ pub fn codex(
             ) => {
                 process::stop(&mut child);
                 observed.native_tool_uses.push(kind.to_owned());
-                return Err(Stop::Failed(anyhow::anyhow!(
-                    "Codex used its built-in {kind} tool although AssCode switched built-in tools off; AssCode stopped \
-                     it. Run `asscode qualify`."
-                )));
+                return Err(Stop::Failed(BuiltinUse::error(format!(
+                    "Codex used its built-in {kind} tool although AssCode switched built-in tools off; AssCode stopped it."
+                ))));
             }
             (Some("item.completed"), "error") => {
                 observed.notices.push(item["message"].as_str().unwrap_or_default().to_owned());
@@ -1582,9 +1519,9 @@ pub fn codex(
                         }
                         None => {
                             process::stop(&mut child);
-                            return Err(Stop::Failed(anyhow::anyhow!(
+                            return Err(Stop::Failed(BuiltinUse::error(format!(
                                 "Codex called {server}.{tool}, which is not one of the MCP tools you allowed; AssCode stopped it"
-                            )));
+                            ))));
                         }
                     }
                 }
@@ -1605,6 +1542,8 @@ pub fn codex(
                     }
                 }
             }
+            // Codex says so while it reconnects by itself; when it gives up, `turn.failed` follows.
+            (Some("error"), _) if event["message"].as_str().is_some_and(|text| text.starts_with("Reconnecting")) => {}
             (Some("turn.failed") | Some("error"), _) => {
                 process::stop(&mut child);
                 let message = event["error"]["message"].as_str().or(event["message"].as_str()).unwrap_or("unknown");
@@ -1874,28 +1813,6 @@ mod launch_tests {
         assert!(instructions_from(Some(root.join("missing.md")), None).text.is_empty());
     }
 
-    /// A rebuilt or updated AssCode next to the old build's record once passed here and then had no tools: every chat
-    /// was refused, and the check that would have fixed it never started.
-    #[test]
-    fn a_record_of_another_build_asks_for_a_new_check() {
-        use asscode_mcp::qualify::{CliReport, Record};
-        let report = CliReport {
-            version: "2.1".into(),
-            binary: "old".into(),
-            passed: true,
-            tools: [("bash".to_owned(), true)].into(),
-            ..Default::default()
-        };
-        let record =
-            Record { binary: "old".into(), clis: [("claude".to_owned(), report)].into(), ..Default::default() };
-        let verdict = |version: &str, binary| cli_verdict(&record, Provider::Claude, version, Some(binary), true);
-        assert!(verdict("2.1", "old").is_ok());
-        for (version, binary) in [("2.1", "new"), ("2.2", "old")] {
-            let Err(Stop::Blocked(reason)) = verdict(version, binary) else { panic!("{version} {binary} passed") };
-            assert!(reason.contains("has not been checked yet"), "{reason}");
-        }
-    }
-
     /// The handoff's proof: six sources on, a repo with both CLAUDE.md and AGENTS.md.
     #[test]
     fn shared_apps_come_last_and_the_loaded_files_are_listed_in_order() {
@@ -2046,6 +1963,7 @@ mod launch_tests {
                 && !with_external.allows("mcp__other__unreal")
         );
         assert_eq!(profile["web_search"].as_str(), Some("disabled"));
+        assert_eq!(profile["approval_policy"].as_str(), Some("never"), "nobody is there to answer Codex");
         for feature in [
             "apps",
             "shell_tool",

@@ -1,5 +1,7 @@
 # Session
 
+**2026-12-16 — 1.0.7.** The owner's update to 1.0.6 hung for three minutes and then refused both Claude and Codex. Cause: pacman now runs install scripts without network; the qualification there waited for connections and saved both network errors as failed checks. Installing no longer checks anything; the first message or job for a provider does, inside the app, after the sign-in is confirmed. Checked with the real codex 0.178.0 against a stand-in model server: it ran AssCode's tools without asking for permission, and its own tool list is unchanged. Without network the check now ends in seconds and records nothing. Not tested: the new first-message check with a real plan.
+
 **2026-12-16 — 1.0.6.** The owner tested the app and accepted it for GitHub and the AUR. Contains the owner's earlier unreleased edits, shared context, Automatic self assign, the GitHub page and tell_owner. Both plan CLIs passed `asscode qualify` on the owner's machine with the build before tell_owner. The AUR recipe is pinned in a separate commit, as docs/releasing.md asks. `docs/github-review-push.md`, the AUR preflight notes and the EngineWire review stay local.
 
 **2026-12-16 — tell_owner, source only.** A model can show a notification and say it aloud, after the owner allows it. Tests, GTK run, Clippy and tool qualification passed on a copy, with stand-ins for the notification service and espeak-ng. Not tested: a real popup and real sound. The PKGBUILD needs `espeak-ng` as an optional dependency, next to `github-cli`.

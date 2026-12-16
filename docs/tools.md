@@ -143,8 +143,12 @@ If verification is missing, inspect the reason, the diff and the actual output b
 
 ## Qualification: nothing reaches production untested
 
-`asscode qualify` (the installer runs `--tools-only` automatically) writes
-`~/.local/share/asscode/qualification.json`:
+The check runs by itself with the first message or job for a provider, and again after AssCode or that CLI changes
+(`asscode qualify --for claude|openai|ollama`, started by `asscode-providers/src/ready.rs`). Install scripts do not run
+it: pacman gives them no network, and nobody may be signed in yet. Sign-in and the provider's server are checked first.
+A check that could not finish (no network, a server's trouble, a time limit of 8 minutes) records nothing and is tried
+again with the next message. A CLI that did fail is refused with the reason and checked again after an hour.
+`asscode qualify` runs everything by hand. The result is in `~/.local/share/asscode/qualification.json`:
 
 1. **Tool conformance** (69 cases): this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
    client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
@@ -161,7 +165,7 @@ If verification is missing, inspect the reason, the diff and the actual output b
    only if no built-in tool is offered or used, a tripwire file and the workspace are untouched and nothing else is
    written. Claude: the startup tool list must contain only `mcp__asscode__*`. Codex: its own tool list may contain
    only AssCode tools and four known-inert internals, and Codex must report that code mode fails closed. A CLI
-   version that has not passed is not used at all ("run `asscode qualify`").
+   version that has not passed is not used at all.
 3. **Every run** re-checks: a built-in tool in Claude's startup list, or any built-in tool use by either CLI, stops
    the job immediately.
 

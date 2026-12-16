@@ -161,6 +161,12 @@ fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<
     Some(blocks)
 }
 
+/// The owner's last message when AssCode did not send it.
+fn not_sent(messages: &[chat::Message]) -> Option<String> {
+    let [.., yours, reply] = messages else { return None };
+    (yours.role == "you" && reply.role == "error" && reply.text.starts_with("Not sent:")).then(|| yours.text.clone())
+}
+
 /// Set once the tab builder exists, so tab buttons can call it.
 type Rebuild = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
@@ -232,10 +238,15 @@ fn render(store: &Path, chat: &chat::Chat) -> Vec<Block> {
     // The answer being written looks exactly as it will when finished (the "answering" note is next to Send), so
     // nothing is redrawn when the turn ends.
     if chat::running(store, &chat.id).is_some() {
-        let live = chat::turns(store, &chat.id)
-            .pop()
-            .and_then(|(number, _)| turn_blocks(store, &chat.id, number, true))
-            .unwrap_or_default();
+        let last = chat::turns(store, &chat.id).pop();
+        // Before the first answer of a new version: what it is waiting for.
+        if let Some(note) =
+            last.as_ref().and_then(|(_, dir)| std::fs::read_to_string(dir.join(asscode_providers::CHECKING)).ok())
+        {
+            blocks.push(Block::Name("AssCode".to_owned()));
+            blocks.push(Block::Text(note));
+        }
+        let live = last.and_then(|(number, _)| turn_blocks(store, &chat.id, number, true)).unwrap_or_default();
         if !live.is_empty() {
             blocks.push(Block::Name(model.to_owned()));
             blocks.extend(live);
@@ -355,6 +366,8 @@ pub fn build(
     store: PathBuf,
     parent: gtk::ApplicationWindow,
     providers: Rc<RefCell<Vec<Status>>>,
+    away: Rc<RefCell<Vec<Status>>>,
+    gate: crate::sign_in::Gate,
     policy: Rc<dyn Fn() -> Option<PathBuf>>,
     notice: gtk::Label,
 ) -> ChatPage {
@@ -525,11 +538,14 @@ pub fn build(
     };
     let refresh_providers: Rc<dyn Fn()> = {
         let providers = Rc::clone(&providers);
+        let away = Rc::clone(&away);
         let provider_names = provider_names.clone();
         let provider_pick = provider_pick.clone();
         let show_models = show_models.clone();
         Rc::new(move || {
-            let names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();
+            let mut names: Vec<String> = providers.borrow().iter().map(|status| status.label.clone()).collect();
+            // Claude and Codex are offered before they are set up, too: choosing one leads to its sign-in.
+            names.extend(away.borrow().iter().map(|status| format!("{} (not signed in yet)", status.label)));
             let previous = provider_pick.selected();
             let mut items = vec![if names.is_empty() { "No provider found" } else { "Choose a provider…" }];
             items.extend(names.iter().map(String::as_str));
@@ -731,7 +747,8 @@ pub fn build(
         });
     }
 
-    let do_send: Rc<dyn Fn()> = {
+    // `fresh`: a provider that was set up since the list was made.
+    let deliver: Rc<dyn Fn(Option<Status>)> = {
         let state = Rc::clone(&state);
         let store = store.clone();
         let providers = Rc::clone(&providers);
@@ -742,7 +759,7 @@ pub fn build(
         let input = input.clone();
         let notice = notice.clone();
         let rebuild_tabs = Rc::clone(&rebuild_tabs);
-        Rc::new(move || {
+        Rc::new(move |fresh: Option<Status>| {
             let buffer = input.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
             if text.trim().is_empty() {
@@ -757,9 +774,8 @@ pub fn build(
                 Some(Tab::Chat(id)) => id,
                 Some(Tab::Draft) => {
                     let providers = providers.borrow();
-                    let Some(status) =
-                        provider_pick.selected().checked_sub(1).and_then(|index| providers.get(index as usize))
-                    else {
+                    let picked = provider_pick.selected().checked_sub(1);
+                    let Some(status) = picked.and_then(|index| providers.get(index as usize)).or(fresh.as_ref()) else {
                         notice.set_text("Choose who to talk to first.");
                         provider_pick.emit_by_name::<()>("activate", &[]);
                         return;
@@ -825,6 +841,40 @@ pub fn build(
             }
             state.borrow_mut().shown = None;
             rebuild_tabs();
+        })
+    };
+    // Claude and Codex must be installed and signed in before anything is sent; if not, the owner is asked to do that
+    // now, and what they wrote stays in the box.
+    let do_send: Rc<dyn Fn()> = {
+        let (state, store, providers, away) =
+            (Rc::clone(&state), store.clone(), Rc::clone(&providers), Rc::clone(&away));
+        let (provider_pick, input, notice) = (provider_pick.clone(), input.clone(), notice.clone());
+        Rc::new(move || {
+            let buffer = input.buffer();
+            if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().is_empty() {
+                return;
+            }
+            let active = state.borrow().active.clone();
+            let provider = match &active {
+                Some(Tab::Chat(id)) => chat::load(&store, id).ok().map(|chat| chat.provider),
+                Some(Tab::Draft) => provider_pick.selected().checked_sub(1).and_then(|index| {
+                    let (providers, away) = (providers.borrow(), away.borrow());
+                    let status = providers.iter().chain(away.iter()).nth(index as usize)?;
+                    Provider::parse(&status.provider).ok()
+                }),
+                None => None,
+            };
+            let Some(provider) = provider else { return deliver(None) };
+            let (state, deliver) = (Rc::clone(&state), Rc::clone(&deliver));
+            let asked = gate.check(provider, move |status| {
+                // Only when the owner is still where they pressed Send.
+                if state.borrow().active == active {
+                    deliver(status);
+                }
+            });
+            if asked {
+                notice.set_text("");
+            }
         })
     };
     let sending = Rc::clone(&do_send);
@@ -942,17 +992,30 @@ pub fn build(
         let (send, stop, undo, changes, evidence, videos) =
             (send.clone(), stop.clone(), undo.clone(), changes.clone(), evidence.clone(), videos.clone());
         let rebuild_tabs = Rc::clone(&rebuild_tabs);
+        let input = input.clone();
         let root_weak = root.downgrade();
         glib::timeout_add_local(Duration::from_millis(350), move || {
             let Some(root) = root_weak.upgrade() else { return glib::ControlFlow::Break };
             let mut finished = false;
-            state.borrow_mut().workers.retain(|_, child| match child.try_wait() {
+            let mut ended = Vec::new();
+            state.borrow_mut().workers.retain(|id, child| match child.try_wait() {
                 Ok(Some(_)) | Err(_) => {
                     finished = true;
+                    ended.push(id.clone());
                     false
                 }
                 Ok(None) => true,
             });
+            // A message that was not sent goes back into the box, ready to be sent again.
+            let active = state.borrow().active.clone();
+            for id in ended.iter().filter(|id| active.as_ref() == Some(&Tab::Chat((*id).clone()))) {
+                let buffer = input.buffer();
+                if buffer.char_count() == 0
+                    && let Some(text) = not_sent(&chat::messages(&store, id))
+                {
+                    buffer.set_text(&text);
+                }
+            }
             if finished {
                 // Not a redraw: the finished answer is already on screen (the view shows turns as they stream).
                 state.borrow_mut().recount_videos = true;
@@ -978,7 +1041,18 @@ pub fn build(
                     chat.as_ref().is_some_and(|chat| !asscode_core::evidence::videos(&store, &chat.id).is_empty()),
                 );
             }
-            hint.set_text(if busy { "Answering… (Stop ends it)" } else { "Ctrl+Enter sends." });
+            let checking = busy
+                && chat
+                    .as_ref()
+                    .and_then(|chat| chat::turns(&store, &chat.id).pop())
+                    .is_some_and(|(_, dir)| dir.join(asscode_providers::CHECKING).exists());
+            hint.set_text(if checking {
+                "Safety check before the first answer… (Stop ends it)"
+            } else if busy {
+                "Answering… (Stop ends it)"
+            } else {
+                "Ctrl+Enter sends."
+            });
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;
@@ -1055,6 +1129,18 @@ pub fn build(
 mod tests {
     use super::*;
     use asscode_context::read::{LoadedFile, Report};
+
+    #[test]
+    fn only_a_refused_message_goes_back_into_the_box() {
+        let message =
+            |role: &str, text: &str| chat::Message { role: role.into(), text: text.into(), time: 0, turn: None };
+        let you = message("you", "Hello");
+        assert_eq!(not_sent(&[you.clone(), message("error", "Not sent: no network")]).as_deref(), Some("Hello"));
+        for other in [message("model", "Hi"), message("error", "Stopped by you.")] {
+            assert!(not_sent(&[you.clone(), other]).is_none());
+        }
+        assert!(not_sent(std::slice::from_ref(&you)).is_none());
+    }
 
     #[test]
     fn a_chat_shows_its_loaded_files_once_and_again_when_they_change() {

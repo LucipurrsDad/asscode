@@ -10,7 +10,9 @@ license=('GPL-3.0-or-later')
 depends=('gtk4' 'glib2' 'graphene' 'wayland' 'sqlite' 'libgcc' 'glibc' 'bash' 'bubblewrap' 'git' 'hicolor-icon-theme'
          'python')
 makedepends=('cargo')
-optdepends=('ollama: local models'
+optdepends=('claude-code: Claude models on your Claude plan (the claude command)'
+            'openai-codex: OpenAI models on your ChatGPT plan (the codex command)'
+            'ollama: local models'
             'github-cli: GitHub sign-in, clone, push and pull requests'
             'espeak-ng: speech when a model tells you something'
             'plasma-workspace: the Usage Meter widget (local.usagemeter) for the panel or desktop')
