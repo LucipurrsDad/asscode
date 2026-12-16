@@ -15,6 +15,8 @@ translated or copied OpenCode source.
 | ![Memory page](docs/screenshots/memory.png) | ![Appearance page](docs/screenshots/appearance.png) |
 | **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** 16 Mineral Glass shaders over a moving backdrop, with a pause switch. |
 
+**A shared folder is shared whole.** How a file is linked never hides it from models or refuses it: a file with several hard links is a file of the folder like any other, and a symbolic link works like the path it points to as long as that stays inside your folders. **Folders → Check access** shows what models still cannot reach and why: names hidden as secrets or by your hidden list, symbolic links that lead outside the shared folders (each with its target, so you can share that place too) and whether the desktop sees the Unreal guard. It reads names and link targets only and changes nothing.
+
 ## Install
 
 **Arch / CachyOS:** from the AUR, `paru -S asscode` (or `yay -S asscode`), or build the package in this repository:

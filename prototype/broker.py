@@ -60,9 +60,10 @@ def safe_path(root, raw):
         require(not target.is_symlink(), "symlink paths are not permitted")
     require(target.parent.is_dir(), "workspace directory does not exist")
     if target.exists():
+        # A link count is never a reason to refuse: the write replaces this name (os.replace), so the file's other
+        # hard-linked names keep their contents.
         metadata = target.stat(follow_symlinks=False)
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1,
-                "only regular workspace files without hard links are permitted")
+        require(stat.S_ISREG(metadata.st_mode), "only regular workspace files are permitted")
     return target
 
 

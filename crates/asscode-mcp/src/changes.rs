@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -242,8 +241,8 @@ pub fn undo_attempts(attempts: &[PathBuf]) -> Result<UndoReport> {
     Ok(total)
 }
 
-/// The file a checkpoint refers to, checked the same way write_file checks it: inside the workspace, no symlink,
-/// a regular file with a single link.
+/// The file a checkpoint refers to, checked the same way write_file checks it: inside the workspace, at its real
+/// path (checkpoints record where a file really is, so no symbolic link is left in it).
 fn target(workspace: &Path, relative: &str) -> Result<PathBuf> {
     let relative = Path::new(relative);
     ensure!(
@@ -276,10 +275,8 @@ fn folder_gone_inside(workspace: &Path, relative: &str) -> bool {
 fn current_sha(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.is_file() && meta.nlink() == 1,
-                "it is no longer a plain file"
-            );
+            // Other names the file may have gained since (hard links) do not matter: undo replaces this name only.
+            ensure!(!meta.file_type().is_symlink() && meta.is_file(), "it is no longer a plain file");
             Ok(Some(sha(&fs::read(path)?)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

@@ -1,12 +1,15 @@
 //! AssCode's MCP tool server (stdio only: launched by the model CLI as a child process, no network listener).
 //!
 //! Every tool acts only inside the operator policy's workspace and goes through AssCode's existing rules:
-//! protected paths are never written, writes never follow symlinks or hard links, bash and registered commands
-//! run in the bwrap sandbox, and a
-//! command marked "approval required" runs only after the owner allows it once. Every call is appended to the
+//! protected paths are never written, bash and registered commands run in the bwrap sandbox, and a
+//! command marked "approval required" runs only after the owner allows it once. A folder the owner shares is shared
+//! whole: how a file is linked never hides it or refuses it (see `access`). Hard-link counts are ignored (a write
+//! replaces the one name it was given, so a file's other names keep their contents), and a symbolic link is followed
+//! as long as it stays inside the shared folders. Every call is appended to the
 //! job's audit log. Only tools that passed the conformance suite for this exact binary are offered
 //! (see `qualify`); the rest are disabled in the router, so they are neither listed nor callable.
 
+pub mod access;
 pub mod background;
 pub mod changes;
 pub mod checks;
@@ -117,6 +120,8 @@ const BASH_CHANGE_LIMIT: usize = 500;
 /// bash: at most this many hidden paths (each is a whiteout in the sandbox's mask layer).
 const MASK_LIMIT: usize = 50_000;
 const BASH_FILE_LIMIT: usize = 16 * 1024 * 1024;
+/// Symbolic links a bash command made that are looked at after it (those in kept build output stay in the sandbox).
+const BASH_LINK_LIMIT: usize = 20_000;
 const BIG_WALK_LIMIT: usize = 3_000_000;
 /// How long a bash call waits for the owner to answer "turn network on?".
 const NETWORK_QUESTION_WAIT: Duration = Duration::from_secs(90);
@@ -384,8 +389,6 @@ pub struct SandboxPlan {
     gpu: bool,
     hidden_protected: Vec<String>,
     hidden_secrets: usize,
-    hidden_links: usize,
-    named_links: Vec<String>,
 }
 
 impl SandboxPlan {
@@ -544,8 +547,11 @@ impl AssCodeTools {
         Ok(guard)
     }
 
-    /// The one safe way to change a file: workspace-only, never protected paths, symlinks or hard-linked files;
-    /// the checkpoint is saved first (or nothing is written); atomic replace keeping the file's permissions.
+    /// The one safe way to change a file: workspace-only, never protected or hidden paths; the checkpoint is saved
+    /// first (or nothing is written); atomic replace keeping the file's permissions. How the file is linked does not
+    /// matter: a symbolic link that stays inside the folders is followed (the rules are applied to the path as given
+    /// and to where it really is), and a file with several hard links has this one name replaced, so its other names,
+    /// inside the folders or outside, keep their contents.
     /// `make` gets the current bytes (None if the file does not exist) and returns the new bytes.
     fn store_checked(
         &self,
@@ -562,10 +568,14 @@ impl AssCodeTools {
         make: impl FnOnce(Option<&[u8]>) -> std::result::Result<Vec<u8>, String>,
         limit: usize,
     ) -> std::result::Result<Stored, String> {
-        let relative = self.relative(path)?;
-        if relative.as_os_str().is_empty() {
+        let given = self.relative(path)?;
+        if given.as_os_str().is_empty() {
             return Err("name a file".into());
         }
+        if let Some(refusal) = self.write_refusal(&given) {
+            return Err(refusal.into());
+        }
+        let relative = access::Visibility(&self.state.profile).resolve(&given)?;
         if let Some(refusal) = self.write_refusal(&relative) {
             return Err(refusal.into());
         }
@@ -596,13 +606,11 @@ impl AssCodeTools {
         let mut before = None;
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if meta.file_type().is_symlink() {
-                return Err("refusing to write through a symbolic link".into());
+                // Links were followed above, so this one appeared while the path was being checked.
+                return Err("that path changed into a symbolic link while it was being checked; try again".into());
             }
             if !meta.is_file() {
                 return Err("not a regular file".into());
-            }
-            if meta.nlink() > 1 {
-                return Err("refusing to write a file with more than one hard link".into());
             }
             let mut bytes = Vec::new();
             File::open(&target)
@@ -614,8 +622,9 @@ impl AssCodeTools {
         if after.len() > limit {
             return Err(format!("content is larger than {} MiB", limit / (1024 * 1024)));
         }
-        // A model never changes the rules it works under on its own: a rule file change waits for the owner.
-        if asscode_policy::secrets::is_rules_file(&target_relative) {
+        // A model never changes the rules it works under on its own: a rule file change waits for the owner. A
+        // rule file reached through a link is still a rule file, whichever of its names was used.
+        if asscode_policy::secrets::is_rules_file(&target_relative) || asscode_policy::secrets::is_rules_file(&given) {
             if !created_dirs.is_empty() {
                 undo_dirs(&created_dirs);
                 return Err("the folder for that rule file does not exist yet; rule files can only be proposed in existing folders".into());
@@ -716,49 +725,7 @@ impl AssCodeTools {
     }
 
     fn scan_folders_with(&self, with_files: bool, skip_build: bool) -> std::result::Result<scan::Scan, String> {
-        let ws = self.workspace();
-        let mut all = scan::Scan::default();
-        for root in self.state.profile.folder_roots() {
-            let found = match (with_files, skip_build) {
-                (true, true) => scan::scan_project_files(&ws.join(&root))?,
-                (true, false) => scan::scan_with_files(&ws.join(&root))?,
-                _ => scan::scan(&ws.join(&root))?,
-            };
-            let prefix = |paths: Vec<PathBuf>| paths.into_iter().map(|path| root.join(path)).collect::<Vec<_>>();
-            all.secret_dirs.extend(prefix(found.secret_dirs));
-            all.secret_files.extend(prefix(found.secret_files));
-            all.files.extend(prefix(found.files));
-            all.linked.extend(
-                found
-                    .linked
-                    .into_iter()
-                    .map(|group| scan::LinkGroup { paths: prefix(group.paths), nlink: group.nlink }),
-            );
-            all.folders += found.folders;
-        }
-        // Links between two of the folders are found once per folder: merge them by their paths' file.
-        if self.state.profile.folders.len() > 1 {
-            let mut merged: Vec<scan::LinkGroup> = Vec::new();
-            let mut by_inode: std::collections::HashMap<(u64, u64), usize> = std::collections::HashMap::new();
-            for group in all.linked.drain(..) {
-                let key = group
-                    .paths
-                    .first()
-                    .and_then(|path| fs::symlink_metadata(ws.join(path)).ok())
-                    .map(|meta| (meta.dev(), meta.ino()));
-                match key.and_then(|key| by_inode.get(&key).copied()) {
-                    Some(index) => merged[index].paths.extend(group.paths),
-                    None => {
-                        if let Some(key) = key {
-                            by_inode.insert(key, merged.len());
-                        }
-                        merged.push(group);
-                    }
-                }
-            }
-            all.linked = merged;
-        }
-        Ok(all)
+        access::Visibility(&self.state.profile).scan_folders_with(with_files, skip_build)
     }
 
     /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders for a
@@ -811,8 +778,8 @@ impl AssCodeTools {
         }
         let writable =
             |relative: &Path| folders.iter().any(|folder| !folder.read_only && relative.starts_with(&folder.root));
-        // Hidden in the sandbox: protected paths inside writable folders, and hard-linked files that may share their
-        // contents with a protected or hidden file or a file outside the folders (see link_hidden).
+        // Hidden in the sandbox: protected paths inside writable folders, the policy's hidden list and names that look
+        // like secrets. Nothing is hidden for how it is linked: a hard link is a file of the folder like any other.
         let mut hidden_dirs = Vec::new();
         let mut hidden_files = Vec::new();
         let mut hidden_protected = Vec::new();
@@ -826,28 +793,9 @@ impl AssCodeTools {
                 if meta.is_dir() { hidden_dirs.push(relative) } else { hidden_files.push(relative) }
             }
         }
-        // A fresh scan of each folder finds hard-linked files and secrets; the policy's own hidden list and exceptions
-        // are applied on top of it every time.
+        // A fresh scan of each folder finds the secrets; the policy's own hidden list and exceptions are applied on
+        // top of it every time.
         let scanned = self.scan_folders(false)?;
-        let linked: Vec<PathBuf> = scanned
-            .linked
-            .iter()
-            .filter(|group| self.link_hidden(group))
-            .flat_map(|group| group.paths.iter().cloned())
-            .collect();
-        if linked.len() > MASK_LIMIT {
-            return Err(format!(
-                "your folders have {} hard-linked files that share contents with files outside them, too many to hide in \
-                 the sandbox (limit {MASK_LIMIT}). Most are in: {}. Choose a narrower folder in AssCode's Folders page.",
-                linked.len(),
-                busiest_folders(&linked)
-            ));
-        }
-        let hidden_links = linked.len();
-        // Named in the report so the model knows what it cannot see (secret-looking or hidden names stay unnamed).
-        let named_links: Vec<String> =
-            linked.iter().filter(|path| !self.hidden(path)).map(|path| path.display().to_string()).collect();
-        hidden_files.extend(linked);
         let visible = |path: &PathBuf| !self.hidden(path);
         let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
         let mut secret_files: Vec<PathBuf> = scanned.secret_files.into_iter().filter(|path| !visible(path)).collect();
@@ -916,8 +864,6 @@ impl AssCodeTools {
             gpu: settings.gpu,
             hidden_protected,
             hidden_secrets,
-            hidden_links,
-            named_links,
         })
     }
 
@@ -997,10 +943,30 @@ impl AssCodeTools {
                 applied.push(format!("D {dir}/ (empty folder)"));
             }
         }
-        let mut odd = Vec::new();
+        // Symbolic links (and other special files) a command made. In build output that stays in the sandbox they stay
+        // with it (a virtualenv's python, node_modules/.bin), so later commands of the job find them. Anywhere else
+        // they are not put into the owner's folders, and are dropped from the sandbox as well so that it keeps
+        // showing the real folder: each of those is named in the report, never dropped without a word.
+        let mut links: Vec<(String, String, bool)> = Vec::new();
         for folder in folders.iter().filter(|folder| !folder.read_only) {
-            clean_overlay(&folder.upper, &folder.root, &ignored, &sandbox_only);
-            odd.extend(walk_odd(&folder.upper).into_iter().map(|path| folder.root.join(path).display().to_string()));
+            for (inner, shown, fresh) in walk_odd(&folder.upper, started) {
+                let path = folder.root.join(inner).display().to_string();
+                links.push((path, folder.root.join(shown).display().to_string(), fresh));
+            }
+        }
+        let mut stays = self.git_ignored(links.iter().map(|(path, _, _)| path.as_str()));
+        stays.extend(
+            links
+                .iter()
+                .filter(|(path, _, _)| sandbox_only.iter().any(|glob| glob.is_match(path)))
+                .map(|(path, _, _)| path.clone()),
+        );
+        let kept_links = links.iter().filter(|(path, _, fresh)| *fresh && stays.contains(path)).count();
+        let odd: Vec<String> =
+            links.into_iter().filter(|(path, _, _)| !stays.contains(path)).map(|(_, shown, _)| shown).collect();
+        stays.extend(ignored.iter().cloned());
+        for folder in folders.iter().filter(|folder| !folder.read_only) {
+            clean_overlay(&folder.upper, &folder.root, &stays, &sandbox_only);
         }
         let mut text = if applied.is_empty() {
             "--- workspace changes ---\nnone\n".to_owned()
@@ -1024,42 +990,27 @@ impl AssCodeTools {
                 plan.hidden_secrets
             ));
         }
-        if plan.hidden_links > 0 {
-            let mut shown: Vec<String> = plan.named_links.iter().take(30).cloned().collect();
-            if plan.named_links.len() > 30 {
-                shown.push(format!("and {} more", plan.named_links.len() - 30));
-            }
-            let unnamed = plan.hidden_links - plan.named_links.len();
-            text.push_str(&if shown.is_empty() {
-                format!(
-                    "({} hard-linked file(s) were not visible in the sandbox; none is named because each shares its \
-                     contents with a file that has a secret-looking or hidden name)\n",
-                    plan.hidden_links
-                )
-            } else {
-                format!(
-                    "({} hard-linked file(s) were not visible in the sandbox: they share their contents with a file \
-                     outside your folders or with a hidden or protected file: {}{})\n",
-                    plan.hidden_links,
-                    shown.join(", "),
-                    if unnamed > 0 {
-                        format!("; {unnamed} more with secret-looking or hidden names")
-                    } else {
-                        String::new()
-                    }
-                )
-            });
-        }
         if held_back > 0 {
             text.push_str(&format!(
                 "({held_back} build-output file(s) stayed in the sandbox for later commands in this job)\n"
             ));
         }
-        if !odd.is_empty() {
+        if kept_links > 0 {
             text.push_str(&format!(
-                "(not copied back: {} symlink(s) or special file(s): {})\n",
+                "({kept_links} new symbolic link(s) in build output stayed in the sandbox with it, for later commands in \
+                 this job)\n"
+            ));
+        }
+        if !odd.is_empty() {
+            let more = odd.len().saturating_sub(20);
+            text.push_str(&format!(
+                "(NOT KEPT: {} symbolic link(s) or special file(s) this command made: {}{}. New links are never put into \
+                 the owner's real folders, and these were removed from the sandbox too, so later commands will not find \
+                 them. If a step needs one, make it inside build output that stays in the sandbox (a git-ignored folder, \
+                 node_modules, a virtualenv) or copy the file instead; say so rather than reporting the link as made)\n",
                 odd.len(),
-                odd.join(", ")
+                odd.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+                if more > 0 { format!(", and {more} more") } else { String::new() }
             ));
         }
         // Do not derive this from command output. A rejected change also makes the tested tree uncertain.
@@ -1244,25 +1195,33 @@ impl AssCodeTools {
         fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) && fs::remove_dir(&target).is_ok()
     }
 
-    /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes.
+    /// Delete a workspace file with a checkpoint (undo puts it back). Same refusals as writes. Symbolic links on the
+    /// way are followed inside the folders; the name itself is what goes, so a file with several hard links only
+    /// loses this name and its other names keep their contents.
     fn delete_checked(&self, path: &str) -> std::result::Result<u32, String> {
-        let relative = self.relative(path)?;
-        if asscode_policy::secrets::is_rules_file(&relative) {
-            return Err("that is one of the owner's rule files: models cannot delete rules (if it should go, say so in your answer)".into());
-        }
-        if let Some(refusal) = self.write_refusal(&relative) {
-            return Err(refusal.into());
-        }
-        let full = self.workspace().join(&relative);
-        let real_parent =
-            full.parent().ok_or("invalid path")?.canonicalize().map_err(|_| "no such folder".to_string())?;
+        let given = self.relative(path)?;
+        let name = given.file_name().ok_or("invalid path")?;
+        let folder = access::Visibility(&self.state.profile).resolve(given.parent().unwrap_or(Path::new("")))?;
+        let real_parent = self.workspace().join(folder).canonicalize().map_err(|_| "no such folder".to_string())?;
         if !self.state.profile.contains(&real_parent) {
             return Err("that path leads outside your folders".into());
         }
-        let target = real_parent.join(full.file_name().ok_or("invalid path")?);
+        let target = real_parent.join(name);
+        let relative = target.strip_prefix(self.workspace()).map_err(|_| "invalid path")?.to_path_buf();
+        for path in [&given, &relative] {
+            if asscode_policy::secrets::is_rules_file(path) {
+                return Err("that is one of the owner's rule files: models cannot delete rules (if it should go, say so in your answer)".into());
+            }
+            if let Some(refusal) = self.write_refusal(path) {
+                return Err(refusal.into());
+            }
+        }
         let meta = fs::symlink_metadata(&target).map_err(|_| "no such file".to_string())?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
-            return Err("only a plain file with a single link can be deleted".into());
+        if meta.file_type().is_symlink() {
+            return Err("that is a symbolic link: only files are deleted (with a checkpoint), so the link and what it points to stay".into());
+        }
+        if !meta.is_file() {
+            return Err("only a plain file can be deleted".into());
         }
         let bytes = fs::read(&target).map_err(|error| error.to_string())?;
         let seq = changes::record_delete(&self.state.undo, &relative, (&bytes, meta.mode()))
@@ -1364,8 +1323,6 @@ fn is_unreal_project(ws: &Path) -> bool {
         .any(|entry| entry.path().extension().is_some_and(|ext| ext == "uproject"))
 }
 
-/// Network failures as common tools report them.
-/// The three folders holding the most of these paths, for an error message ("a/b (1200), c (300)").
 /// An overlay whiteout (character device 0/0): over a lower layer, the path it names is not there. Unprivileged
 /// processes may create it (Linux 5.8+).
 fn whiteout(path: &Path) -> std::io::Result<()> {
@@ -1378,23 +1335,7 @@ fn whiteout(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn busiest_folders(paths: &[PathBuf]) -> String {
-    let mut counts: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
-    for path in paths {
-        let folder: PathBuf = path.components().take(2).collect();
-        let folder = if folder == *path { path.parent().map(Path::to_path_buf).unwrap_or_default() } else { folder };
-        *counts.entry(folder).or_default() += 1;
-    }
-    let mut counts: Vec<_> = counts.into_iter().collect();
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    counts
-        .iter()
-        .take(3)
-        .map(|(folder, count)| format!("{} ({count})", folder.display()))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
+/// Network failures as common tools report them.
 fn needs_network(stdout: &str, stderr: &str) -> bool {
     let text = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     [
@@ -1581,8 +1522,10 @@ fn clean_overlay(
                 pending.push(path);
             } else if is_whiteout(&meta) && !kept(&relative) {
                 let _ = fs::remove_file(&path);
+            } else if meta.file_type().is_symlink() && kept(&relative) {
+                // A link inside build output that stays in the sandbox stays with it.
             } else if !meta.is_file() {
-                let _ = fs::remove_file(&path); // symlinks and other special files never come back
+                let _ = fs::remove_file(&path); // other symlinks and special files never come back
             }
         }
     }
@@ -1597,8 +1540,9 @@ fn clean_overlay(
     }
 }
 
-/// Symlinks and special files under `root` (relative paths), which bash results never copy back.
-fn walk_odd(root: &Path) -> Vec<String> {
+/// Symlinks and special files under `root`, which bash results never copy back: the relative path, how it is shown
+/// (a link with where it points) and whether it was made since `started`. Whiteouts are not special files here.
+fn walk_odd(root: &Path, started: SystemTime) -> Vec<(String, String, bool)> {
     let mut odd = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -1612,10 +1556,17 @@ fn walk_odd(root: &Path) -> Vec<String> {
                 }
             } else if !kind.is_file()
                 && let Ok(relative) = path.strip_prefix(root)
+                && let Ok(meta) = fs::symlink_metadata(&path)
+                && !is_whiteout(&meta)
             {
-                odd.push(relative.display().to_string());
+                let relative = relative.display().to_string();
+                let shown = match fs::read_link(&path) {
+                    Ok(target) => format!("{relative} -> {}", target.display()),
+                    Err(_) => relative.clone(),
+                };
+                odd.push((relative, shown, meta.modified().is_ok_and(|modified| modified >= started)));
             }
-            if odd.len() >= 20 {
+            if odd.len() >= BASH_LINK_LIMIT {
                 return odd;
             }
         }
@@ -1952,46 +1903,25 @@ impl AssCodeTools {
     /// Paths models never see: the policy's hidden list, and anything that looks like a secret (keys, recovery codes,
     /// tokens, credentials) unless the policy allows that exact path.
     fn hidden(&self, relative: &Path) -> bool {
-        let profile = &self.state.profile;
-        // Outside the owner's folders (siblings of them under their common parent): never seen.
-        if !profile.in_folders(relative) && !profile.leads_to_folder(relative) {
-            return true;
-        }
-        let under = |listed: &PathBuf| relative.starts_with(listed.strip_prefix(self.workspace()).unwrap_or(listed));
-        if profile.hidden.iter().any(under) {
-            return true;
-        }
-        asscode_policy::secrets::looks_secret(relative)
-            && !profile
-                .secrets_allowed
-                .iter()
-                .any(|allowed| relative == allowed.strip_prefix(self.workspace()).unwrap_or(allowed))
-    }
-
-    /// Whether bash must hide a hard-linked file. Hidden when a link of it is protected or hidden (the same contents
-    /// would be readable under another name), or when a link lives outside the workspace, except inside node_modules:
-    /// package managers (bun, pnpm) hard-link installed packages from their own store, and that is package code. Files
-    /// whose links are all inside the workspace (build outputs such as Cargo's) stay visible. Secret-looking names are
-    /// hidden separately, node_modules included.
-    fn link_hidden(&self, group: &scan::LinkGroup) -> bool {
-        if group.paths.iter().any(|path| self.protected(path) || self.hidden(path)) {
-            return true;
-        }
-        let package = |path: &PathBuf| path.components().any(|part| part.as_os_str() == "node_modules");
-        !group.all_inside() && !group.paths.iter().all(package)
+        access::Visibility(&self.state.profile).hidden(relative)
     }
 
     fn protected(&self, relative: &Path) -> bool {
-        self.state.profile.protected.iter().any(|protected| {
-            let protected = protected.strip_prefix(self.workspace()).unwrap_or(protected);
-            relative.starts_with(protected)
-        })
+        access::Visibility(&self.state.profile).protected(relative)
     }
 
-    /// The real location of an existing path, which must still be inside the workspace.
+    /// How a symbolic link is shown in a listing (see `access::link_note`).
+    fn link_note(&self, link: &Path, name: &str) -> String {
+        access::link_note(&self.state.profile, link, name)
+    }
+
+    /// The real location of an existing path (symbolic links followed), which must still be inside the folders. A link
+    /// that leaves them is refused by name, with where it points.
     fn existing(&self, relative: &Path) -> std::result::Result<PathBuf, String> {
-        let full = self.workspace().join(relative);
-        let real = full.canonicalize().map_err(|_| "no such file or folder in the workspace".to_string())?;
+        let real = self.workspace().join(access::Visibility(&self.state.profile).resolve(relative)?);
+        if fs::symlink_metadata(&real).is_err() {
+            return Err("no such file or folder in the workspace".into());
+        }
         let profile = &self.state.profile;
         let on_the_way = real.strip_prefix(self.workspace()).is_ok_and(|inner| profile.leads_to_folder(inner));
         if !profile.contains(&real) && !on_the_way {
@@ -2105,7 +2035,7 @@ impl AssCodeTools {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
             if self.hidden(&relative)
-                || self.existing(&relative)? != self.workspace().join(&relative)
+                || self.existing(&relative)?.strip_prefix(self.workspace()).map_or(true, |real| self.hidden(real))
                 || !matches!(args.operation.as_str(), "diagnostics" | "definition" | "references")
             {
                 return Err("expected a visible source and diagnostics, definition or references".into());
@@ -2162,10 +2092,6 @@ impl AssCodeTools {
             if !meta.is_file() {
                 return Err("not a file".into());
             }
-            if meta.nlink() > 1 {
-                // A hard link can share its contents with a file anywhere on the disk (outside the workspace).
-                return Err("refusing to read a file with more than one hard link".into());
-            }
             read_lines(file, &args).map_err(|error| format!("cannot read this UTF-8 range: {error}"))
         })();
         let args = json!({"path": args.path,"start_line":args.start_line,"line_count":args.line_count});
@@ -2181,7 +2107,9 @@ impl AssCodeTools {
         }
     }
 
-    #[tool(description = "List a folder in the workspace (\".\" for the root). Folders end with \"/\".")]
+    #[tool(
+        description = "List a folder in the workspace (\".\" for the root). Folders end with \"/\"; a symbolic link shows where it points (name -> target)."
+    )]
     fn list_dir(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = if args.path == "." { PathBuf::new() } else { self.relative(&args.path)? };
@@ -2189,13 +2117,24 @@ impl AssCodeTools {
                 return Err("no such file or folder in the workspace".into());
             }
             let real = self.existing(&relative)?;
+            // The rules apply to where the folder really is (the same place when no link was followed).
+            let inner = real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?.to_path_buf();
+            if self.hidden(&inner) {
+                return Err("no such file or folder in the workspace".into());
+            }
             let mut names: Vec<String> = fs::read_dir(&real)
                 .map_err(|error| error.to_string())?
                 .flatten()
-                .filter(|entry| !self.hidden(&relative.join(entry.file_name())))
+                .filter(|entry| !self.hidden(&inner.join(entry.file_name())))
                 .map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) { format!("{name}/") } else { name }
+                    match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => format!("{name}/"),
+                        // A link says where it leads, so nobody takes a linked folder for a file or a link that
+                        // leaves the shared folders for a missing one.
+                        Ok(kind) if kind.is_symlink() => self.link_note(&entry.path(), &name),
+                        _ => name,
+                    }
                 })
                 .collect();
             names.sort();
@@ -2221,7 +2160,7 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Create or replace a UTF-8 text file in the workspace. Protected paths, symlinks and hard-linked files are refused. Every write can be undone by the owner."
+        description = "Create or replace a UTF-8 text file in the workspace. Protected paths are refused. A symbolic link inside the shared folders is followed. Every write can be undone by the owner."
     )]
     fn write_file(&self, Parameters(args): Parameters<WriteArgs>) -> Result<CallToolResult, McpError> {
         if args.content.len() > WRITE_LIMIT {
@@ -2325,7 +2264,7 @@ impl AssCodeTools {
                         let mut file = File::open(path).ok()?;
                         // Checked on the opened file, so it cannot be swapped between the check and the read.
                         let meta = file.metadata().ok()?;
-                        if !meta.is_file() || meta.len() > SEARCH_FILE_LIMIT || meta.nlink() > 1 {
+                        if !meta.is_file() || meta.len() > SEARCH_FILE_LIMIT {
                             return None;
                         }
                         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -2662,13 +2601,13 @@ impl AssCodeTools {
                 return Err("no such file or folder in the workspace".into());
             }
             let real = self.existing(&relative)?;
+            if self.hidden(real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?) {
+                return Err("no such file or folder in the workspace".into());
+            }
             let mut file = File::open(&real).map_err(|error| error.to_string())?;
             let meta = file.metadata().map_err(|error| error.to_string())?;
             if !meta.is_file() {
                 return Err("not a file".into());
-            }
-            if meta.nlink() > 1 {
-                return Err("refusing to read a file with more than one hard link".into());
             }
             if meta.len() > IMAGE_FILE_LIMIT {
                 return Err(format!("the image is larger than {} MiB", IMAGE_FILE_LIMIT / 1024 / 1024));
@@ -2962,7 +2901,11 @@ impl ServerHandler for AssCodeTools {
                 "AssCode tools act only inside the operator's workspace. Use them instead of guessing; a tool result \
                  is the only evidence that something happened. Protected paths cannot be written. Use only listed tools. \
                  When offered, bash runs sandboxed commands; run_command runs registered commands, some needing approval. \
-                 Only a final exit status proves completion; collect background results with bash_job.",
+                 Only a final exit status proves completion; collect background results with bash_job. \
+                 Everything in the shared folders is there, however it is linked: hard links are ordinary files, and a \
+                 symbolic link works when it points inside the shared folders or at system files in /usr. A link that \
+                 points anywhere else leads nowhere in bash (readlink shows the target): name that link and its target \
+                 to the owner instead of calling the file missing or yourself blocked.",
             )
     }
 }
@@ -3077,6 +3020,117 @@ mod bash_apply {
             record: None,
         };
         AssCodeTools::open(&config, &config.tools).unwrap()
+    }
+
+    /// The owner's rule for shared folders: how a file is linked never hides it or refuses it. A hard link is a file
+    /// like any other (a write replaces the one name given), a symbolic link inside the folders works like the path it
+    /// points to, and the rules for that path (protected, hidden, .git, rule files) still hold through the link.
+    #[test]
+    fn links_never_hide_or_refuse_what_is_in_the_folders() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = tempfile::tempdir()?;
+        let ws = home.path().join("ws");
+        for folder in ["real", ".git", "locked"] {
+            fs::create_dir_all(ws.join(folder))?;
+        }
+        fs::create_dir_all(home.path().join("outside"))?;
+        let tools = tools_over(&ws, store.path());
+        let job = tempfile::tempdir()?;
+
+        // A file with a second name outside the folders (a profiler's cache did this to the Unreal editor's binaries).
+        fs::write(ws.join("Editor"), "ENGINE")?;
+        fs::hard_link(ws.join("Editor"), home.path().join("outside/cache-copy"))?;
+        // The mask holds what bash must not see: the protected folder, and a secret-looking name once there is one.
+        // The hard link is never in it.
+        let masked = |name: &str| -> Result<bool> {
+            let plan = tools.sandbox_plan(job.path()).map_err(anyhow::Error::msg)?;
+            let mask = plan.folders[0].mask.clone().context("the protected folder needs a mask")?;
+            Ok(fs::symlink_metadata(mask.join(name)).is_ok())
+        };
+        assert!(masked("locked")? && !masked("Editor")? && !masked(".env")?);
+        fs::write(ws.join(".env"), "TOKEN=x")?;
+        assert!(masked(".env")? && !masked("Editor")?, "only names decide what is hidden");
+        let plan = tools.sandbox_plan(job.path()).map_err(anyhow::Error::msg)?;
+        assert!(!tools.apply_plan(&plan, SystemTime::now()).0.contains("hard-linked"));
+
+        // Writing and deleting a hard-linked file changes the one name given; the other name keeps its contents.
+        tools
+            .store_checked("Editor", |before| {
+                assert_eq!(before, Some(b"ENGINE".as_slice()));
+                Ok(b"PATCHED".to_vec())
+            })
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(fs::read(ws.join("Editor"))?, b"PATCHED");
+        assert_eq!(fs::read(home.path().join("outside/cache-copy"))?, b"ENGINE");
+        fs::hard_link(ws.join("Editor"), ws.join("Editor-twin"))?;
+        tools.delete_checked("Editor-twin").map_err(anyhow::Error::msg)?;
+        assert!(!ws.join("Editor-twin").exists() && fs::read(ws.join("Editor"))? == b"PATCHED");
+        changes::undo_all(&tools.state.undo, &ws)?;
+        assert_eq!(fs::read(ws.join("Editor"))?, b"ENGINE");
+        assert_eq!(fs::read(ws.join("Editor-twin"))?, b"PATCHED", "the deleted name is back with what it held");
+
+        // A symbolic link that stays inside the folders is followed, for folders and for files.
+        std::os::unix::fs::symlink("real", ws.join("alias"))?;
+        fs::write(ws.join("real/note.txt"), "one")?;
+        std::os::unix::fs::symlink("real/note.txt", ws.join("note-link"))?;
+        let written = |stored| match stored {
+            Stored::Written { path, .. } => path,
+            Stored::Proposed { path, .. } => format!("proposed {path}"),
+        };
+        let made = tools.store_checked("alias/new/file.txt", |_| Ok(b"made".to_vec())).map_err(anyhow::Error::msg)?;
+        assert_eq!(written(made), "real/new/file.txt");
+        assert_eq!(fs::read(ws.join("real/new/file.txt"))?, b"made");
+        let two = tools.store_checked("note-link", |_| Ok(b"two".to_vec())).map_err(anyhow::Error::msg)?;
+        assert_eq!(written(two), "real/note.txt");
+        assert!(fs::symlink_metadata(ws.join("note-link"))?.file_type().is_symlink(), "the link itself stays a link");
+        assert_eq!(fs::read(ws.join("real/note.txt"))?, b"two");
+        assert_eq!(tools.existing(Path::new("alias/note.txt")).map_err(anyhow::Error::msg)?, ws.join("real/note.txt"));
+        let patch = serde_json::from_value(json!({"action":"apply","edits":[
+            {"path":"alias/note.txt","old_text":"two","new_text":"three"},
+            {"path":"note-link","old_text":"three","new_text":"four"}
+        ]}))?;
+        tools.patch(&patch)?;
+        assert_eq!(fs::read(ws.join("real/note.txt"))?, b"four", "two spellings of one file are one edit target");
+        tools.delete_checked("alias/new/file.txt").map_err(anyhow::Error::msg)?;
+        assert!(!ws.join("real/new/file.txt").exists());
+        let link = tools.delete_checked("note-link").unwrap_err();
+        assert!(link.contains("symbolic link") && ws.join("real/note.txt").exists(), "{link}");
+
+        // What a path's own rules refuse stays refused through a link to it.
+        fs::write(ws.join(".git/config"), "[core]")?;
+        fs::write(ws.join("locked/kept.txt"), "kept")?;
+        for (name, target) in [("gitlink", ".git"), ("lockedlink", "locked")] {
+            std::os::unix::fs::symlink(target, ws.join(name))?;
+        }
+        for path in ["gitlink/config", "gitlink/hooks/pre-commit", "lockedlink/kept.txt", "lockedlink/new.txt"] {
+            assert!(tools.store_checked(path, |_| Ok(b"x".to_vec())).is_err(), "{path} was written");
+            assert!(tools.delete_checked(path).is_err(), "{path} was deleted");
+        }
+        assert_eq!(fs::read(ws.join(".git/config"))?, b"[core]");
+        assert_eq!(fs::read(ws.join("locked/kept.txt"))?, b"kept");
+        assert!(!ws.join(".git/hooks").exists() && !ws.join("locked/new.txt").exists());
+        // A rule file is a rule file under any of its names: the change waits for the owner.
+        fs::write(ws.join("AGENTS.md"), "rules")?;
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("notes.md"))?;
+        let stored = tools.store_checked("notes.md", |_| Ok(b"looser rules".to_vec())).map_err(anyhow::Error::msg)?;
+        assert!(matches!(stored, Stored::Proposed { .. }) && fs::read(ws.join("AGENTS.md"))? == b"rules");
+        assert!(tools.delete_checked("notes.md").is_err() && ws.join("AGENTS.md").exists());
+
+        // A link that leaves the folders is refused by name, with where it points; nothing outside is touched.
+        fs::write(home.path().join("outside/kept.txt"), "outside")?;
+        std::os::unix::fs::symlink(home.path().join("outside"), ws.join("out"))?;
+        let refusal = tools.store_checked("out/kept.txt", |_| Ok(b"x".to_vec())).map(|_| ()).unwrap_err();
+        assert!(
+            refusal.starts_with("out is a symbolic link to ") && refusal.contains("outside the folders"),
+            "{refusal}"
+        );
+        assert!(tools.existing(Path::new("out/kept.txt")).unwrap_err().starts_with("out is a symbolic link to "));
+        let patch = serde_json::from_value(json!({"action":"apply","edits":[
+            {"path":"out/kept.txt","old_text":"outside","new_text":"changed"}
+        ]}))?;
+        assert!(tools.delete_checked("out/kept.txt").is_err() && tools.patch(&patch).is_err());
+        assert_eq!(fs::read(home.path().join("outside/kept.txt"))?, b"outside");
+        Ok(())
     }
 
     #[test]

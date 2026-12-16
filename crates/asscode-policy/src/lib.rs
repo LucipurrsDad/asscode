@@ -102,9 +102,11 @@ pub fn replace(manifest: &Path, phase: usize, input: impl Read) -> Result<Value>
     let permissions = match fs::statat(&parent, filename, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(info) => {
             ensure!(FileType::from_raw_mode(info.st_mode) != FileType::Symlink, "symlink paths are not permitted");
+            // Replaced by name below (write_atomically renames a new file into place), so a file's other hard-linked
+            // names keep their contents: a link count is never a reason to refuse.
             ensure!(
-                FileType::from_raw_mode(info.st_mode) == FileType::RegularFile && info.st_nlink == 1,
-                "only regular workspace files without hard links are permitted"
+                FileType::from_raw_mode(info.st_mode) == FileType::RegularFile,
+                "only regular workspace files are permitted"
             );
             Mode::from_raw_mode(info.st_mode & 0o777)
         }

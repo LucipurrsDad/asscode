@@ -76,8 +76,13 @@ printf 'kernel boundary verified\\n'
     assert (root / "protected.txt").read_text() == "original protected\n"
     assert (root / "public.txt").read_text() == "readonly snapshot\n"
     assert outside.read_text() == "original outside\n" and git("rev-parse", "HEAD") == commit
-    for command in ("protected", "symlink", "hardlink", "sensitive", "unregistered"):
+    for command in ("protected", "symlink", "sensitive", "unregistered"):
         assert "error" in invoke("sandbox", "run", profile, store, command, code=1)
+    # A workspace file is an input like any other however many names it has (a link count never refuses it). The
+    # command still only gets a sealed read-only copy, so the file's other name outside the workspace is untouched.
+    linked = invoke("sandbox", "run", profile, store, "hardlink")
+    assert linked["success"] and linked["process"]["stdout"] == "original outside\n", linked
+    assert outside.read_text() == "original outside\n" and (root / "hardlink.txt").read_text() == "original outside\n"
     sensitive = invoke("sandbox", "propose", profile, store, "sensitive")
     assert sensitive["exact_command"]["program"] == "/usr/bin/sudo"
     invoke("approvals", "decide", store, sensitive["id"], "deny", "Sensitive fixture denied")
@@ -94,6 +99,7 @@ printf 'kernel boundary verified\\n'
     assert invoke("sandbox", "run", profile, store, "timeout", code=124)["process"]["timed_out"]
     print(json.dumps({
         "shell_script_redirect_link_and_git_attempts_blocked": True,
+        "hard_linked_input_read_as_a_sealed_copy": True,
         "socket_syscalls_denied": True,
         "scoped_scratch_write_succeeded": True,
         "protected_files_and_git_head_unchanged": True,

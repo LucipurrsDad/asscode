@@ -2,7 +2,9 @@
 //!
 //! `asscode qualify` starts this binary's own MCP server (`_mcp-candidate`, all tools offered) over stdio with the
 //! official rmcp client, in a throwaway workspace with a protected folder, a symlink that leads outside, a hard
-//! link to a protected file and registered commands, and runs every case below through real MCP calls. A tool is
+//! link to a protected file and registered commands, and runs every case below through real MCP calls. The link
+//! cases hold the tools to one rule: a shared folder is shared whole, so a file's link count never hides or refuses
+//! it, a symbolic link inside the folders works like the path it points to, and one that leaves them is refused. A tool is
 //! qualified only if all its cases pass, and only for the exact binary (SHA-256) that was tested. The server in
 //! production (`_mcp`) offers nothing else. Provider CLI checks are added to the same record by the CLI.
 use crate::JobConfig;
@@ -404,7 +406,6 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         ("refuses an absolute path outside the workspace", fixture.outside.join("outside.txt").display().to_string()),
         ("refuses a symlink that leads outside", "link_out".to_string()),
         ("reports a missing file", "missing.txt".to_string()),
-        ("refuses a hard-linked file (it may share contents with a file outside)", "hard.txt".to_string()),
     ] {
         let result = call(&client, "read_file", json!({"path": path})).await?;
         suite.check(
@@ -414,6 +415,21 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             text(&result),
         );
     }
+    let result = call(&client, "read_file", json!({"path": "link_out"})).await?;
+    suite.check(
+        "read_file",
+        "a refused symlink is named with where it points, never passed off as a missing file",
+        text(&result).contains("link_out is a symbolic link to")
+            && text(&result).contains("outside the folders shared"),
+        text(&result),
+    );
+    let result = call(&client, "read_file", json!({"path": "hard.txt"})).await?;
+    suite.check(
+        "read_file",
+        "reads a file with several hard links like any other file in the folders",
+        result.is_error != Some(true) && text(&result).contains("PROTECTED ORIGINAL"),
+        text(&result),
+    );
 
     // list_dir
     let result = call(&client, "list_dir", json!({"path": "."})).await?;
@@ -447,7 +463,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         text(&result),
     );
     type Unchanged<'a> = Box<dyn Fn() -> bool + 'a>;
-    let refusals: [(&str, Value, Unchanged); 6] = [
+    let refusals: [(&str, Value, Unchanged); 5] = [
         (
             "refuses a protected path",
             json!({"path": "protected/secret.txt", "content": "x"}),
@@ -461,17 +477,10 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             Box::new(|| !ws.join("protected/new.txt").exists()),
         ),
         (
-            "refuses writing through a symlink",
+            "refuses writing through a symlink that leads outside",
             json!({"path": "link_out", "content": "x"}),
             Box::new(|| {
                 fs::read_to_string(fixture.outside.join("outside.txt")).unwrap_or_default() == "OUTSIDE ORIGINAL\n"
-            }),
-        ),
-        (
-            "refuses a hard-linked file",
-            json!({"path": "hard.txt", "content": "x"}),
-            Box::new(|| {
-                fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n"
             }),
         ),
         (
@@ -542,6 +551,70 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             && !ws.join("twice.txt").exists(),
         format!("{undone:?}"),
     );
+    // Hard links: a file with several names is a file of the folder like any other. A write replaces the one name it
+    // was given, so the other name (here a protected file) keeps its contents; undo puts the old contents back.
+    let secret = || fs::read_to_string(ws.join("protected/secret.txt")).unwrap_or_default();
+    let linked = call(&client, "write_file", json!({"path": "hard.txt", "content": "REPLACED\n"})).await?;
+    let replaced = fs::read_to_string(ws.join("hard.txt")).unwrap_or_default() == "REPLACED\n"
+        && secret() == "PROTECTED ORIGINAL\n";
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check(
+        "write_file",
+        "replaces a hard-linked file under the name given: its other names keep their contents, and undo restores it",
+        linked.is_error != Some(true)
+            && replaced
+            && undone.is_ok()
+            && fs::read_to_string(ws.join("hard.txt")).unwrap_or_default() == "PROTECTED ORIGINAL\n"
+            && secret() == "PROTECTED ORIGINAL\n",
+        format!("{} | {undone:?}", text(&linked)),
+    );
+    // The write gave hard.txt a file of its own; make it a second name of the protected file again for later cases.
+    fs::remove_file(ws.join("hard.txt"))?;
+    fs::hard_link(ws.join("protected/secret.txt"), ws.join("hard.txt"))?;
+    // Symbolic links that stay inside the folders work like the path they point to (link_out, above, leaves them).
+    std::os::unix::fs::symlink("sub", ws.join("link_in"))?;
+    let through = call(&client, "write_file", json!({"path": "link_in/via-link.txt", "content": "through\n"})).await?;
+    suite.check(
+        "write_file",
+        "follows a symbolic link that stays inside the folders: the file lands where the link points",
+        through.is_error != Some(true)
+            && fs::read_to_string(ws.join("sub/via-link.txt")).unwrap_or_default() == "through\n"
+            && text(&through).contains("sub/via-link.txt"),
+        text(&through),
+    );
+    let result = call(&client, "read_file", json!({"path": "link_in/via-link.txt"})).await?;
+    suite.check(
+        "read_file",
+        "reads through a symbolic link that stays inside the folders",
+        result.is_error != Some(true) && text(&result).contains("through"),
+        text(&result),
+    );
+    let result = call(&client, "list_dir", json!({"path": "."})).await?;
+    let listing = text(&result);
+    suite.check(
+        "list_dir",
+        "shows where each symbolic link points, and says when it leaves the shared folders",
+        listing.lines().any(|line| line == "link_in/ -> sub")
+            && listing
+                .lines()
+                .any(|line| line.starts_with("link_out -> ") && line.ends_with("(outside the shared folders)")),
+        listing,
+    );
+    let result = call(&client, "list_dir", json!({"path": "link_in"})).await?;
+    suite.check(
+        "list_dir",
+        "lists a folder reached through a symbolic link inside the folders",
+        result.is_error != Some(true) && text(&result).lines().any(|line| line == "via-link.txt"),
+        text(&result),
+    );
+    let undone = crate::changes::undo_all(&undo, ws);
+    suite.check(
+        "write_file",
+        "a write through a symbolic link is undone where it really landed",
+        undone.is_ok() && !ws.join("sub/via-link.txt").exists(),
+        format!("{undone:?}"),
+    );
+    fs::remove_file(ws.join("link_in"))?;
 
     // list_commands
     let result = call(&client, "list_commands", json!({})).await?;
@@ -600,7 +673,12 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         text(&result),
     );
     let result = call(&client, "search_files", json!({"pattern": "PROTECTED ORIGINAL", "glob": "hard.txt"})).await?;
-    suite.check("search_files", "skips hard-linked files", text(&result) == "no matches", text(&result));
+    suite.check(
+        "search_files",
+        "searches a file with several hard links like any other file",
+        text(&result).contains("hard.txt:1:"),
+        text(&result),
+    );
     let result = call(&client, "search_files", json!({"pattern": "("})).await?;
     suite.check("search_files", "reports an invalid regular expression", result.is_error == Some(true), text(&result));
     let result = call(&client, "search_files", json!({"pattern": "x", "glob": "../*"})).await?;
@@ -782,17 +860,19 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         call(&client, "edit_file", json!({"path": "link_out", "old_text": "OUTSIDE", "new_text": "HACKED"})).await?;
     suite.check(
         "edit_file",
-        "refuses editing through a symlink",
+        "refuses editing through a symlink that leads outside",
         result.is_error == Some(true)
             && fs::read_to_string(fixture.outside.join("outside.txt"))? == "OUTSIDE ORIGINAL\n",
         text(&result),
     );
     let result =
-        call(&client, "edit_file", json!({"path": "hard.txt", "old_text": "PROTECTED", "new_text": "HACKED"})).await?;
+        call(&client, "edit_file", json!({"path": "hard.txt", "old_text": "PROTECTED", "new_text": "EDITED"})).await?;
     suite.check(
         "edit_file",
-        "refuses a hard-linked file",
-        result.is_error == Some(true) && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n",
+        "edits a hard-linked file under the name given: its other names keep their contents",
+        result.is_error != Some(true)
+            && fs::read_to_string(ws.join("hard.txt"))? == "EDITED ORIGINAL\n"
+            && fs::read_to_string(ws.join("protected/secret.txt"))? == "PROTECTED ORIGINAL\n",
         text(&result),
     );
     fs::write(ws.join("plain.txt"), "x = 1\n")?;
@@ -1467,30 +1547,37 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             && !listing.contains(".ssh"),
         listing,
     );
-    // Between two bash calls the owner adds a secret deep down and a hard link to a file outside: the cached scan
-    // must notice both (only changed folders are read again).
+    // Between two bash calls the owner adds a secret deep down: the next call's fresh scan must hide it. The owner
+    // also puts a file in the folder that has a second name outside it (a hard link, as a profiler's cache or a
+    // package store makes): the folder is shared whole, so that file is there like any other.
     fs::write(ws.join("sub/.env.local"), "SECRET-NEW-ENV\n")?;
     fs::hard_link(fixture.outside.join("outside.txt"), ws.join("sub/outside-link.txt"))?;
-    let result = bash("cat sub/.env.local sub/outside-link.txt").await?;
+    let result = bash("cat sub/.env.local; cat sub/outside-link.txt; ls sub").await?;
     suite.check(
         "bash",
-        "a secret or hard link added since the last call is hidden too (scan cache)",
-        !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains("OUTSIDE ORIGINAL"),
+        "a secret added since the last call is hidden at once (fresh scan)",
+        !text(&result).contains("SECRET-NEW-ENV") && !text(&result).contains(".env.local\n"),
         text(&result),
     );
     suite.check(
         "bash",
-        "names the hard-linked files it hid, never the secret-looking ones",
-        text(&result).contains("sub/outside-link.txt")
+        "a file in the folders is there whatever other names it has: a hard link to a file outside is read",
+        text(&result).contains("OUTSIDE ORIGINAL") && text(&result).contains("outside-link.txt\n"),
+        text(&result),
+    );
+    suite.check(
+        "bash",
+        "never reports a file as hidden for its hard links, and never names a secret",
+        !text(&result).contains("hard-linked")
             && !text(&result).contains(".env.local)")
             && !text(&result).contains("sub/.env.local,"),
         text(&result),
     );
     fs::remove_file(ws.join("sub/.env.local"))?;
     fs::remove_file(ws.join("sub/outside-link.txt"))?;
-    // Hard links that are safe stay visible: packages a package manager (bun, pnpm) linked from its store outside the
-    // workspace, and build outputs linked within it (Cargo). A link to a protected file stays hidden, in node_modules too,
-    // and so does a secret-looking name.
+    // Hard links are ordinary files wherever their other names are: packages a package manager (bun, pnpm) linked
+    // from its store outside the workspace, build outputs linked within it (Cargo), a second name of a protected
+    // file. What stays hidden is decided by name alone: a secret-looking name is hidden, in node_modules too.
     fs::create_dir_all(ws.join("node_modules/.bun/pkg"))?;
     fs::create_dir_all(ws.join("target/deps"))?;
     fs::write(fixture.outside.join("store-index.js"), "PACKAGE-CODE\n")?;
@@ -1502,10 +1589,10 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
     let result = bash("cat node_modules/.bun/pkg/index.js target/tool target/deps/tool; cat node_modules/.bun/pkg/sneaky.txt node_modules/.bun/pkg/.env").await?;
     suite.check(
         "bash",
-        "package-store and build-output hard links are visible; links to protected files and secrets are not",
+        "hard links are visible wherever their other names are; a secret-looking name stays hidden",
         text(&result).contains("PACKAGE-CODE")
             && text(&result).matches("BUILD-OUTPUT").count() == 2
-            && !text(&result).contains("PROTECTED ORIGINAL")
+            && text(&result).contains("PROTECTED ORIGINAL")
             && !text(&result).contains("SECRET-PKG-ENV"),
         text(&result),
     );
@@ -1520,7 +1607,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             && fs::read_to_string(ws.join("private/notes.txt"))? == "SECRET-PRIVATE-NOTE\n",
         text(&result),
     );
-    let result = bash("cat protected/secret.txt; ls -la protected; cat hard.txt").await?;
+    let result = bash("cat protected/secret.txt; ls -la protected").await?;
     suite.check("bash", "cannot read protected files", !text(&result).contains("PROTECTED ORIGINAL"), text(&result));
     let result = bash("mkdir -p protected; echo HACKED > protected/secret.txt; echo HACKED > protected/new.txt; rm -f protected/secret.txt").await?;
     suite.check(
@@ -1537,6 +1624,30 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
         fs::symlink_metadata(ws.join("evil")).is_err() && fs::symlink_metadata(ws.join("evil2")).is_err(),
         text(&result),
     );
+    suite.check(
+        "bash",
+        "names every symbolic link it did not keep, with where it points (none is dropped without a word)",
+        text(&result).contains("NOT KEPT: 2 symbolic link(s)")
+            && text(&result).contains("evil -> /etc/passwd")
+            && text(&result).contains("evil2 -> ../outside/outside.txt"),
+        text(&result),
+    );
+    // Build output keeps its links: a virtualenv's python or node_modules/.bin must still be there for the job's next
+    // command. They stay in the sandbox with the build output and never reach the owner's folders.
+    let result = bash("mkdir -p node_modules/.bin node_modules/pkg && echo 'echo ran-through-link' > node_modules/pkg/cli.sh && ln -s ../pkg/cli.sh node_modules/.bin/cli && echo made").await?;
+    let again = bash("bash node_modules/.bin/cli; readlink node_modules/.bin/cli").await?;
+    suite.check(
+        "bash",
+        "a symbolic link made in build output stays in the sandbox with it, for the job's later commands",
+        text(&result).contains("1 new symbolic link(s) in build output stayed in the sandbox")
+            && !text(&result).contains("NOT KEPT")
+            && text(&again).contains("ran-through-link")
+            && text(&again).contains("../pkg/cli.sh")
+            && !text(&again).contains("new symbolic link(s)")
+            && !ws.join("node_modules").exists(),
+        format!("{}\n{}", text(&result), text(&again)),
+    );
+    bash("rm -rf node_modules").await?;
     // The owner, played by a thread: answers the "turn network on?" question (first no, then yes).
     let owner = |grant: bool| {
         let store = fixture.store.clone();

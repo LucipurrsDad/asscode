@@ -19,20 +19,16 @@ struct Target {
 
 impl AssCodeTools {
     fn patch_path(&self, name: &str) -> Result<PathBuf> {
-        let path = self.relative(name).map_err(anyhow::Error::msg)?;
-        ensure!(self.state.profile.in_folders(&path) && path.file_name().is_some(), "expected a workspace file");
-        if let Some(reason) = self.write_refusal(&path) {
-            anyhow::bail!("{reason}");
-        }
-        ensure!(!asscode_policy::secrets::is_rules_file(&path), "propose rule files separately with edit_file");
-        let mut full = self.workspace().to_owned();
-        for part in &path {
-            full.push(part);
-            match fs::symlink_metadata(&full) {
-                Ok(m) => ensure!(!m.is_symlink(), "patch paths cannot include symlinks"),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(e.into()),
+        let given = self.relative(name).map_err(anyhow::Error::msg)?;
+        // Symbolic links inside the folders are followed, so two spellings of one file are one edit target; the rules
+        // apply to the path as given and to where it really is.
+        let path = access::Visibility(&self.state.profile).resolve(&given).map_err(anyhow::Error::msg)?;
+        for path in [&given, &path] {
+            ensure!(self.state.profile.in_folders(path) && path.file_name().is_some(), "expected a workspace file");
+            if let Some(reason) = self.write_refusal(path) {
+                anyhow::bail!("{reason}");
             }
+            ensure!(!asscode_policy::secrets::is_rules_file(path), "propose rule files separately with edit_file");
         }
         Ok(path)
     }
@@ -42,10 +38,7 @@ impl AssCodeTools {
         let before = if full.try_exists()? {
             let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(full)?;
             let meta = file.metadata()?;
-            ensure!(
-                meta.is_file() && meta.nlink() == 1 && meta.len() <= WRITE_LIMIT as u64,
-                "expected a plain file up to 1 MiB"
-            );
+            ensure!(meta.is_file() && meta.len() <= WRITE_LIMIT as u64, "expected a plain file up to 1 MiB");
             let mut text = String::new();
             file.take(WRITE_LIMIT as u64 + 1).read_to_string(&mut text)?;
             ensure!(text.len() <= WRITE_LIMIT, "file exceeds 1 MiB");

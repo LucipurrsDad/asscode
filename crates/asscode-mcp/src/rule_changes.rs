@@ -114,11 +114,12 @@ pub fn decide(store: &Path, id: &str, allow: bool) -> Result<Outcome> {
         serde_json::from_slice(&fs::read(&path).context("that rule change is no longer waiting")?)?;
     let outcome = if allow {
         match apply(&proposal) {
-            Ok(()) => Outcome {
+            Ok(linked) => Outcome {
                 applied: true,
                 note: format!(
-                    "{} changed as proposed (it can be undone with the job's or chat's changes)",
-                    proposal.shown
+                    "{} changed as proposed (it can be undone with the job's or chat's changes){}",
+                    proposal.shown,
+                    if linked { "; the file has other hard-linked names, which keep the old text" } else { "" }
                 ),
             },
             Err(error) => Outcome { applied: false, note: format!("not applied: {error:#}") },
@@ -131,13 +132,16 @@ pub fn decide(store: &Path, id: &str, allow: bool) -> Result<Outcome> {
     Ok(outcome)
 }
 
-fn apply(proposal: &Proposal) -> Result<()> {
+/// Write an allowed proposal. True when the file had other hard-linked names: this name is replaced, so they keep the
+/// old text (a link count is never a reason to refuse; the owner is told instead).
+fn apply(proposal: &Proposal) -> Result<bool> {
     let target = &proposal.path;
     let parent = target.parent().context("bad rule file path")?;
+    let mut linked = false;
     let before = match fs::symlink_metadata(target) {
         Ok(meta) => {
             ensure!(!meta.file_type().is_symlink() && meta.is_file(), "it is no longer a plain file");
-            ensure!(std::os::unix::fs::MetadataExt::nlink(&meta) == 1, "it has more than one hard link");
+            linked = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
             Some((fs::read(target)?, std::os::unix::fs::MetadataExt::mode(&meta)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -162,7 +166,7 @@ fn apply(proposal: &Proposal) -> Result<()> {
     file.sync_all()?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
     fs::rename(&temporary, target)?;
-    Ok(())
+    Ok(linked)
 }
 
 #[cfg(test)]

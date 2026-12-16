@@ -999,6 +999,33 @@ fn desktop_commits_real_operator_actions() {
             && widget::<gtk::ToggleButton>(&root, "nav-3").is_active()
     );
     wait_for(|| widget::<gtk::Label>(&root, "page-summary").text().starts_with("The folders models may work in"));
+    // Check access: a window says what models cannot reach in these folders and why. A file's hard links are never a
+    // reason (a shared folder is shared whole); a symbolic link that leads outside the folders is named with its target.
+    fs::write(games.join("Editor"), "engine").unwrap();
+    fs::hard_link(games.join("Editor"), sandbox.path().join("profiler-cache-copy")).unwrap();
+    std::os::unix::fs::symlink(sandbox.path().join("store"), games.join("leaves")).unwrap();
+    widget::<gtk::Button>(&root, "check-folder-access").emit_clicked();
+    let snapshot = || {
+        let top = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|top| top.downcast::<gtk::Window>().ok())
+            .find(|top| top.title().is_some_and(|title| title == "Folder access snapshot"))?;
+        let buffer = widget::<gtk::TextView>(top.upcast_ref(), "folder-access-report").buffer();
+        Some((top, buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()))
+    };
+    wait_for(|| snapshot().is_some_and(|(_, text)| text.starts_with("Shared folders •")));
+    let (top, text) = snapshot().unwrap();
+    assert!(
+        text.contains("however it is linked")
+            && !text.contains("Editor")
+            && text.contains("lead outside the shared folders • 1")
+            && text.contains("leaves -> ")
+            && text.contains("Unreal guard"),
+        "{text}"
+    );
+    top.close();
+    fs::remove_file(games.join("leaves")).unwrap();
+    fs::remove_file(games.join("Editor")).unwrap();
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_FOLDERS") {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);

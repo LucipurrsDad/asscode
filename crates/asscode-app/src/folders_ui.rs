@@ -46,7 +46,58 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
     add.add_css_class("suggested-action");
     add.set_halign(gtk::Align::Start);
     add.set_tooltip_text(Some("Choose a folder models may work in"));
-    inner.append(&add);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.append(&add);
+    let check = gtk::Button::with_label("Check access");
+    check.set_widget_name("check-folder-access");
+    check.set_tooltip_text(Some(
+        "What models cannot reach in your folders, and why: hidden names, links that lead outside them, the Unreal guard",
+    ));
+    actions.append(&check);
+    inner.append(&actions);
+    let parent = window.downgrade();
+    check.connect_clicked(move |button| {
+        let Some(parent) = parent.upgrade() else { return };
+        let dialog = gtk::Window::builder()
+            .title("Folder access snapshot")
+            .transient_for(&parent)
+            .destroy_with_parent(true)
+            .default_width(840)
+            .default_height(480)
+            .build();
+        let text = gtk::TextView::builder()
+            .editable(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(16)
+            .right_margin(16)
+            .top_margin(16)
+            .bottom_margin(16)
+            .build();
+        text.set_widget_name("folder-access-report");
+        text.buffer().set_text("Checking shared folders…");
+        dialog.set_child(Some(&gtk::ScrolledWindow::builder().child(&text).build()));
+        dialog.present();
+        button.set_sensitive(false);
+        let button = button.clone();
+        gtk::glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(|| -> anyhow::Result<String> {
+                let places = Places::from_env()?;
+                if !places.policy.exists() {
+                    anyhow::bail!("Add a folder before checking access.");
+                }
+                let (profile, _) = asscode_policy::profile::Profile::load(&places.policy)?;
+                asscode_mcp::access::report(&profile, &places.home).map_err(anyhow::Error::msg)
+            })
+            .await;
+            button.set_sensitive(true);
+            let report = match result {
+                Ok(Ok(report)) => report,
+                Ok(Err(error)) => format!("Access check failed. {error:#}"),
+                Err(_) => "Access check stopped unexpectedly.".to_owned(),
+            };
+            text.buffer().set_text(&report);
+        });
+    });
 
     let places = Places::from_env();
     let refill: Refill = Rc::default();

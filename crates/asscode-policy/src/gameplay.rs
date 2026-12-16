@@ -8,7 +8,6 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
 
@@ -238,7 +237,7 @@ impl Artifact {
         let file = File::from(descriptor);
         let metadata = file.metadata()?;
         ensure!(
-            metadata.is_file() && metadata.nlink() == 1 && (1..=MAX_FILE).contains(&metadata.len()),
+            metadata.is_file() && (1..=MAX_FILE).contains(&metadata.len()),
             "gameplay evidence must be a non-empty regular file within the size limit"
         );
         let mut digest = Sha256::new();

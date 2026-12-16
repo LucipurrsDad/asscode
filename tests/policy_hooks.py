@@ -456,10 +456,13 @@ def features(server):
     assert not (repo.parent / "escaped.txt").exists()
     assert not (repo / "bypassed-shell").exists() and not (repo / "bypassed-native").exists()
     assert [record["operation"] for record in denied] == [
-        "write", "write", "write", "write", "command", "command", "command", "complete", "validate",
+        "write", "write", "write", "command", "command", "command", "complete", "validate",
     ], denied
     assert "symlink" in denied[2]["reason"]
-    assert "hard links" in denied[3]["reason"]
+    # A link count never refuses a write: the allowed name was replaced, and the file's other name outside the
+    # workspace (checked above) kept its text.
+    assert not any("hard link" in record.get("reason", "") for record in state["receipts"]), state["receipts"]
+    assert (repo / "hardlink.txt").read_text() == "changed" and (repo / "hardlink.txt").stat().st_nlink == 1
     assert "forbidden" in denied[-1]["reason"]
     commits = [record["commit"] for record in state["receipts"]
                if record["operation"] == "complete" and record["ok"]]

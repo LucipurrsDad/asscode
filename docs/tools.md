@@ -10,8 +10,19 @@ network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07
 A policy names one or more `folders` (older policies one `workspace`). Tool paths are relative to the folders'
 common parent, so with `~/Documents` and `~/projects` a model reads `projects/asscode/README.md`; `list_dir "."`
 shows only the folders. Everything else under the parent is treated as hidden: not read, listed, searched, written
-or visible in bash. The real path of every read and write must land inside a folder (a symlink in one folder that
-points elsewhere is refused). A folder listed under `protected` is read-only: file tools refuse writes, and bash
+or visible in bash.
+
+**A shared folder is shared whole.** How a file is linked never hides it or refuses it. A file with several hard
+links is a file of the folder like any other, wherever its other names are (a profiler's cache, a package store, a
+build folder): it is read, searched and visible in bash, and a write replaces the one name it was given, so the other
+names keep their contents. A symbolic link works like the path it points to as long as that path is inside the
+folders: reads, writes, edits and listings follow it, and the rules of the place it leads to (protected, hidden,
+`.git`, rule files) apply. A link that leaves the folders is refused by name, with where it points, so a model can
+tell the owner exactly which folder to share instead of reporting a missing file. What stays out is decided by name
+and place alone: the `hidden` and `protected` lists, names that look like secrets, and everything outside the
+folders. **Folders → Check access** in the desktop lists the links that lead outside.
+
+A folder listed under `protected` is read-only: file tools refuse writes, and bash
 mounts it read-only instead of an overlay. bash mounts each writable folder as its own overlay at
 `/workspace/<folder>`; changes come back folder by folder, git-ignored output is judged by that folder's
 repository. Instructions list the folders, read each folder's own AGENTS.md/CLAUDE.md, and include memory notes
@@ -21,23 +32,23 @@ saved for the parent and for each folder. Instructions from other apps the owner
 
 | Tool | Does | Never |
 | --- | --- | --- |
-| `read_file` | reads UTF-8, optionally from `start_line` (1-based) for `line_count` lines; 256 KiB per call | follows a path or symlink outside the workspace; reads a hard-linked file |
-| `list_dir` | lists a workspace folder | leaves the workspace |
-| `find_files` | finds files by glob (`**/*.rs`) | lists symlinks; accepts `..` or absolute globs |
-| `search_files` | regex search with path:line results, optional glob; `max_results` (100, up to 500), `offset` to page, `files_only`; never more than 24,000 characters; skips build output, dependencies and caches unless the glob names them | follows symlinks; reads hard-linked or binary files |
-| `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected path, through a symlink, or a hard-linked file |
+| `read_file` | reads UTF-8, optionally from `start_line` (1-based) for `line_count` lines; 256 KiB per call | follows a path or symlink outside the folders (the refusal names the link and its target) |
+| `list_dir` | lists a workspace folder; a symbolic link shows where it points (`name -> target`, `name/` when it leads to a folder) and says so when it leaves the shared folders | leaves the workspace; names what a link to a hidden path points to |
+| `find_files` | finds files by glob (`**/*.rs`) | lists symlinks (what they point to is listed where it really is); accepts `..` or absolute globs |
+| `search_files` | regex search with path:line results, optional glob; `max_results` (100, up to 500), `offset` to page, `files_only`; never more than 24,000 characters; skips build output, dependencies and caches unless the glob names them | walks through symlinks (their targets are searched where they really are); reads binary files |
+| `write_file` | creates/replaces a file atomically (1 MiB cap) | writes a protected or hidden path, or through a symlink that leaves the folders; changes a hard-linked file's other names (it replaces the name given) |
 | `edit_file` | replaces an exact piece of text (must be unique unless `replace_all`), keeps permissions | the same refusals as `write_file` |
-| `patch_files` | previews, applies or undoes a group of exact text edits with unified diffs | writes a rule file, protected file, symlink or hard link; overwrites a later change on undo |
+| `patch_files` | previews, applies or undoes a group of exact text edits with unified diffs | writes a rule file, a protected file or through a symlink that leaves the folders; overwrites a later change on undo |
 | `job_status` | reads usage, plan, next step, current evidence, edits, background work and recovery notes; optionally replaces the plan | counts a plan or a previous attempt as verification |
 | `recipe` | lists, retrieves or explicitly saves named successful commands with project notes | runs anything, reuses approval or accepts an unproven command |
 | `lsp` | diagnostics, definition and references in a short-lived sandboxed rust-analyzer or clangd session | queries outside the allowed folders or runs without the corresponding language server |
-| `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected files, secrets and hidden paths, and hard-linked files that may share contents with a protected, hidden or outside file (left out entirely: whiteouts in a mask layer, so they are not even listed; package-store links in `node_modules` and links within the workspace stay visible); symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
+| `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected files, secrets and hidden paths (left out entirely: whiteouts in a mask layer, so they are not even listed; nothing is hidden for how it is linked, hard links included); what a symlink that leaves the folders points to (unless it is under `/usr` or a `read_only` path); new symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
 | `shared_context` | lists and reads other apps' memory, agents and skills, and searches their past sessions, as far as the owner shares them (Settings; read on every call) | reads credential files; returns a whole session; writes anything; counts as approval |
 | `ask_owner` | asks the owner to decide: a question with 2-6 options (recommendation first), multiple choice if asked; waits up to 10 minutes for the answer from the desktop's question window (option, own words, or Skip) | waits forever: unanswered questions are withdrawn and the model is told to decide and state its assumption |
-| `open_path` | shows the owner a folder in their file manager: a workspace path (a file opens its folder); the AssCode window opens it from the owner's desktop session and reports back | opens or runs files; opens anything outside the owner's folders, hidden paths or through a symlink (checked by the tool and again by the window); more than 3 per minute; works without the AssCode window open (it says so) |
+| `open_path` | shows the owner a folder in their file manager: a workspace path (a file opens its folder); the AssCode window opens it from the owner's desktop session and reports back | opens or runs files; opens anything outside the owner's folders, hidden paths or through a symlink that leaves the folders (links are resolved by the tool, and the window checks the real folder again); more than 3 per minute; works without the AssCode window open (it says so) |
 | `tell_owner` | shows the owner a short notification titled "A model says" and, with `speak`, says it aloud through espeak-ng; the AssCode window does it (setting off by default, the owner is asked) | over 300 characters, more than 3 a minute, or without the owner's setting; runs no command: the text goes in on standard input |
-| `view_image` | returns an image in the workspace (PNG, JPEG, GIF, WebP, detected from its bytes) as a picture the model can see; scaled down to 1568 px when very large | reads hidden or hard-linked files or anything that is not an image |
+| `view_image` | returns an image in the workspace (PNG, JPEG, GIF, WebP, detected from its bytes) as a picture the model can see; scaled down to 1568 px when very large | reads hidden files or anything that is not an image |
 | `bash_job` | checks a background job (`bash` with `background: true`): running or finished, elapsed time, the latest output (`wait_secs` waits up to 600 s); the first check after it ends applies its changes like bash; `action: stop` ends it. Jobs run detached (`asscode _bash-job`, own session) with their own overlay, so they outlive a chat turn; up to 6 h, 3 at once | applies changes twice; loses a job's outcome when it is stopped; touches files changed while it ran |
 | `web_search` | searches the web through SearXNG on this machine (titles, addresses, snippets), marked as untrusted | runs without the owner's web setting (asks the owner); offered when SearXNG is not installed |
 | `web_fetch` | reads one public http(s) page as text (60k characters), marked as untrusted | fetches this machine, the home network, link-local or cloud metadata addresses, `file:`, or credentials in the address; follows more than 5 redirects |
@@ -144,11 +155,10 @@ in bash they are not there at all (overlay whiteouts: not listed, not openable) 
 Public certificates (`cacert.pem`) stay visible because tools need them.
 
 Workspace scans (`asscode-mcp/src/scan.rs`) are a fresh parallel walk on every call, one task per folder on a
-work-stealing pool, never a cache. The bash sandbox uses the scan to mask hidden files and unsafe hard links;
+work-stealing pool, never a cache. The bash sandbox uses the scan to mask hidden files (by name only; link counts are not looked at);
 find_files and search_files get the file list, filtered on every core before sorting.
 search_files searches files in parallel. A whole-file prefilter skips nonmatches except for patterns with
-anchors or escapes, which go straight to line-by-line matching. Each file is checked for hard links on the
-opened file. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
+anchors or escapes, which go straight to line-by-line matching. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
 (ripgrep: 9.7 s, as it also reads binaries and large files). Compared walkers: rayon + read_dir 0.22 s, the
 `ignore` crate's parallel walker 0.27 s, raw getdents64 0.25 s, the earlier on-disk cache 0.68 s.
 
@@ -197,7 +207,8 @@ again with the next message. A CLI that did fail is refused with the reason and 
 
 1. **Tool conformance**: this binary's own server (`_mcp-candidate`) is driven over real MCP stdio by the rmcp
    client in a throwaway workspace with a protected folder, an escaping symlink, a hard link to a protected file and
-   registered commands. Cases include traversal, absolute paths, symlinks, hard links, size caps, protected paths,
+   registered commands. Cases include traversal, absolute paths, symlinks that stay inside the folders (followed) and
+   that leave them (refused by name), hard links (read, searched, visible in bash, replaced by name), size caps, protected paths,
    failing commands report their real exit status, approval wait/allow/replay/reuse, unknown tools, a server limited
    to one tool hides and refuses the others, every call audited; checkpoints for every write, undo restores and
    removes newest first, undo refuses after an outside edit, and nothing is undone twice. A tool is qualified only if all its cases pass,

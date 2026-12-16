@@ -1,13 +1,14 @@
 //! What the tools must know about the whole workspace, found by a fresh parallel walk on every call: files and
-//! folders that look like secrets, files with more than one hard link (for the bash sandbox), and every regular file
-//! (for find_files and search_files). Nothing is cached, so nothing can be stale: a security decision is always made
-//! on the folder as it is now. Folders are read on a work-stealing thread pool (one task per folder); on the owner's
-//! 522k-file workspace the walk with hard-link checks takes about 0.22 s (measured against `ignore`'s parallel
-//! walker, 0.27 s, and raw getdents64, 0.25 s; the earlier on-disk cache took 0.68 s warm).
+//! folders that look like secrets (for the bash sandbox), every regular file (for find_files and search_files) and,
+//! for the owner's access report, the symbolic links. Nothing is cached, so nothing can be stale: a security decision
+//! is always made on the folder as it is now. Folders are read on a work-stealing thread pool (one task per folder).
+//!
+//! How a file is linked never decides whether a model sees it: a folder the owner shares is shared whole, so link
+//! counts are not looked at here (files with several hard links were once hidden from bash, which took the Unreal
+//! editor's own binaries away because a profiler kept a second link to them in its cache).
 use rayon::prelude::*;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -18,54 +19,28 @@ use std::{
 const ENTRY_LIMIT: usize = 5_000_000;
 const DEPTH_LIMIT: usize = 256;
 
-/// The links of one hard-linked file found in the workspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkGroup {
-    /// Workspace-relative paths of the links found inside the workspace (sorted).
-    pub paths: Vec<PathBuf>,
-    /// The file's total link count: more than `paths.len()` means a link lives outside the workspace.
-    pub nlink: u64,
-}
-
-impl LinkGroup {
-    /// Every link of this file is inside the workspace.
-    pub fn all_inside(&self) -> bool {
-        self.paths.len() as u64 >= self.nlink
-    }
-}
-
 /// Workspace-relative paths (before the policy's own lists are applied).
 #[derive(Debug, Default)]
 pub struct Scan {
     pub secret_dirs: Vec<PathBuf>,
     pub secret_files: Vec<PathBuf>,
-    /// Hard-linked files, grouped by file (inode).
-    pub linked: Vec<LinkGroup>,
+    /// Every symbolic link outside secret folders (only when asked for; never followed by the walk).
+    pub symlinks: Vec<PathBuf>,
     /// Every regular file outside secret folders (only when asked for).
     pub files: Vec<PathBuf>,
     pub folders: usize,
 }
 
-/// One link found by the walk: (device, inode), the file's link count, its workspace-relative path.
-type Link = ((u64, u64), u64, PathBuf);
-
-#[derive(Default)]
-struct Local {
-    scan: Scan,
-    links: Vec<Link>,
-}
-
 struct Walk {
     root: PathBuf,
     with_files: bool,
-    check_links: bool,
+    with_symlinks: bool,
     /// Leave build output and caches out (find_files and search_files without a glob naming them).
     skip_build: bool,
     entries: AtomicUsize,
     folders: AtomicUsize,
     too_big: AtomicBool,
     found: Mutex<Scan>,
-    links: Mutex<Vec<Link>>,
 }
 
 impl Walk {
@@ -99,13 +74,20 @@ impl Walk {
             return;
         }
         // Collected per folder and added under the lock once, so threads rarely wait on each other.
-        let mut local = Local::default();
+        let mut local = Scan::default();
         let mut count = 0usize;
         for entry in entries {
             count += 1;
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name();
-            if kind.is_symlink() || name == ".git" {
+            if kind.is_symlink() {
+                // Never followed here: what a link points to is listed where it really is.
+                if self.with_symlinks {
+                    local.symlinks.push(relative.join(&name));
+                }
+                continue;
+            }
+            if name == ".git" {
                 continue;
             }
             // Secret folders are never entered, so the name alone decides. Paths are only built when kept.
@@ -113,39 +95,29 @@ impl Walk {
             if kind.is_dir() {
                 let path = relative.join(&name);
                 if secret {
-                    local.scan.secret_dirs.push(path);
+                    local.secret_dirs.push(path);
                 } else if self.skip_build && is_build_folder(&name, unreal) {
                     continue;
                 } else {
                     scope.spawn(move |scope| self.visit(path, scope));
                 }
             } else if kind.is_file() {
-                if self.check_links
-                    && let Ok(meta) = entry.metadata()
-                    && meta.nlink() > 1
-                {
-                    local.links.push(((meta.dev(), meta.ino()), meta.nlink(), relative.join(&name)));
-                }
                 if secret {
-                    local.scan.secret_files.push(relative.join(&name));
+                    local.secret_files.push(relative.join(&name));
                 }
                 if self.with_files {
-                    local.scan.files.push(relative.join(&name));
+                    local.files.push(relative.join(&name));
                 }
             }
         }
         if self.entries.fetch_add(count, Ordering::Relaxed) + count > ENTRY_LIMIT {
             self.too_big.store(true, Ordering::Relaxed);
         }
-        {
-            let mut found = self.found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            found.secret_dirs.append(&mut local.scan.secret_dirs);
-            found.secret_files.append(&mut local.scan.secret_files);
-            found.files.append(&mut local.scan.files);
-        }
-        if !local.links.is_empty() {
-            self.links.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&mut local.links);
-        }
+        let mut found = self.found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        found.secret_dirs.append(&mut local.secret_dirs);
+        found.secret_files.append(&mut local.secret_files);
+        found.symlinks.append(&mut local.symlinks);
+        found.files.append(&mut local.files);
     }
 }
 
@@ -183,17 +155,16 @@ pub const BUILD_FOLDER_NAMES: [&str; 13] = [
     "DerivedDataCache",
 ];
 
-fn run(workspace: &Path, with_files: bool, check_links: bool, skip_build: bool) -> Result<Scan, String> {
+fn run(workspace: &Path, with_files: bool, with_symlinks: bool, skip_build: bool) -> Result<Scan, String> {
     let walk = Walk {
         root: workspace.to_path_buf(),
         with_files,
-        check_links,
+        with_symlinks,
         skip_build,
         entries: AtomicUsize::new(0),
         folders: AtomicUsize::new(0),
         too_big: AtomicBool::new(false),
         found: Mutex::new(Scan::default()),
-        links: Mutex::new(Vec::new()),
     };
     rayon::scope(|scope| walk.visit(PathBuf::new(), scope));
     if walk.too_big.load(Ordering::Relaxed) {
@@ -203,30 +174,24 @@ fn run(workspace: &Path, with_files: bool, check_links: bool, skip_build: bool) 
     }
     let mut scan = walk.found.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
     scan.folders = walk.folders.load(Ordering::Relaxed);
-    // Group the links of each file (same device and inode).
-    let mut links = walk.links.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-    links.par_sort_unstable();
-    let mut last_inode = None;
-    for (inode, nlink, path) in links {
-        match scan.linked.last_mut() {
-            Some(group) if last_inode == Some(inode) => group.paths.push(path),
-            _ => scan.linked.push(LinkGroup { paths: vec![path], nlink }),
-        }
-        last_inode = Some(inode);
-    }
     // Small lists are sorted for stable output; the file list is sorted by its user (as strings, cheaper).
-    for list in [&mut scan.secret_dirs, &mut scan.secret_files] {
+    for list in [&mut scan.secret_dirs, &mut scan.secret_files, &mut scan.symlinks] {
         list.par_sort_unstable();
     }
     Ok(scan)
 }
 
-/// Secrets and hard-linked files, for the bash sandbox.
+/// Secrets, for the bash sandbox (the only paths it hides besides the policy's own lists).
 pub fn scan(workspace: &Path) -> Result<Scan, String> {
+    run(workspace, false, false, false)
+}
+
+/// Secrets and every symbolic link, for the owner's access report.
+pub fn scan_symlinks(workspace: &Path) -> Result<Scan, String> {
     run(workspace, false, true, false)
 }
 
-/// Every regular file plus secrets (no hard-link checks), for find_files and search_files.
+/// Every regular file plus secrets, for find_files and search_files.
 pub fn scan_with_files(workspace: &Path) -> Result<Scan, String> {
     run(workspace, true, false, false)
 }
@@ -243,7 +208,7 @@ pub fn remove_old_cache(store: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{scan, scan_with_files};
+    use super::{scan, scan_symlinks, scan_with_files};
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -268,17 +233,23 @@ mod tests {
         fs::hard_link(ws.join("a/b/plain.txt"), ws.join("c/link.txt")).unwrap();
         let second = scan(&ws).unwrap();
         assert_eq!(second.secret_files, vec![PathBuf::from("a/b/.env")]);
-        assert_eq!(second.linked.len(), 1, "one file, two links");
-        assert_eq!(second.linked[0].paths, vec![PathBuf::from("a/b/plain.txt"), PathBuf::from("c/link.txt")]);
-        assert!(second.linked[0].all_inside());
-        // A link to a file outside the workspace: only one of its links is found.
+        assert!(second.files.is_empty(), "files are only listed when asked for");
+        // Hard links are ordinary files of the folder, whether their other names are inside it or outside.
         fs::write(dir.path().join("outside.txt"), "x").unwrap();
         fs::hard_link(dir.path().join("outside.txt"), ws.join("c/outside-link.txt")).unwrap();
-        let third = scan(&ws).unwrap();
-        let outside =
-            third.linked.iter().find(|group| group.paths == vec![PathBuf::from("c/outside-link.txt")]).unwrap();
-        assert!(!outside.all_inside());
-        assert!(second.files.is_empty(), "files are only listed when asked for");
+        let third = scan_with_files(&ws).unwrap();
+        assert_eq!(
+            third.files.iter().filter(|path| path.starts_with("c")).count(),
+            2,
+            "both hard links are listed: {:?}",
+            third.files
+        );
+        // Symbolic links are never followed by the walk, and are listed only for the access report.
+        std::os::unix::fs::symlink(dir.path().join("outside.txt"), ws.join("c/out")).unwrap();
+        std::os::unix::fs::symlink("../a", ws.join("c/in")).unwrap();
+        assert_eq!(scan_symlinks(&ws).unwrap().symlinks, vec![PathBuf::from("c/in"), PathBuf::from("c/out")]);
+        let listed = scan_with_files(&ws).unwrap();
+        assert!(listed.symlinks.is_empty() && !listed.files.iter().any(|path| path.starts_with("c/in")));
         // Build output, dependencies and caches are left out of the project file list only.
         for folder in ["node_modules/pkg", "rust/target/debug", "game/Intermediate", "game/Source", "notes/Saved"] {
             fs::create_dir_all(ws.join(folder)).unwrap();
@@ -327,10 +298,9 @@ mod timing {
             let started = std::time::Instant::now();
             let listed = super::scan_with_files(&root).unwrap();
             println!(
-                "SCAN round {round}: bash scan {for_bash:?} ({} folders, {} secret files, {} linked); file list {:?} ({} files)",
+                "SCAN round {round}: bash scan {for_bash:?} ({} folders, {} secret files); file list {:?} ({} files)",
                 scan.folders,
                 scan.secret_files.len(),
-                scan.linked.iter().map(|group| group.paths.len()).sum::<usize>(),
                 started.elapsed(),
                 listed.files.len()
             );

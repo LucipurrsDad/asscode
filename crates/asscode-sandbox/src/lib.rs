@@ -9,7 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::MetadataExt, process::CommandExt, process::ExitStatusExt},
+        unix::{process::CommandExt, process::ExitStatusExt},
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -188,7 +188,7 @@ pub struct Layer<'a> {
 pub struct Overlay<'a> {
     pub root: &'a Path,
     pub layers: &'a [Layer<'a>],
-    /// Workspace-relative folders and files hidden in the sandbox (protected paths, hard-linked files).
+    /// Workspace-relative folders and files hidden in the sandbox (protected paths, the owner's hidden list, secrets).
     pub hidden_dirs: &'a [PathBuf],
     pub hidden_files: &'a [PathBuf],
     /// Absolute host paths visible read-only at the same place (toolchains, an engine install).
@@ -501,10 +501,9 @@ fn snapshot(root: &Path, name: &Path, remaining: u64) -> Result<(File, u64)> {
     .context("sandbox input cannot be opened without following links")?;
     let source = File::from(source);
     let info = source.metadata()?;
-    ensure!(
-        info.is_file() && info.nlink() == 1 && info.len() <= remaining,
-        "sandbox input is not a bounded regular file with a single link"
-    );
+    // The file was opened by name without following links and is copied from this descriptor, so its other names
+    // (hard links) change nothing about what is read.
+    ensure!(info.is_file() && info.len() <= remaining, "sandbox input is not a bounded regular file");
     let mut contents = Vec::new();
     source.take(remaining + 1).read_to_end(&mut contents)?;
     ensure!(contents.len() as u64 <= remaining, "sandbox inputs exceed snapshot limit");
