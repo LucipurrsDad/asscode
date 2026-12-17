@@ -907,7 +907,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         ("desktop", "Commands on my desktop",
          "Lets models request Bash outside the sandbox, for example to start Unreal through unreal-run. These commands \
           run as you, with your files, network, GPU and desktop session. Folder restrictions, hidden paths and Undo \
-          do not apply. Ordinary Bash stays sandboxed. When off, AssCode asks before enabling this for all jobs."),
+          do not apply. This setting stays on across restarts until you turn it off. Ordinary Bash stays sandboxed."),
         ("soft_secrets", "Let sandbox programs use secret-looking files",
          "File tools can list names such as .env but won’t show or edit their contents. Sandbox programs can read \
           these files and may print their contents in command output. Your hidden list still applies. When off, \
@@ -923,6 +923,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          "Lets sandboxed commands use the graphics card, for example to render in Blender, run a Vulkan tool or bake \
           textures. Commands then also see the system's hardware information (read-only). They share the GPU with \
           everything else on this computer, Unreal included."),
+        ("kvm", "KVM for sandboxed guest boots",
+         "Allows a VM job to use /dev/kvm for hardware virtualization. Only Bash calls requesting the VM profile \
+          get the device. Builds and ordinary sandboxed commands don’t need it."),
         ("announce", "Let models notify me and speak",
          "Lets a model show you a short desktop notification and, when you asked for it, say it aloud (tell_owner; speech \
           needs espeak-ng). At most 3 a minute for each job or chat, always titled \"A model says\", while this window is \
@@ -962,6 +965,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                     "session_logs" => current.session_logs,
                     "web" => current.web,
                     "gpu" => current.gpu,
+                    "kvm" => current.kvm,
                     "announce" => current.announce,
                     "external_mcp" => current.external_mcp,
                     _ => unreachable!("unknown setting: {key}"),
@@ -987,6 +991,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 "session_logs" => current.session_logs = switch.is_active(),
                 "web" => current.web = switch.is_active(),
                 "gpu" => current.gpu = switch.is_active(),
+                "kvm" => current.kvm = switch.is_active(),
                 "announce" => current.announce = switch.is_active(),
                 "external_mcp" => current.external_mcp = switch.is_active(),
                 _ => unreachable!("unknown setting: {key}"),
@@ -1423,31 +1428,22 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             };
             let web = request.setting == "web";
             let announce = request.setting == "announce";
-            let desktop = request.setting == "desktop";
-            if request.setting != "network" && !web && !announce && !desktop {
+            // Also dismiss old desktop requests left by an earlier build without changing the saved setting.
+            if request.setting != "network" && !web && !announce {
                 let _ = asscode_store::settings::answer(&store, &request.id);
                 return glib::ControlFlow::Continue;
             }
             asking.set(true);
             let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .message(if desktop {
-                    "Allow commands on your desktop?"
-                } else if web {
+                .message(if web {
                     "A model wants to use the web"
                 } else if announce {
                     "A model wants to tell you something"
                 } else {
                     "A command needs network access"
                 })
-                .detail(if desktop {
-                    format!(
-                        "A model asked to run this outside the sandbox:\n\n{}\n\nThis turns on desktop commands for \
-                         all chats and jobs until you switch them off in Settings. Commands run as you, with your files, \
-                         network, GPU and desktop session. Folder protections and Undo do not apply.",
-                        request.reason
-                    )
-                } else if web {
+                .detail(if web {
                     format!(
                         "A model wants to search the web or read a web page, and web access is switched off:\n\n{}\n\nTurn \
                          web search and pages on for models? The model is waiting for your answer. You can switch it off \
@@ -1467,9 +1463,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                         request.reason
                     )
                 })
-                .buttons(if desktop {
-                    ["Keep it off", "Enable desktop commands"]
-                } else if web {
+                .buttons(if web {
                     ["Keep it off", "Turn web on"]
                 } else if announce {
                     ["Keep it off", "Allow"]
@@ -1485,9 +1479,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
                 if choice == Ok(1) && asscode_store::settings::is_pending(&store, &request.id) {
                     let mut current = asscode_store::settings::load(&store);
-                    if desktop {
-                        current.desktop = true
-                    } else if web {
+                    if web {
                         current.web = true
                     } else if announce {
                         current.announce = true

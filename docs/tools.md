@@ -107,8 +107,34 @@ After `bash` returns exit 0, the agent can save a recipe on request:
 For `run_command`, supply its registered name as `command`. The exact invocation must have succeeded in
 this turn or attempt; for background work collect the result first. Use `{"action":"list"}` or
 `{"action":"get","name":"unit"}` in a later session with the same project folders. A recipe is historical
-data: it keeps the successful invocation's desktop, background and timeout options, but no approval ID.
+data: it keeps the successful invocation's desktop, RAM profile, background and timeout options, but no approval ID.
 Check it against the project, then use the normal tool. Never include secrets.
+
+### RAM profiles
+
+Ordinary sandboxed Bash has a private 256 MiB `/tmp`. For a larger build, pass `ram_scope` to `bash`.
+All three profiles have a fresh 8 GiB tmpfs including `/tmp/opencode`. The size is a filesystem
+ceiling, not a reservation: the memory and swap limits below cover files there **and** processes.
+
+| `ram_scope` | Memory high / max | Swap max | CPU quota (one core) | `/dev/kvm` |
+| --- | --- | --- | --- | --- |
+| `small` | 768 MiB / 1 GiB | 64 MiB | 55% | No |
+| `build` | 3 GiB / 4 GiB | 256 MiB | 80% | No |
+| `vm` | 3 GiB / 4 GiB | 256 MiB | 80% | Requires the KVM setting and host device access |
+
+Example from the root of a Kernel Foundry workspace:
+
+```json
+{"command":"tools/ram bash lab/mm-harnesses","ram_scope":"build","background":true,"timeout_secs":3600}
+```
+
+Use `small` for `tools/ram cargo …`, refresh and the smaller checks. These jobs require a systemd
+user manager with cgroup v2 CPU, memory and I/O controllers. AssCode starts one RAM job per user
+at a time with nice 15 and CPU/IO weights 10. It verifies the limits **before** starting Bubblewrap.
+The job sees its own cgroup read-only at `/run/asscode-scope`, with no connection to the user bus.
+The usual folder, overlay, network and listener rules apply. Do not combine `desktop: true` with
+`ram_scope`. For a VM, use a VMM that needs no management listener, such as QEMU with `-accel kvm
+-nodefaults -monitor none -nic none`. Collect the result with `bash_job` just like other builds.
 
 ### Settings (desktop: Settings page; all off by default)
 
@@ -116,13 +142,14 @@ Check it against the project, then use the normal tool. Never include secrets.
 | --- | --- |
 | Network for sandboxed bash commands | `--share-net` and sockets allowed; `listen()` stays blocked, so commands can connect out but never serve |
 | GPU for sandboxed bash commands | gives the sandbox GPU devices and read-only hardware information |
+| KVM for sandboxed guest boots | exposes `/dev/kvm` only for Bash jobs that request `ram_scope: "vm"` |
 | Commands on my desktop | permits explicit `desktop: true` Bash calls for all chats and jobs, with your real files, network, GPU and desktop session, outside folder rules and Undo |
 | Let sandbox programs use secret-looking files | programs can use these files; file tools can list names but still withhold the contents |
 | My own MCP servers | the policy's `[mcp_servers]` are given to the model, limited to the tools listed there |
 
-Settings live in `STORE/settings.json`. Bash checks permissions for new commands. If desktop commands are off,
-AssCode asks whether to enable them for all chats and jobs; declining or timing out runs nothing. Enabling them
-does not change ordinary Bash. Turning them off does not cancel running commands; `bash_job` status and stop
+Settings live in `STORE/settings.json` and persist across restarts. Only Settings can enable desktop
+commands and KVM. If the required switch is off, the call returns immediately without a prompt or a job.
+Neither switch changes ordinary Bash. Turning one off does not cancel running commands; `bash_job` status and stop
 still work. The runner signals its own desktop process group on exit, cancellation or timeout. A program that
 leaves that group can continue independently. External MCP servers are selected at provider startup.
 

@@ -37,6 +37,9 @@ fn successful_arguments(audit: &Path, tool: &str, command: &str) -> Result<Optio
                 if args["desktop"] == true {
                     invocation["desktop"] = json!(true);
                 }
+                if args["ram_scope"].is_string() {
+                    invocation["ram_scope"] = args["ram_scope"].clone();
+                }
                 if args["timeout_secs"].is_u64() {
                     invocation["timeout_secs"] = args["timeout_secs"].clone();
                 }

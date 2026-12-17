@@ -547,10 +547,17 @@ fn desktop_commits_real_operator_actions() {
     let network = widget::<gtk::CheckButton>(&root, "setting-network");
     let external = widget::<gtk::CheckButton>(&root, "setting-external_mcp");
     let desktop = widget::<gtk::CheckButton>(&root, "setting-desktop");
+    let kvm = widget::<gtk::CheckButton>(&root, "setting-kvm");
     let soft = widget::<gtk::CheckButton>(&root, "setting-soft_secrets");
     assert!(!desktop.is_active() && !soft.is_active());
     assert!(!network.is_active() && !external.is_active());
     assert_eq!(asscode_store::settings::load(&store), asscode_store::settings::Settings::default());
+    assert!(!kvm.is_active());
+    kvm.set_active(true);
+    let settings = asscode_store::settings::load(&store);
+    assert!(settings.kvm && !settings.desktop && !settings.network && !settings.gpu);
+    kvm.set_active(false);
+    assert!(!asscode_store::settings::load(&store).kvm);
     network.set_active(true);
     assert!(asscode_store::settings::load(&store).network);
     desktop.set_active(true);
@@ -586,15 +593,10 @@ fn desktop_commits_real_operator_actions() {
     dialog.close();
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
     assert!(!asscode_store::settings::load(&store).network);
+    // An old request from before Settings became the only desktop control must not reopen a prompt.
     asscode_store::settings::request(&store, "desktop", "unreal-run status").unwrap();
-    wait_for(|| gtk::Window::list_toplevels().len() > before);
-    let dialog = gtk::Window::list_toplevels()
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-        .find(|candidate| candidate != &window.clone().downcast::<gtk::Window>().unwrap() && candidate.is_visible())
-        .expect("desktop question");
-    dialog.close();
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
+    assert!(gtk::Window::list_toplevels().len() <= before);
     assert_eq!(asscode_store::settings::load(&store), asscode_store::settings::Settings::default());
     // Chat: an earlier chat opens from the list into a tab and shows its conversation; a new chat needs a provider.
     let earlier =

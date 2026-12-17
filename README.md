@@ -173,12 +173,20 @@ between chat turns (`bash` with `background`, checked with `bash_job`). Sandboxe
 your folders' real paths (`/workspace` links there); **GPU for sandboxed bash commands** in
 Settings lets it use the graphics card (Vulkan, Blender Cycles through HIP).
 
-**Commands on my desktop** is off by default. When enabled, only Bash calls that explicitly
+**Settings → Commands on my desktop** stays as you set it across restarts. It starts off.
+There is no enable prompt: while it is off, desktop commands return immediately without running.
+When enabled, only Bash calls that explicitly
 request `desktop: true` run as you, with your desktop session, files, network and GPU. They
 change files immediately, including outside your shared folders. AssCode cannot track or undo
 those changes. The switch applies to all chats and jobs; turning it off blocks new desktop
 commands. Background limits are 24 hours on the desktop and 6 hours in the sandbox.
 See [guarded Unreal launches and EngineWire](docs/tools.md#developers-and-unreal).
+
+**RAM builds and guest boots.** On a system with a systemd user manager and cgroup v2,
+`ram_scope: "build"` gives a sandbox 8 GiB of private temporary space under a 4 GiB memory
+limit. **Settings → KVM for sandboxed guest boots** is a separate, persistent switch. Only
+`ram_scope: "vm"` uses `/dev/kvm`. Both jobs work with desktop commands off.
+See [RAM profiles and example calls](docs/tools.md#ram-profiles).
 
 A model can show you a folder in your file manager with `open_path` (a file
 opens its folder; files are never run; at most 3 a minute; the AssCode window
@@ -286,7 +294,7 @@ The **GitHub** page works on repositories in your Folders:
 - While the agent is working, type up to 2,000 characters in the chat box or the running job's reason field and choose **Send correction**. AssCode shows when a correction is pending and sends it with the next AssCode tool result. If the answer ends first, the correction travels with the next chat message or **Retry step**. A job with an undelivered correction stops for retry.
 - In Review, enter feedback and choose **Request revision**. Retries and revisions get the latest plan, changed paths, recent commands, decisions, blockers and previous check outcome. A revision keeps the task and its evidence, continues an undecided isolated checkout and starts with no passing check. A discarded checkout stays discarded.
 - With qualified tools, `job_status` shows the allowance, plan, changed files, outstanding jobs, prior context and live verification. Each plan entry has a `step` and a `status` of `pending`, `active`, `done` or `blocked`. The model updates the plan. See [tool examples](docs/tools.md#working-in-small-steps) for line ranges, multi-file patches and background results.
-- Ask the agent to save a successful command as a named **project recipe** with a note. Recipes keep desktop and background options but grant no permissions.
+- Ask the agent to save a successful command as a named **project recipe** with a note. Recipes keep the command's mode, RAM profile, background and timeout options but grant no permissions.
 - `lsp` uses `/usr/bin/rust-analyzer` for Rust and `/usr/bin/clangd` or `/usr/local/bin/clangd` for C/C++ sources and headers. Install the server you need and qualify the tools. `diagnostics`, `definition` and `references` use zero-based lines and UTF-16 columns.
 - Provider jobs must end with a raw JSON line such as `{"status":"blocked","detail":"Missing project fixture"}`. Other statuses are `done` and `failed`. Review warns when a completion lacks recognized check evidence. Inspect the actual tool results before approval.
 

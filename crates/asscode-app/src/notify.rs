@@ -167,7 +167,7 @@ pub fn snapshot(store: &Path) -> Snapshot {
             now.approvals.insert(request.id.to_string(), request.name);
         }
     }
-    for request in asscode_store::settings::pending(store) {
+    for request in asscode_store::settings::pending(store).into_iter().filter(|r| r.setting != "desktop") {
         now.requests.insert(request.id, request.setting);
     }
     for proposal in asscode_mcp::rule_changes::pending(store) {

@@ -55,6 +55,7 @@ asscode/
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama with its tool loop (local_tools.rs), admission, live transcripts
 │   │   └── src/lib.rs         # Provider calls and content-free model.progress markers for Claude job attempts
 │   ├── asscode-sandbox/       # Read-only snapshots, Linux process isolation and explicit desktop execution
+│   │   ├── src/ram.rs         # Resource limits and verified user scope for sandboxed RAM builds and guest boots
 │   │   └── src/desktop.rs     # Opt-in host Bash, session environment, process-group supervision and output capture
 │   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs), messages for tell_owner (announcements.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP); screenshots/ for the README
@@ -63,7 +64,8 @@ asscode/
 │   ├── enginewire-review.html # Live test blockers, token handling evidence and provider checklist
 │   └── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
 ├── packaging/                 # aur/ (PKGBUILD, meter setup), launcher .desktop, asscode-usage-meter.service, tarball install.sh
-│   └── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
+│   ├── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
+│   └── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)

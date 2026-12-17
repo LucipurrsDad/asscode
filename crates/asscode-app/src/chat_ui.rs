@@ -78,7 +78,12 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
     .unwrap_or_default();
     let what: String =
         if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
-    let context = if name == "bash" && args["desktop"] == true { " (desktop)" } else { "" };
+    let context = match (name, args["desktop"].as_bool(), args["ram_scope"].as_str()) {
+        ("bash", Some(true), _) => " (desktop)",
+        ("bash", _, Some("vm")) => " (KVM sandbox)",
+        ("bash", _, Some("build" | "small")) => " (RAM sandbox)",
+        _ => "",
+    };
     format!("{name}{context}  {what}")
 }
 
@@ -139,6 +144,7 @@ fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<
                     match name {
                         "bash" => {
                             (args["desktop"] == true) == (recorded["desktop"] == true)
+                                && args["ram_scope"] == recorded["ram_scope"]
                                 && args["command"].as_str().is_some_and(|command| {
                                     recorded["command"] == command.chars().take(500).collect::<String>()
                                 })

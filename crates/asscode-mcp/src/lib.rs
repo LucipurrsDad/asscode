@@ -23,6 +23,7 @@ pub mod updates;
 
 use anyhow::{Context, Result, ensure};
 use asscode_policy::profile::Profile;
+use asscode_sandbox::RamScope;
 use rayon::prelude::*;
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -337,10 +338,15 @@ pub struct BashArgs {
     #[serde(default)]
     pub background: bool,
     #[schemars(
-        description = "Run it on the owner's real desktop instead of the sandbox, for what the sandbox cannot do: starting the Unreal editor through the one-editor guard, applications that need the desktop session, the home folder, host tools. Only when the owner has switched desktop commands on (AssCode asks them otherwise). Its changes are real at once and cannot be undone by AssCode, so use the sandbox for everything else"
+        description = "Run on the owner's real desktop for host-only work such as starting Unreal through the one-editor guard. Requires Settings → Commands on my desktop. When off, the command is refused immediately; do not ask again. Changes are immediate and outside Undo. Use the sandbox for everything else."
     )]
     #[serde(default)]
     pub desktop: bool,
+    #[schemars(
+        with = "Option<String>",
+        description = "Optional RAM sandbox: build (4 GiB RAM, 80% of one CPU), small (1 GiB, 55%) or vm (build plus owner-enabled /dev/kvm). Each has an 8 GiB private /tmp and a user systemd scope. Use build for tools/ram bash lab/mm-harnesses. Never combine with desktop."
+    )]
+    pub ram_scope: Option<RamScope>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -395,6 +401,8 @@ pub struct SandboxPlan {
     read_only: Vec<PathBuf>,
     network: bool,
     gpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ram_scope: Option<RamScope>,
     hidden_protected: Vec<String>,
     hidden_secrets: usize,
 }
@@ -428,6 +436,7 @@ impl SandboxPlan {
                 read_only: &self.read_only,
                 network: self.network,
                 gpu: self.gpu,
+                ram_scope: self.ram_scope,
                 log_dir,
             },
             command,
@@ -751,9 +760,14 @@ impl AssCodeTools {
 
     /// Everything a sandboxed command needs, worked out now (folders and their overlays under `base`, hidden paths, the
     /// owner's GPU and network settings). Serializable, so a background job's detached runner uses exactly this plan.
-    fn sandbox_plan(&self, base: &Path) -> std::result::Result<SandboxPlan, String> {
+    fn sandbox_plan(&self, base: &Path, ram_scope: Option<RamScope>) -> std::result::Result<SandboxPlan, String> {
         let settings = asscode_store::settings::load(&self.state.store);
-        self.plan_with_settings(base, &settings)
+        if ram_scope == Some(RamScope::Vm) && !settings.kvm {
+            return Err("KVM is off. Guest boots need Settings → KVM for sandboxed guest boots. For builds use ram_scope: build.".into());
+        }
+        let mut plan = self.plan_with_settings(base, &settings)?;
+        plan.ram_scope = ram_scope;
+        Ok(plan)
     }
 
     fn plan_with_settings(
@@ -872,6 +886,7 @@ impl AssCodeTools {
             read_only: profile.read_only.clone(),
             network: settings.network,
             gpu: settings.gpu,
+            ram_scope: None,
             hidden_protected,
             hidden_secrets,
         })
@@ -1034,8 +1049,13 @@ impl AssCodeTools {
         if args.background && !self.offered().iter().any(|tool| tool == "bash_job") {
             return Err("background work needs bash_job for status and cancellation; it is not offered here".into());
         }
-        if args.desktop {
-            self.allow_desktop(&args.command)?;
+        if args.desktop && args.ram_scope.is_some() {
+            return Err("ram_scope is a sandbox option; omit desktop to use it".into());
+        }
+        if args.desktop && !asscode_store::settings::load(&self.state.store).desktop {
+            return Err("DESKTOP COMMANDS ARE OFF in Settings → Commands on my desktop. Nothing ran. \
+                        Use the sandbox for supported work; do not prompt or retry desktop commands while off."
+                .into());
         }
         if args.background {
             return self.start_background(args, audit).map(|text| (text, true));
@@ -1045,7 +1065,7 @@ impl AssCodeTools {
             return self.run_on_desktop(&args.command, timeout);
         }
         let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
-        let plan = self.sandbox_plan(&job)?;
+        let plan = self.sandbox_plan(&job, args.ram_scope)?;
         let started = SystemTime::now();
         let output = plan
             .run(&args.command, timeout, None)
@@ -1090,34 +1110,6 @@ impl AssCodeTools {
         Ok((text, success))
     }
 
-    /// Whether the owner lets commands run on the real desktop. When the setting is off the owner is asked (the
-    /// desktop shows the question) and gets a little while to answer; a refusal says plainly what is needed.
-    fn allow_desktop(&self, command: &str) -> std::result::Result<(), String> {
-        let store = &self.state.store;
-        if asscode_store::settings::load(store).desktop {
-            return Ok(());
-        }
-        let granted = asscode_store::settings::request(store, "desktop", command).ok().is_some_and(|id| {
-            let asked = std::time::Instant::now();
-            while asked.elapsed() < NETWORK_QUESTION_WAIT && asscode_store::settings::is_pending(store, &id) {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            if asscode_store::settings::is_pending(store, &id) {
-                let _ = asscode_store::settings::answer(store, &id);
-                return false;
-            }
-            asscode_store::settings::load(store).desktop
-        });
-        if granted {
-            return Ok(());
-        }
-        Err("DESKTOP COMMANDS ARE OFF: this command was meant to run on the owner's real desktop, outside the sandbox, \
-             and the owner has that switched off in AssCode's Settings (\"Commands on my desktop\"). AssCode asked the \
-             owner and it is still off. Nothing ran. Do not try another way round: say once, through ask_owner or in \
-             your answer, that this step needs desktop commands switched on, and carry on with what does not need it."
-            .into())
-    }
-
     /// A command on the owner's desktop (the owner's setting was checked): the real folders, the real process table,
     /// the desktop session. Nothing is overlaid, so nothing comes back and nothing can be undone by AssCode.
     fn run_on_desktop(&self, command: &str, timeout: Duration) -> std::result::Result<(String, bool), String> {
@@ -1152,6 +1144,7 @@ impl AssCodeTools {
         }
         let id = background::new_id();
         let dir = jobs.join(&id);
+        let plan = if args.desktop { None } else { Some(self.sandbox_plan(&dir, args.ram_scope)?) };
         fs::create_dir_all(dir.join("log")).map_err(|error| error.to_string())?;
         let mut spec = background::Spec {
             id: id.clone(),
@@ -1159,7 +1152,7 @@ impl AssCodeTools {
             timeout_secs: 0,
             started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
             // A command on the desktop needs no overlay: it works in the real folders.
-            plan: if args.desktop { None } else { Some(self.sandbox_plan(&dir)?) },
+            plan,
             desktop: args.desktop,
             cwd: self.workspace().to_path_buf(),
         };
@@ -1171,8 +1164,12 @@ impl AssCodeTools {
         fs::create_dir_all(&index).map_err(|e| e.to_string())?;
         fs::write(dir.join("owner"), &self.state.scope).map_err(|e| e.to_string())?;
         let label: String = args.command.lines().next().unwrap_or("").chars().take(96).collect();
-        fs::write(index.join(&id), if args.desktop { format!("[desktop] {label}") } else { label })
-            .map_err(|e| e.to_string())?;
+        let label = match (args.desktop, args.ram_scope) {
+            (true, _) => format!("[desktop] {label}"),
+            (_, Some(scope)) => format!("[RAM: {}] {label}", scope.name()),
+            _ => label,
+        };
+        fs::write(index.join(&id), label).map_err(|e| e.to_string())?;
         background::launch(&dir).map_err(|error| format!("could not start the background job: {error}"))?;
         audit["job_id"] = json!(id);
         if args.desktop {
@@ -2471,6 +2468,9 @@ impl AssCodeTools {
         if args.desktop {
             log["desktop"] = json!(true);
         }
+        if let Some(scope) = args.ram_scope {
+            log["ram_scope"] = json!(scope);
+        }
         let outcome = self.run_bash(&args, &mut log);
         match outcome {
             Ok((text, success)) => {
@@ -2601,6 +2601,9 @@ impl AssCodeTools {
             let context = if spec.desktop {
                 log["desktop"] = json!(true);
                 " on the desktop"
+            } else if let Some(scope) = spec.plan.as_ref().and_then(|plan| plan.ram_scope) {
+                log["ram_scope"] = json!(scope);
+                if scope == RamScope::Vm { " in the KVM sandbox" } else { " in the RAM sandbox" }
             } else {
                 ""
             };
@@ -3165,6 +3168,46 @@ mod bash_apply {
         AssCodeTools::open(&config, &config.tools).unwrap()
     }
 
+    #[test]
+    #[ignore = "requires a systemd user manager with cgroup v2 and a free RAM job slot"]
+    fn ram_profiles_enforce_limits_inside_the_overlay() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let store = tempfile::tempdir()?;
+        let tools = tools_over(ws.path(), store.path());
+        fs::write(ws.path().join("locked"), "hidden")?;
+        for (scope, limits) in [
+            (RamScope::Small, "1073741824\n67108864\n55000 100000"),
+            (RamScope::Build, "4294967296\n268435456\n80000 100000"),
+        ] {
+            let job = tempfile::tempdir()?;
+            let plan = tools.sandbox_plan(job.path(), Some(scope)).map_err(anyhow::Error::msg)?;
+            // Detached runners restore the plan from JSON.
+            let plan: SandboxPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+            let result = plan.run(
+                r#"set -eu
+                test ! -e locked
+                test ! -e /dev/kvm
+                test ! -e /run/user
+                test ! -w /run/asscode-scope/cgroup.procs
+                grep -qx "$$" /run/asscode-scope/cgroup.procs
+                test "$(df -B1 --output=size /tmp/opencode | tail -1)" -eq 8589934592
+                test ! -e /tmp/opencode/marker
+                touch /tmp/opencode/marker
+                printf '%s' '$HOME ${USER} *' > result
+                cat /run/asscode-scope/{memory.max,memory.swap.max,cpu.max}"#,
+                Duration::from_secs(10),
+                None,
+            )?;
+            let written = fs::read_to_string(plan.folders[0].upper.join("result"));
+            remove_overlay(job.path());
+            assert!(result.success(), "{result:?}");
+            assert_eq!(result.stdout.trim(), limits);
+            assert_eq!(written?, "$HOME ${USER} *");
+            assert!(!ws.path().join("result").exists());
+        }
+        Ok(())
+    }
+
     /// The owner's rule for shared folders: how a file is linked never hides it or refuses it. A hard link is a file
     /// like any other (a write replaces the one name given), a symbolic link inside the folders works like the path it
     /// points to, and the rules for that path (protected, hidden, .git, rule files) still hold through the link.
@@ -3186,14 +3229,14 @@ mod bash_apply {
         // The mask holds what bash must not see: the protected folder, and a secret-looking name once there is one.
         // The hard link is never in it.
         let masked = |name: &str| -> Result<bool> {
-            let plan = tools.sandbox_plan(job.path()).map_err(anyhow::Error::msg)?;
+            let plan = tools.sandbox_plan(job.path(), None).map_err(anyhow::Error::msg)?;
             let mask = plan.folders[0].mask.clone().context("the protected folder needs a mask")?;
             Ok(fs::symlink_metadata(mask.join(name)).is_ok())
         };
         assert!(masked("locked")? && !masked("Editor")? && !masked(".env")?);
         fs::write(ws.join(".env"), "TOKEN=x")?;
         assert!(masked(".env")? && !masked("Editor")?, "only names decide what is hidden");
-        let plan = tools.sandbox_plan(job.path()).map_err(anyhow::Error::msg)?;
+        let plan = tools.sandbox_plan(job.path(), None).map_err(anyhow::Error::msg)?;
         assert!(!tools.apply_plan(&plan, SystemTime::now()).0.contains("hard-linked"));
 
         // Writing and deleting a hard-linked file changes the one name given; the other name keeps its contents.
@@ -3373,7 +3416,7 @@ mod bash_apply {
         for (id, code, changed) in [("b11", 0, false), ("b12", 1, false), ("b13", 0, true)] {
             let dir = background::jobs_dir(store.path()).join(id);
             fs::create_dir_all(dir.join("log")).unwrap();
-            let plan = tools.sandbox_plan(&dir).unwrap();
+            let plan = tools.sandbox_plan(&dir, None).unwrap();
             if changed {
                 fs::write(plan.folders[0].upper.join("generated.txt"), "output").unwrap();
             }

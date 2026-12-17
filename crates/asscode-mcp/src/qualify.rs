@@ -2323,24 +2323,39 @@ async fn desktop_commands(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) 
     let store = &fixture.store;
     let off = settings::Settings::default();
     settings::save(store, &off)?;
-    let decline = || {
-        let store = store.clone();
-        std::thread::spawn(move || {
-            for _ in 0..200 {
-                if let Some(request) = settings::pending(&store).into_iter().find(|r| r.setting == "desktop") {
-                    return settings::answer(&store, &request.id).is_ok();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            false
-        })
-    };
-    let owner = decline();
+    for background in [false, true] {
+        let args = json!({"ram_scope":"vm","background":background,"command":"touch desktop-marker"});
+        let result = call(&client, "bash", args).await?;
+        suite.check(
+            "bash",
+            &format!("KVM disabled: refuse before launch (background={background})"),
+            result.is_error == Some(true) && text(&result).contains("KVM is off") && !marker.exists(),
+            text(&result),
+        );
+    }
+    settings::save(store, &settings::Settings { kvm: true, desktop: true, ..Default::default() })?;
+    let mixed =
+        call(&client, "bash", json!({"ram_scope":"vm","desktop":true,"command":"touch desktop-marker"})).await?;
+    let ordinary =
+        bash_timeout(&client, "test ! -e /dev/kvm && test ! -e /run/asscode-scope && echo private", 15).await?;
+    suite.check(
+        "bash",
+        "KVM and desktop permissions neither mix modes nor give ordinary Bash the device",
+        mixed.is_error == Some(true)
+            && text(&mixed).contains("omit desktop")
+            && !marker.exists()
+            && ordinary.is_error != Some(true)
+            && text(&ordinary).contains("private"),
+        format!("{} {}", text(&mixed), text(&ordinary)),
+    );
+    settings::save(store, &off)?;
+    let started = std::time::Instant::now();
     let result = call(&client, "bash", json!({"desktop":true,"command":"echo wrong > desktop-marker"})).await?;
     suite.check(
         "bash",
-        "desktop commands default off; declining runs nothing",
-        owner.join().unwrap_or(false)
+        "desktop commands default off; refuse immediately without a prompt",
+        started.elapsed() < std::time::Duration::from_secs(5)
+            && settings::pending(store).is_empty()
             && result.is_error == Some(true)
             && text(&result).contains("DESKTOP COMMANDS ARE OFF")
             && !marker.exists(),
@@ -2473,14 +2488,13 @@ async fn desktop_commands(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) 
             && !crate::checks::audit_file(&audit)?.passed,
         text(&done),
     );
-    let owner = decline();
     let denied =
         call(&client, "bash", json!({"desktop":true,"background":true,"command":"echo wrong > desktop-marker"}))
             .await?;
     suite.check(
         "bash",
-        "turning off also blocks new desktop background jobs",
-        owner.join().unwrap_or(false)
+        "turning off blocks new desktop background jobs without a prompt",
+        settings::pending(store).is_empty()
             && denied.is_error == Some(true)
             && text(&denied).contains("DESKTOP COMMANDS ARE OFF"),
         text(&denied),

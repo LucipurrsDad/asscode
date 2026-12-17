@@ -23,6 +23,8 @@ pub struct Settings {
     pub web: bool,
     /// Sandboxed bash commands may use the GPU (/dev/dri and a read-only /sys): Blender, Vulkan, GPU renders and bakes.
     pub gpu: bool,
+    /// Allow an explicit VM sandbox to use /dev/kvm. Ordinary Bash never receives it.
+    pub kvm: bool,
     /// Models may show the owner a short notification and say it aloud (tell_owner).
     pub announce: bool,
     /// A model may run a command on the owner's real desktop, outside the sandbox (bash with `desktop`): the Unreal

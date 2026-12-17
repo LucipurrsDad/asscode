@@ -163,16 +163,18 @@ pub fn run_job(dir: &Path) -> anyhow::Result<()> {
     let spec: Spec = serde_json::from_slice(&fs::read(dir.join("spec.json"))?)?;
     let limit = Duration::from_secs(spec.timeout_secs.clamp(1, spec.limit()));
     let mut stopped = false;
+    let authorized = |setting: fn(&asscode_store::settings::Settings) -> bool| {
+        dir.parent().and_then(Path::parent).is_some_and(|store| {
+            valid_id(&spec.id)
+                && dir == jobs_dir(store).join(&spec.id)
+                && setting(&asscode_store::settings::load(store))
+        })
+    };
     let outcome = match (&spec.plan, spec.desktop) {
         (None, true) => {
             let log = dir.join("log/output.log");
             let stop = dir.join("stop");
-            let store = dir.parent().and_then(Path::parent);
-            if !store.is_some_and(|store| {
-                valid_id(&spec.id)
-                    && dir == jobs_dir(store).join(&spec.id)
-                    && asscode_store::settings::load(store).desktop
-            }) {
+            if !authorized(|settings| settings.desktop) {
                 Err(anyhow::anyhow!("desktop commands were not enabled at launch"))
             } else {
                 asscode_sandbox::run_on_desktop_until(
@@ -186,7 +188,10 @@ pub fn run_job(dir: &Path) -> anyhow::Result<()> {
                 )
             }
         }
-        // Everything the command prints goes to the log, so it can be read while it runs.
+        (Some(plan), false) if plan.ram_scope == Some(asscode_sandbox::RamScope::Vm) && !authorized(|s| s.kvm) => {
+            Err(anyhow::anyhow!("KVM was not enabled at launch"))
+        }
+        // The inner shell logs its command. Preserve errors from scope setup or bwrap before it starts, too.
         (Some(plan), false) => {
             plan.run(&format!("exec > /asscode-log/output.log 2>&1\n{}", spec.command), limit, Some(&dir.join("log")))
         }
@@ -199,7 +204,7 @@ pub fn run_job(dir: &Path) -> anyhow::Result<()> {
             signal: output.signal,
             timed_out: output.timed_out,
             stopped,
-            error: String::new(),
+            error: if !output.success() && spec.plan.is_some() { output.stderr } else { String::new() },
             ended,
         },
         Err(error) => Done { code: None, signal: None, timed_out: false, stopped, error: format!("{error:#}"), ended },

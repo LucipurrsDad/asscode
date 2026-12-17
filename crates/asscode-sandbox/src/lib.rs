@@ -2,7 +2,9 @@
 //! a command on the owner's real desktop, with no boundary at all, for when the owner has switched that on.
 
 mod desktop;
+mod ram;
 pub use desktop::{DESKTOP_MAX_SECONDS, Desktop, run_on_desktop, run_on_desktop_until};
+pub use ram::RamScope;
 
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self, MemfdFlags, Mode, OFlags};
@@ -202,6 +204,8 @@ pub struct Overlay<'a> {
     /// The owner switched GPU access on: the GPU device nodes (/dev/dri, and /dev/kfd for HIP), a read-only /sys (Mesa
     /// reads the card's details there) and the ROCm runtime in /opt/rocm (Blender Cycles on AMD).
     pub gpu: bool,
+    /// A resource-limited build or guest sandbox. Only the owner-authorized VM mode gets /dev/kvm.
+    pub ram_scope: Option<RamScope>,
     /// A writable folder at /asscode-log (a background job's output log), if any.
     pub log_dir: Option<&'a Path>,
 }
@@ -238,8 +242,19 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
     );
     ensure!(overlay.hidden_dirs.len() + overlay.hidden_files.len() <= 4096, "too many hidden paths");
     let filter = if overlay.network { filter_allowing_network()? } else { filter()? };
-    let mut command = Command::new("/usr/bin/bwrap");
-    command.env_clear().args([
+    // The runner owns the slot until it reaps the job, including on timeout and cancellation.
+    let (mut command, _ram_slot) = match overlay.ram_scope {
+        Some(scope) => {
+            let (command, slot) = scope.command()?;
+            (command, Some(slot))
+        }
+        None => {
+            let mut command = Command::new("/usr/bin/bwrap");
+            command.env_clear();
+            (command, None)
+        }
+    };
+    command.args([
         "--unshare-all",
         "--unshare-user",
         "--disable-userns",
@@ -277,10 +292,17 @@ pub fn run_shell(overlay: &Overlay<'_>, script: &str, timeout: Duration) -> Resu
         "--dev",
         "/dev",
         "--size",
-        "268435456",
+        if overlay.ram_scope.is_some() { "8589934592" } else { "268435456" },
         "--tmpfs",
         "/tmp",
     ]);
+    if let Some(scope) = overlay.ram_scope {
+        command.args(["--dir", "/tmp/opencode", "--setenv", "ASSCODE_RAM_SCOPE", scope.name()]);
+        if scope == RamScope::Vm {
+            // A VM request must fail rather than silently dropping to emulation.
+            command.args(["--dev-bind", "/dev/kvm", "/dev/kvm"]);
+        }
+    }
     if overlay.network {
         command.args([
             "--share-net",

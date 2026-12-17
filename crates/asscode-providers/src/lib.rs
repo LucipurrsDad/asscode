@@ -1009,7 +1009,11 @@ fn instructions_with(global: Option<PathBuf>, tools: Option<&ToolAccess>, source
              once and the job keeps running between turns; use bash_job action list to rediscover it. Collect the \
              result with bash_job and its id (wait_secs to wait; action stop requests cancellation, then check status).\n\
              - Sandboxed bash {} the GPU{} and {} the network{}.\n\
-             - For host-only work use bash with desktop: true (currently {}; AssCode asks the owner if off). \
+             - For tools/ram builds use sandboxed bash with ram_scope: \"build\" (8 GiB private /tmp, 4 GiB \
+             memory cap), \"small\" for its lower Cargo/refresh/check limits, or \"vm\" only for KVM guest boots \
+             (KVM setting: {}). Read the project's recipes first. Do not combine ram_scope and desktop.\n\
+             - For host-only work use bash with desktop: true (currently {}; controlled in Settings). \
+             Do not ask to enable desktop commands or KVM. When off, use the sandbox for supported work. \
              This runs as the owner outside the sandbox. File changes are immediate, untracked and outside Undo. \
              Respect the owner's folder choices and report what actually changed. To start Unreal always use the \
              owner's one-editor guard ~/.config/agent-rules/bin/unreal-run -- with desktop: true. Use background: true \
@@ -1021,6 +1025,7 @@ fn instructions_with(global: Option<PathBuf>, tools: Option<&ToolAccess>, source
             if settings.gpu { " (Vulkan, Blender Cycles through HIP; it is shared with everything else on this computer)" } else { " (the owner can switch it on in AssCode's Settings; say so if a step needs it)" },
             if settings.network { "can reach" } else { "cannot reach" },
             if settings.network { "" } else { " (AssCode asks the owner when a command needs it)" },
+            if settings.kvm { "on" } else { "off, owner can enable in Settings" },
             if settings.desktop { "on" } else { "off" },
             if settings.soft_secrets { "sandbox programs can use them but file tools withhold their contents" } else { "hidden in the sandbox and file tools by default" },
         ));
