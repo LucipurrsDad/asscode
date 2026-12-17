@@ -78,7 +78,8 @@ fn tool_title(name: &str, args: &serde_json::Value) -> String {
     .unwrap_or_default();
     let what: String =
         if what.chars().count() > 90 { format!("{}…", what.chars().take(90).collect::<String>()) } else { what };
-    format!("{name}  {what}")
+    let context = if name == "bash" && args["desktop"] == true { " (desktop)" } else { "" };
+    format!("{name}{context}  {what}")
 }
 
 /// The instruction files a turn was given, as a collapsed row: on the first turn, and again when they changed.
@@ -126,23 +127,44 @@ fn turn_blocks(store: &Path, chat_id: &str, turn: u32, running: bool) -> Option<
         text.clear();
         let (name, args) = marker.split_once(' ').unwrap_or((marker, "{}"));
         let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
-        // The next not yet matched outcome of the same tool.
+        // Parallel commands may finish in a different order. Match Bash by command and mode, jobs by id.
         let outcome = outcomes
             .iter_mut()
-            .find(|entry| entry.as_ref().is_some_and(|entry| entry["tool"] == name))
+            .find(|entry| {
+                entry.as_ref().is_some_and(|entry| {
+                    if entry["tool"] != name {
+                        return false;
+                    }
+                    let recorded = &entry["args"];
+                    match name {
+                        "bash" => {
+                            (args["desktop"] == true) == (recorded["desktop"] == true)
+                                && args["command"].as_str().is_some_and(|command| {
+                                    recorded["command"] == command.chars().take(500).collect::<String>()
+                                })
+                        }
+                        "bash_job" => {
+                            args["id"].as_str().unwrap_or_default() == recorded["id"].as_str().unwrap_or_default()
+                                && args["action"] == recorded["action"]
+                        }
+                        _ => true,
+                    }
+                })
+            })
             .and_then(Option::take);
         let (mark, result) = match &outcome {
             Some(entry) => {
-                let verdict = entry["verdict"].as_str().unwrap_or_default();
+                let verdict = asscode_mcp::checks::display_verdict(entry);
                 let mark = match verdict {
                     "ok" => "✓",
-                    "pending" => "…",
+                    "pending" | "started" | "running" | "stop requested" => "…",
+                    "external" | "no stop sent" => "–",
                     _ => "✗",
                 };
                 (mark, format!("{verdict}: {}", entry["detail"].as_str().unwrap_or_default()))
             }
-            None if running => ("…", "running".to_owned()),
-            None => ("", String::new()),
+            None if running => ("…", "waiting for a result".to_owned()),
+            None => ("?", "no matching tool result recorded".to_owned()),
         };
         let arguments = match (name, args["command"].as_str()) {
             ("bash", Some(command)) => command.to_owned(),
@@ -471,7 +493,7 @@ pub fn build(
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("chat-evidence");
     evidence.set_tooltip_text(Some(
-        "The whole chat with every tool call and file change as one HTML page, opened in your browser",
+        "The whole chat with tool calls and tracked changes as one HTML page, opened in your browser",
     ));
     let videos = gtk::Button::with_label("Open videos");
     videos.set_widget_name("chat-videos");
@@ -945,7 +967,7 @@ pub fn build(
             let count = chat::undoable(&store, &id);
             let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .message(format!("Undo {count} file change(s) made in this chat?"))
+                .message(format!("Undo {count} tracked file change(s) made in this chat?"))
                 .detail(
                     "Files are put back exactly as they were before the model changed them, and files it created are removed. \
                      If you edited any of them since, nothing is undone and you are told which file.",
@@ -1091,7 +1113,7 @@ pub fn build(
             let changed = match (&chat, showing_changes) {
                 (Some(chat), true) => {
                     let diffs = chat::diffs(&store, &chat.id);
-                    let diffs = if diffs.is_empty() { "This chat has no file changes left.".to_owned() } else { diffs };
+                    let diffs = if diffs.is_empty() { "No tracked changes left to undo.".to_owned() } else { diffs };
                     let buffer = view.buffer();
                     let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
                     if fresh || current != diffs {
@@ -1163,6 +1185,28 @@ mod tests {
             assert!(not_sent(&[you.clone(), other]).is_none());
         }
         assert!(not_sent(std::slice::from_ref(&you)).is_none());
+    }
+
+    #[test]
+    fn overlapping_calls_keep_their_own_desktop_and_sandbox_results() {
+        let store = tempfile::tempdir().unwrap();
+        let dir = store.path().join("chats/c/turns/1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stream.txt"),
+            r#"[tool: bash {"command":"make","desktop":true,"background":true}]
+[tool: bash {"command":"make"}]"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("tools.jsonl"), r#"{"tool":"bash","args":{"command":"make"},"verdict":"failed","detail":"exit status 7"}
+{"tool":"bash","args":{"command":"make","desktop":true,"job_id":"b1"},"verdict":"ok","detail":"started background job b1"}"#).unwrap();
+        let blocks = turn_blocks(store.path(), "c", 1, false).unwrap();
+        let [Block::Tool { title, detail, .. }, Block::Tool { title: other, detail: result, .. }] = blocks.as_slice()
+        else {
+            panic!("{blocks:?}")
+        };
+        assert!(title.contains("desktop") && title.ends_with('…') && detail.contains("job b1"));
+        assert!(!other.contains("desktop") && other.ends_with('✗') && result.contains("exit status 7"));
     }
 
     #[test]

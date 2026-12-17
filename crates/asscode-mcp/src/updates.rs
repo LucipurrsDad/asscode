@@ -124,7 +124,9 @@ impl AssCodeTools {
                 fs::read(root.join("done.json")).ok().and_then(|b| serde_json::from_slice::<background::Done>(&b).ok());
             let collected = root.join("applied.txt").exists();
             let state = if let Some(result) = done {
-                let outcome = if result.timed_out {
+                let outcome = if result.stopped {
+                    "stopped".into()
+                } else if result.timed_out {
                     "timed out".into()
                 } else if !result.error.is_empty() {
                     "could not run".into()

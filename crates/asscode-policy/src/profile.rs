@@ -33,6 +33,9 @@ pub struct Profile {
     /// "my own MCP servers" setting is on, and only with the tools listed.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, ExternalServer>,
+    /// Both the configured and resolved header paths inside the workspace, even for ordinary-looking names.
+    #[serde(skip)]
+    pub header_paths: Vec<PathBuf>,
     /// Workspace paths models may never see: not read, listed, searched or visible in bash (protected paths may be
     /// read but never changed).
     #[serde(default)]
@@ -202,6 +205,14 @@ impl Profile {
                     "MCP server {name}: invalid header name"
                 );
                 ensure!(file.is_absolute(), "MCP server {name}: header files must be absolute paths");
+                for path in std::iter::once(file.clone()).chain(file.canonicalize().ok()) {
+                    if let Ok(relative) = path.strip_prefix(&policy.workspace)
+                        && relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                        && !policy.header_paths.iter().any(|known| known == relative)
+                    {
+                        policy.header_paths.push(relative.to_owned());
+                    }
+                }
             }
         }
         for path in &policy.read_only {

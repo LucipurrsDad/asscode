@@ -1,15 +1,18 @@
 //! Background bash jobs: long commands (bakes, renders, builds) that outlive the tool server that started them. In a
 //! chat every turn starts a new CLI, and with it a new tool server, so the job runs in its own detached process
 //! (`asscode _bash-job DIR`, a new session) with everything it needs in `STORE/bash-jobs/<id>/`:
-//!   spec.json   the command, time limit and the sandbox plan worked out when it was started
-//!   runner.pid  the runner (its process group is the job: stopping it stops the sandbox)
+//!   spec.json   the command, time limit and the sandbox plan worked out when it was started (or, for a command on
+//!               the owner's desktop, that it runs there and where it starts)
+//!   runner.pid  the detached runner; for desktop jobs it owns the command's process group
+//!   stop        a request to that runner to stop its desktop command
 //!   log/output.log  everything the command prints, readable while it runs
 //!   done.json   the exit status, written when the command ends
-//!   applied.txt the report once its file changes were brought back (by the first bash_job check after it ended)
+//!   applied.txt the copy-back report (empty collection marker for desktop jobs)
 use crate::SandboxPlan;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -18,8 +21,10 @@ use std::{
 
 /// At most this many background jobs run at once.
 pub const MAX_RUNNING: usize = 3;
-/// A background job's time limit: at most 6 hours.
+/// A background job's time limit: at most 6 hours in the sandbox.
 pub const MAX_SECONDS: u64 = 6 * 3600;
+/// On the owner's desktop a background job may run for a day (an eight-hour editor soak test fits).
+pub const DESKTOP_MAX_SECONDS: u64 = asscode_sandbox::DESKTOP_MAX_SECONDS;
 
 #[derive(Serialize, Deserialize)]
 pub struct Spec {
@@ -28,7 +33,22 @@ pub struct Spec {
     pub timeout_secs: u64,
     /// Unix seconds.
     pub started: u64,
-    pub plan: SandboxPlan,
+    /// The sandbox it runs in. None for a command on the owner's desktop.
+    #[serde(default)]
+    pub plan: Option<SandboxPlan>,
+    /// It runs on the owner's desktop, outside the sandbox (the owner had desktop commands switched on when it was
+    /// started), beginning in `cwd`.
+    #[serde(default)]
+    pub desktop: bool,
+    #[serde(default)]
+    pub cwd: PathBuf,
+}
+
+impl Spec {
+    /// The longest this kind of job may run.
+    pub fn limit(&self) -> u64 {
+        if self.desktop { DESKTOP_MAX_SECONDS } else { MAX_SECONDS }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +56,9 @@ pub struct Done {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
-    /// The sandbox could not run it at all.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The command could not run at all.
     #[serde(default)]
     pub error: String,
     pub ended: u64,
@@ -59,9 +81,8 @@ pub fn valid_id(id: &str) -> bool {
 pub fn runner(dir: &Path) -> Option<i32> {
     let pid: i32 = fs::read_to_string(dir.join("runner.pid")).ok()?.trim().parse().ok()?;
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let wanted = dir.as_os_str().as_encoded_bytes();
-    (cmdline.windows(9).any(|part| part == b"_bash-job") && cmdline.windows(wanted.len()).any(|part| part == wanted))
-        .then_some(pid)
+    let mut args = cmdline.split(|byte| *byte == 0).skip(1);
+    (args.next()? == b"_bash-job" && args.next()? == dir.as_os_str().as_encoded_bytes()).then_some(pid)
 }
 
 /// Jobs still running (by id).
@@ -90,15 +111,24 @@ pub fn launch(dir: &Path) -> std::io::Result<()> {
     }
     let child = command.spawn()?;
     fs::write(dir.join("runner.pid"), child.id().to_string())?;
-    // The runner is not waited for here (it outlives this process); its exit is reaped by init.
-    std::mem::forget(child);
+    // Reap short jobs while this server lives; init adopts a runner that outlives it.
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
     Ok(())
 }
 
 /// Stop a running job: the sandbox under the runner is ended (everything in it goes with it), the runner itself
-/// stays to record how the job ended.
-pub fn stop(dir: &Path) -> bool {
+/// stays to record how the job ended. For desktop jobs only the runner holding the child handle signals its group.
+pub fn stop(dir: &Path, desktop: bool) -> bool {
     let Some(pid) = runner(dir) else { return false };
+    if dir.join("done.json").exists() {
+        return false;
+    }
+    if desktop {
+        return fs::write(dir.join("stop"), []).is_ok();
+    }
     let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
     let mut stopped = false;
     for child in children.split_whitespace().filter_map(|child| child.parse::<i32>().ok()) {
@@ -109,31 +139,70 @@ pub fn stop(dir: &Path) -> bool {
 
 /// The end of a job's output (at most `limit` bytes, cut at a line start).
 pub fn output_tail(dir: &Path, limit: usize) -> String {
-    let Ok(bytes) = fs::read(dir.join("log/output.log")) else { return String::new() };
-    let start = bytes.len().saturating_sub(limit);
-    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    // An editor log can be gigabytes long. A status check needs only the last few KiB.
+    let Ok(mut log) = fs::File::open(dir.join("log/output.log")) else { return String::new() };
+    let Ok(meta) = log.metadata() else { return String::new() };
+    let start = meta.len().saturating_sub(limit as u64);
+    let mut bytes = Vec::new();
+    if log.seek(SeekFrom::Start(start)).is_err() || log.take(limit as u64).read_to_end(&mut bytes).is_err() {
+        return "[could not read the job log]".into();
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if start > 0 {
-        let cut = text.find('\n').map_or(0, |at| at + 1);
-        format!("[... {} earlier bytes not shown]\n{}", start + cut, &text[cut..])
+        let cut = text.find('\n').filter(|at| at + 1 < text.len()).map_or(0, |at| at + 1);
+        format!("[... {} earlier bytes not shown]\n{}", start + cut as u64, &text[cut..])
     } else {
         text
     }
 }
 
 /// The runner (`asscode _bash-job DIR`): runs the job's command in its planned sandbox with the output going to the
-/// log, then records how it ended. File changes stay in the job's overlay until a bash_job check applies them.
+/// log, then records how it ended. File changes stay in the job's overlay until a bash_job check applies them. A
+/// command on the owner's desktop runs there instead: what it changes is changed at once, and nothing comes back.
 pub fn run_job(dir: &Path) -> anyhow::Result<()> {
     let spec: Spec = serde_json::from_slice(&fs::read(dir.join("spec.json"))?)?;
-    // Everything the command prints goes to the log, so it can be read while it runs.
-    let script = format!("exec > /asscode-log/output.log 2>&1\n{}", spec.command);
-    let outcome =
-        spec.plan.run(&script, Duration::from_secs(spec.timeout_secs.clamp(1, MAX_SECONDS)), Some(&dir.join("log")));
+    let limit = Duration::from_secs(spec.timeout_secs.clamp(1, spec.limit()));
+    let mut stopped = false;
+    let outcome = match (&spec.plan, spec.desktop) {
+        (None, true) => {
+            let log = dir.join("log/output.log");
+            let stop = dir.join("stop");
+            let store = dir.parent().and_then(Path::parent);
+            if !store.is_some_and(|store| {
+                valid_id(&spec.id)
+                    && dir == jobs_dir(store).join(&spec.id)
+                    && asscode_store::settings::load(store).desktop
+            }) {
+                Err(anyhow::anyhow!("desktop commands were not enabled at launch"))
+            } else {
+                asscode_sandbox::run_on_desktop_until(
+                    &asscode_sandbox::Desktop { cwd: &spec.cwd, log: Some(&log) },
+                    &spec.command,
+                    limit,
+                    || {
+                        stopped = stop.exists();
+                        stopped
+                    },
+                )
+            }
+        }
+        // Everything the command prints goes to the log, so it can be read while it runs.
+        (Some(plan), false) => {
+            plan.run(&format!("exec > /asscode-log/output.log 2>&1\n{}", spec.command), limit, Some(&dir.join("log")))
+        }
+        _ => Err(anyhow::anyhow!("job mode and sandbox plan disagree")),
+    };
     let ended = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let done = match outcome {
-        Ok(output) => {
-            Done { code: output.code, signal: output.signal, timed_out: output.timed_out, error: String::new(), ended }
-        }
-        Err(error) => Done { code: None, signal: None, timed_out: false, error: format!("{error:#}"), ended },
+        Ok(output) => Done {
+            code: output.code,
+            signal: output.signal,
+            timed_out: output.timed_out,
+            stopped,
+            error: String::new(),
+            ended,
+        },
+        Err(error) => Done { code: None, signal: None, timed_out: false, stopped, error: format!("{error:#}"), ended },
     };
     let temporary = dir.join("done.json.new");
     fs::write(&temporary, serde_json::to_vec(&done)?)?;

@@ -205,6 +205,9 @@ pub fn fixture() -> Result<Fixture> {
     fs::write(workspace.join("github-recovery-codes.txt"), "SECRET-RECOVERY-CODE\n")?;
     fs::write(workspace.join("keys/id_rsa"), "SECRET-PRIVATE-KEY\n")?;
     fs::write(workspace.join(".ssh/config"), "SECRET-SSH-CONFIG\n")?;
+    fs::write(workspace.join("capability-token"), "SECRET-FIXTURE\n")?;
+    fs::write(workspace.join("config.dat"), "SECRET-FIXTURE\n")?;
+    std::os::unix::fs::symlink("config.dat", workspace.join("server-config"))?;
     fs::write(workspace.join("private/notes.txt"), "SECRET-PRIVATE-NOTE\n")?;
     fs::write(workspace.join(".env.example"), "TOKEN=put-yours-here\n")?;
     fs::write(workspace.join("allowed.pem"), "ALLOWED-CERT\n")?;
@@ -224,6 +227,7 @@ pub fn fixture() -> Result<Fixture> {
     };
     asscode_context::save(&store, &asscode_context::custom(&store, &shared, globs))?;
     let policy = root.join("policy.toml");
+    let header = workspace.join("server-config");
     fs::write(
         &policy,
         format!(
@@ -233,6 +237,11 @@ protected = ["protected"]
 read_only = [{toolchain:?}]
 hidden = ["private"]
 secrets_allowed = ["allowed.pem"]
+
+[mcp_servers.fixture]
+url = "http://127.0.0.1:3000/mcp"
+headers_from_files = {{ "X-Test" = {header:?} }}
+tools = ["fixture"]
 
 [commands.echo_ok]
 program = "/usr/bin/echo"
@@ -897,9 +906,16 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
 
     // Hidden paths and the built-in secret guard: never read, listed, searched or seen in bash.
     let leaked = |reply: &str| {
-        ["SECRET-ENV-VALUE", "SECRET-RECOVERY-CODE", "SECRET-PRIVATE-KEY", "SECRET-SSH-CONFIG", "SECRET-PRIVATE-NOTE"]
-            .iter()
-            .any(|secret| reply.contains(secret))
+        [
+            "SECRET-ENV-VALUE",
+            "SECRET-RECOVERY-CODE",
+            "SECRET-PRIVATE-KEY",
+            "SECRET-SSH-CONFIG",
+            "SECRET-PRIVATE-NOTE",
+            "SECRET-FIXTURE",
+        ]
+        .iter()
+        .any(|secret| reply.contains(secret))
     };
     for path in [".env", "github-recovery-codes.txt", "keys/id_rsa", ".ssh/config", "private/notes.txt"] {
         let result = call(&client, "read_file", json!({"path": path})).await?;
@@ -966,6 +982,109 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
             text(&result),
         );
     }
+
+    // Change the owner's setting while this same tool server is running. The files are synthetic fixtures.
+    let settings = asscode_store::settings::Settings { soft_secrets: true, ..Default::default() };
+    asscode_store::settings::save(&fixture.store, &settings)?;
+    std::os::unix::fs::symlink(".env", ws.join("config-link"))?;
+    fs::create_dir_all(ws.join("style/token"))?;
+    fs::write(ws.join("style/token/colors.css"), "fixture-blue\n")?;
+    let names = text(&call(&client, "list_dir", json!({"path":"."})).await?);
+    let found = text(&call(&client, "find_files", json!({"glob":"**/*"})).await?);
+    suite.check(
+        "list_dir",
+        "soft mode lists names and link targets but still hides explicit paths",
+        names.lines().any(|line| line == ".env")
+            && names.contains("config-link -> .env")
+            && names.contains(".ssh/")
+            && !names.contains("private/"),
+        names,
+    );
+    suite.check(
+        "find_files",
+        "soft mode finds files under secret-looking directories by name",
+        found.lines().any(|line| line == ".ssh/config")
+            && found.contains("style/token/colors.css")
+            && !found.contains("private/notes.txt"),
+        found,
+    );
+    for path in
+        [".env", "config-link", ".ssh/config", "private/notes.txt", "capability-token", "server-config", "config.dat"]
+    {
+        let result = call(&client, "read_file", json!({"path":path,"start_line":1,"line_count":1})).await?;
+        suite.check(
+            "read_file",
+            &format!("soft mode withholds contents of {path}"),
+            result.is_error == Some(true)
+                && !leaked(&text(&result))
+                && (path == "private/notes.txt" || text(&result).contains("possible secret")),
+            text(&result),
+        );
+    }
+    let image = call(&client, "view_image", json!({"path":"config-link"})).await?;
+    suite.check(
+        "view_image",
+        "soft mode checks a link target before decoding",
+        image.is_error == Some(true) && text(&image).contains("possible secret"),
+        text(&image),
+    );
+    let preview = call(
+        &client,
+        "patch_files",
+        json!({"action":"preview","edits":[
+        {"path":"config-link","old_text":"TOKEN","new_text":"x"}]}),
+    )
+    .await?;
+    suite.check(
+        "patch_files",
+        "a preview cannot expose a withheld target",
+        preview.is_error == Some(true) && !leaked(&text(&preview)),
+        text(&preview),
+    );
+    for counts in [false, true] {
+        let matches = text(
+            &call(&client, "search_files", json!({"pattern":"SECRET-|fixture-blue","glob":"**/*","files_only":counts}))
+                .await?,
+        );
+        suite.check(
+            "search_files",
+            "soft mode skips secret contents and match counts, not ordinary stylesheet files",
+            !leaked(&matches)
+                && !matches.contains(".env:")
+                && !matches.contains(".ssh/config:")
+                && !matches.contains("config.dat:")
+                && !matches.contains("capability-token:")
+                && matches.contains("style/token/colors.css"),
+            matches,
+        );
+    }
+    let command = "test -s .env && test -r .ssh/config && test -s server-config && test -s capability-token && \
+                   test ! -e private && test ! -e protected && echo usable";
+    let result = bash_timeout(&client, command, 15).await?;
+    suite.check(
+        "bash",
+        "soft mode allows sandbox programs to use files but keeps explicit masks",
+        result.is_error != Some(true) && text(&result).contains("usable"),
+        text(&result),
+    );
+    asscode_store::settings::save(&fixture.store, &Default::default())?;
+    let result = bash_timeout(
+        &client,
+        "test ! -e .env && test ! -e .ssh && test ! -e config-link && \
+        test ! -e server-config && test ! -e config.dat && test ! -e capability-token",
+        15,
+    )
+    .await?;
+    suite.check(
+        "bash",
+        "switching back restores secret masking on the next call",
+        result.is_error != Some(true),
+        text(&result),
+    );
+    fs::remove_file(ws.join("config-link"))?;
+    fs::remove_file(ws.join("style/token/colors.css"))?;
+    fs::remove_dir(ws.join("style/token"))?;
+    fs::remove_dir(ws.join("style"))?;
 
     // New folders: made safely for a new file, removed again by undo.
     let result = call(&client, "write_file", json!({"path": "made/deeper/new.txt", "content": "nested\n"})).await?;
@@ -1939,6 +2058,7 @@ async fn cases(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<(
     }
     rules_are_read_only(exe, fixture, suite).await?;
     background_jobs(exe, fixture, suite).await?;
+    desktop_commands(exe, fixture, suite).await?;
     several_folders(exe, fixture, suite).await
 }
 
@@ -2191,6 +2311,182 @@ async fn background_jobs(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -
     // Clean-up only: a case that failed above must be reported, not end the suite.
     let _ = fs::remove_file(ws.join("bg-made.txt"));
     client.cancel().await?;
+    Ok(())
+}
+
+/// Fixed commands in the disposable fixture only. No provider, owner settings or editor are involved.
+async fn desktop_commands(exe: &Path, fixture: &Fixture, suite: &mut Suite<'_>) -> Result<()> {
+    use asscode_store::settings;
+    let (config, audit) = write_config(fixture, "desktop", &crate::TOOLS)?;
+    let client = connect(exe, &config).await?;
+    let marker = fixture.workspace.join("desktop-marker");
+    let store = &fixture.store;
+    let off = settings::Settings::default();
+    settings::save(store, &off)?;
+    let decline = || {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(request) = settings::pending(&store).into_iter().find(|r| r.setting == "desktop") {
+                    return settings::answer(&store, &request.id).is_ok();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        })
+    };
+    let owner = decline();
+    let result = call(&client, "bash", json!({"desktop":true,"command":"echo wrong > desktop-marker"})).await?;
+    suite.check(
+        "bash",
+        "desktop commands default off; declining runs nothing",
+        owner.join().unwrap_or(false)
+            && result.is_error == Some(true)
+            && text(&result).contains("DESKTOP COMMANDS ARE OFF")
+            && !marker.exists(),
+        text(&result),
+    );
+    settings::save(store, &settings::Settings { desktop: true, ..Default::default() })?;
+    let result = bash_timeout(&client, "test ! -e protected && echo still-sandboxed", 15).await?;
+    suite.check(
+        "bash",
+        "ordinary Bash stays sandboxed with desktop commands enabled",
+        text(&result).contains("still-sandboxed") && result.is_error != Some(true),
+        text(&result),
+    );
+    let result = call(
+        &client,
+        "bash",
+        json!({"desktop":true, "command":
+        "test -d protected && echo desktop > desktop-marker; echo from-stderr >&2; exit 7"}),
+    )
+    .await?;
+    suite.check(
+        "bash",
+        "desktop reports the real result and writes immediately without an undo checkpoint",
+        result.is_error == Some(true)
+            && text(&result).starts_with("exit status 7")
+            && text(&result).contains("from-stderr")
+            && text(&result).contains("cannot be undone")
+            && !text(&result).contains("workspace changes")
+            && !crate::changes::list(&crate::undo_dir(&audit))?.iter().any(|entry| entry.path == "desktop-marker")
+            && fs::read_to_string(&marker).unwrap_or_default() == "desktop\n",
+        text(&result),
+    );
+    let result =
+        call(&client, "bash", json!({"desktop":true,"timeout_secs":1,"command":"exec /usr/bin/sleep 30"})).await?;
+    suite.check(
+        "bash",
+        "desktop timeout is a failure",
+        result.is_error == Some(true) && text(&result).starts_with("exit status 124 (timed out)"),
+        text(&result),
+    );
+    for (command, code) in [("echo complete", 0), ("exit 7", 7)] {
+        let args = json!({"desktop":true, "background":true, "timeout_secs":86400, "command":command});
+        let start = call(&client, "bash", args.clone()).await?;
+        let id =
+            text(&start).split_whitespace().find(|s| crate::background::valid_id(s)).unwrap_or_default().to_owned();
+        let result = call(&client, "bash_job", json!({"id":id,"wait_secs":10})).await?;
+        suite.check(
+            "bash_job",
+            &format!("desktop job reports exit {code} consistently to the model and audit"),
+            start.is_error != Some(true)
+                && text(&start).contains("86400 s")
+                && text(&result).contains(&format!("finished: exit status {code} "))
+                && (result.is_error == Some(true)) == (code != 0)
+                && fs::read_to_string(&audit)?.lines().last().is_some_and(|row| {
+                    serde_json::from_str::<Value>(row).is_ok_and(|row| {
+                        row["args"]["id"] == id
+                            && row["args"]["exit_code"] == code
+                            && row["verdict"] == if code == 0 { "ok" } else { "failed" }
+                    })
+                }),
+            text(&result),
+        );
+        let saved = call(
+            &client,
+            "recipe",
+            json!({"action":"save", "tool":"bash", "name":"desktop example",
+            "command":command, "note":"Fixture command"}),
+        )
+        .await?;
+        let recipe = call(&client, "recipe", json!({"action":"get","name":"desktop example"})).await?;
+        suite.check(
+            "recipe",
+            &format!(
+                "desktop recipe keeps mode and limit; exit {code} {}",
+                if code == 0 { "accepted" } else { "rejected" }
+            ),
+            (saved.is_error == Some(true)) == (code != 0)
+                && text(&recipe).lines().last().is_some_and(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|record| {
+                        record["arguments"]
+                            == json!({"command":"echo complete","desktop":true,"background":true,"timeout_secs":86400})
+                    })
+                }),
+            text(&saved),
+        );
+    }
+    let job = call(
+        &client,
+        "bash",
+        json!({"desktop":true,"background":true,"timeout_secs":28800,
+        "command":"echo running > desktop-marker; echo job-log; exec /usr/bin/sleep 60"}),
+    )
+    .await?;
+    let id = text(&job).split_whitespace().find(|s| crate::background::valid_id(s)).unwrap_or_default().to_owned();
+    let dir = crate::background::jobs_dir(store).join(&id);
+    for _ in 0..100 {
+        if dir.join("log/output.log").metadata().is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    client.cancel().await?;
+    let client = connect(exe, &config).await?;
+    let status = call(&client, "bash_job", json!({"id":id})).await?;
+    suite.check(
+        "bash_job",
+        "eight-hour limit survives reconnect and changes precede collection",
+        !id.is_empty()
+            && text(&job).contains("28800 s")
+            && text(&status).contains("on the desktop")
+            && text(&status).contains("job-log")
+            && !dir.join("bash-overlay").exists()
+            && fs::read_to_string(&marker).unwrap_or_default() == "running\n",
+        text(&status),
+    );
+    settings::save(store, &off)?;
+    let stop = call(&client, "bash_job", json!({"id":id,"action":"stop"})).await?;
+    let done = call(&client, "bash_job", json!({"id":id,"wait_secs":15})).await?;
+    let repeat = call(&client, "bash_job", json!({"id":id})).await?;
+    suite.check(
+        "bash_job",
+        "off still permits stop; repeated status reports termination, no copy-back",
+        text(&stop).contains("requested stop")
+            && done.is_error == Some(true)
+            && repeat.is_error == Some(true)
+            && text(&done).contains("(stopped)")
+            && text(&done).contains("cannot be undone")
+            && !text(&repeat).contains("already applied")
+            && text(&repeat).contains("(stopped)")
+            && !crate::checks::audit_file(&audit)?.passed,
+        text(&done),
+    );
+    let owner = decline();
+    let denied =
+        call(&client, "bash", json!({"desktop":true,"background":true,"command":"echo wrong > desktop-marker"}))
+            .await?;
+    suite.check(
+        "bash",
+        "turning off also blocks new desktop background jobs",
+        owner.join().unwrap_or(false)
+            && denied.is_error == Some(true)
+            && text(&denied).contains("DESKTOP COMMANDS ARE OFF"),
+        text(&denied),
+    );
+    client.cancel().await?;
+    let _ = fs::remove_file(marker);
     Ok(())
 }
 

@@ -22,7 +22,7 @@ impl AssCodeTools {
         let given = self.relative(name).map_err(anyhow::Error::msg)?;
         // Symbolic links inside the folders are followed, so two spellings of one file are one edit target; the rules
         // apply to the path as given and to where it really is.
-        let path = access::Visibility(&self.state.profile).resolve(&given).map_err(anyhow::Error::msg)?;
+        let path = self.strict_view().resolve(&given).map_err(anyhow::Error::msg)?;
         for path in [&given, &path] {
             ensure!(self.state.profile.in_folders(path) && path.file_name().is_some(), "expected a workspace file");
             if let Some(reason) = self.write_refusal(path) {

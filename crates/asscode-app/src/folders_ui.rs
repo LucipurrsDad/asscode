@@ -19,7 +19,12 @@ fn label(text: &str, class: &str) -> gtk::Label {
 
 /// `changed` is called with the managed policy after every change (None when no folders are left), so the rest of the
 /// app opens it.
-pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<PathBuf>)>) -> gtk::Box {
+pub fn build(
+    window: gtk::Window,
+    notice: gtk::Label,
+    store: PathBuf,
+    changed: Rc<dyn Fn(Option<PathBuf>)>,
+) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -32,9 +37,9 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
     root.append(&inner);
     inner.append(&label("Your folders", "detail-title"));
     inner.append(&label(
-        "Models work only in these folders: they read, change files and run commands there, and nothing else on your \
-         computer is visible to them. Keys, .env files, recovery codes and other secrets inside are hidden automatically. \
-         Every change a model makes can be undone.",
+        "File tools and sandboxed commands work in these folders. Undo covers their applied changes. Settings controls \
+         whether sandbox programs can use secret-looking files. Desktop commands and external MCP servers run outside \
+         these folder rules and Undo.",
         "muted",
     ));
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
@@ -79,14 +84,16 @@ pub fn build(window: gtk::Window, notice: gtk::Label, changed: Rc<dyn Fn(Option<
         dialog.present();
         button.set_sensitive(false);
         let button = button.clone();
+        let store = store.clone();
         gtk::glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(|| -> anyhow::Result<String> {
+            let result = gio::spawn_blocking(move || -> anyhow::Result<String> {
                 let places = Places::from_env()?;
                 if !places.policy.exists() {
                     anyhow::bail!("Add a folder before checking access.");
                 }
                 let (profile, _) = asscode_policy::profile::Profile::load(&places.policy)?;
-                asscode_mcp::access::report(&profile, &places.home).map_err(anyhow::Error::msg)
+                let settings = asscode_store::settings::load(&store);
+                asscode_mcp::access::report(&profile, &places.home, &settings).map_err(anyhow::Error::msg)
             })
             .await;
             button.set_sensitive(true);

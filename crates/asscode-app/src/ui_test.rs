@@ -546,10 +546,20 @@ fn desktop_commits_real_operator_actions() {
     widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
     let network = widget::<gtk::CheckButton>(&root, "setting-network");
     let external = widget::<gtk::CheckButton>(&root, "setting-external_mcp");
+    let desktop = widget::<gtk::CheckButton>(&root, "setting-desktop");
+    let soft = widget::<gtk::CheckButton>(&root, "setting-soft_secrets");
+    assert!(!desktop.is_active() && !soft.is_active());
     assert!(!network.is_active() && !external.is_active());
     assert_eq!(asscode_store::settings::load(&store), asscode_store::settings::Settings::default());
     network.set_active(true);
     assert!(asscode_store::settings::load(&store).network);
+    desktop.set_active(true);
+    soft.set_active(true);
+    let settings = asscode_store::settings::load(&store);
+    assert!(settings.desktop && settings.soft_secrets && settings.network && !settings.external_mcp);
+    desktop.set_active(false);
+    assert!(!asscode_store::settings::load(&store).desktop && asscode_store::settings::load(&store).soft_secrets);
+    soft.set_active(false);
     let heading_line = || widget::<gtk::Label>(&root, "page-summary").text().contains("All off by default");
     wait_for(heading_line);
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_SETTINGS") {
@@ -576,6 +586,16 @@ fn desktop_commits_real_operator_actions() {
     dialog.close();
     wait_for(|| asscode_store::settings::pending(&store).is_empty());
     assert!(!asscode_store::settings::load(&store).network);
+    asscode_store::settings::request(&store, "desktop", "unreal-run status").unwrap();
+    wait_for(|| gtk::Window::list_toplevels().len() > before);
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        .find(|candidate| candidate != &window.clone().downcast::<gtk::Window>().unwrap() && candidate.is_visible())
+        .expect("desktop question");
+    dialog.close();
+    wait_for(|| asscode_store::settings::pending(&store).is_empty());
+    assert_eq!(asscode_store::settings::load(&store), asscode_store::settings::Settings::default());
     // Chat: an earlier chat opens from the list into a tab and shows its conversation; a new chat needs a provider.
     let earlier =
         asscode_core::chat::create(&store, asscode_providers::Provider::Claude, Some("haiku".into()), None).unwrap();

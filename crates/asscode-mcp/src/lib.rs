@@ -1,7 +1,7 @@
 //! AssCode's MCP tool server (stdio only: launched by the model CLI as a child process, no network listener).
 //!
-//! Every tool acts only inside the operator policy's workspace and goes through AssCode's existing rules:
-//! protected paths are never written, bash and registered commands run in the bwrap sandbox, and a
+//! File tools and sandboxed commands use the operator policy's workspace. Explicit desktop Bash requires the
+//! owner's opt-in and runs outside those boundaries and Undo. Registered commands stay in the bwrap sandbox, and a
 //! command marked "approval required" runs only after the owner allows it once. A folder the owner shares is shared
 //! whole: how a file is linked never hides it or refuses it (see `access`). Hard-link counts are ignored (a write
 //! replaces the one name it was given, so a file's other names keep their contents), and a symbolic link is followed
@@ -125,6 +125,9 @@ const BASH_LINK_LIMIT: usize = 20_000;
 const BIG_WALK_LIMIT: usize = 3_000_000;
 /// How long a bash call waits for the owner to answer "turn network on?".
 const NETWORK_QUESTION_WAIT: Duration = Duration::from_secs(90);
+/// Said with every result of a command that ran on the owner's desktop.
+const DESKTOP_NOTE: &str = "Desktop commands run outside the sandbox. Changes are immediate, not tracked, and cannot \
+                            be undone by AssCode.";
 
 /// Written by the provider runner for one job, read by `asscode _mcp CONFIG`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -325,7 +328,7 @@ pub struct BashArgs {
     #[schemars(description = "The bash command line to run in the workspace (as with bash -c)")]
     pub command: String,
     #[schemars(
-        description = "Time limit in seconds (default 120, at most 1800; in the background default 3600, at most 21600)"
+        description = "Time limit in seconds (default 120, at most 1800; in the background default 3600, at most 21600, or 86400 on the desktop)"
     )]
     pub timeout_secs: Option<u64>,
     #[schemars(
@@ -333,6 +336,11 @@ pub struct BashArgs {
     )]
     #[serde(default)]
     pub background: bool,
+    #[schemars(
+        description = "Run it on the owner's real desktop instead of the sandbox, for what the sandbox cannot do: starting the Unreal editor through the one-editor guard, applications that need the desktop session, the home folder, host tools. Only when the owner has switched desktop commands on (AssCode asks them otherwise). Its changes are real at once and cannot be undone by AssCode, so use the sandbox for everything else"
+    )]
+    #[serde(default)]
+    pub desktop: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -575,7 +583,7 @@ impl AssCodeTools {
         if let Some(refusal) = self.write_refusal(&given) {
             return Err(refusal.into());
         }
-        let relative = access::Visibility(&self.state.profile).resolve(&given)?;
+        let relative = self.strict_view().resolve(&given)?;
         if let Some(refusal) = self.write_refusal(&relative) {
             return Err(refusal.into());
         }
@@ -685,13 +693,11 @@ impl AssCodeTools {
         Ok(Stored::Written { path: target_relative.display().to_string(), bytes: after.len(), seq })
     }
 
-    /// Every regular file in the workspace as (relative path, full path): symlinks are never followed, `.git` is
-    /// skipped, and the walk stops after a bounded number of entries.
-    /// Every visible regular file in the workspace that `keep` accepts (hidden paths and secrets left out), sorted
-    /// by path. Fresh parallel walk; the filter runs on every core before anything is sorted.
+    /// A fresh parallel walk. Only a name-only query may include secret-looking paths in the owner's softer mode.
     fn walk_matching(
         &self,
         glob: Option<&str>,
+        names_only: bool,
         keep: impl Fn(&str) -> bool + Sync,
     ) -> std::result::Result<Vec<(String, PathBuf)>, String> {
         let ws = self.workspace();
@@ -699,17 +705,20 @@ impl AssCodeTools {
         let skip_build = !glob.is_some_and(|glob| {
             scan::BUILD_FOLDER_NAMES.iter().any(|name| glob.contains(name)) || glob.contains("target")
         });
-        let scanned = self.scan_folders_with(true, skip_build)?;
-        // The scan already found the secret-looking files (and never entered secret folders): only those, and the
-        // policy's own hidden list, need the full check.
+        let view = self.view();
+        let scanned = view.scan_folders_with(true, skip_build)?;
+        // Only the scan's flagged names and the policy's explicit paths need the full check. Don't open the
+        // settings file in the per-entry loop (some engine checkouts contain millions of files).
         let secret: std::collections::HashSet<&PathBuf> = scanned.secret_files.iter().collect();
-        let policy_hidden = !self.state.profile.hidden.is_empty();
+        let policy_hidden = !view.profile.hidden.is_empty();
+        let strict = self.strict_view();
+        let filter = if names_only { &view } else { &strict };
         let mut files: Vec<(String, PathBuf)> = scanned
             .files
             .par_iter()
             .filter_map(|relative| {
                 let text = relative.to_str()?;
-                if !keep(text) || ((policy_hidden || secret.contains(relative)) && self.hidden(relative)) {
+                if !keep(text) || ((policy_hidden || secret.contains(relative)) && filter.hidden(relative)) {
                     return None;
                 }
                 Some((text.to_owned(), ws.join(relative)))
@@ -717,15 +726,6 @@ impl AssCodeTools {
             .collect();
         files.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(files)
-    }
-
-    /// Every folder scanned on its own (never the rest of their common parent), as one workspace-relative scan.
-    fn scan_folders(&self, with_files: bool) -> std::result::Result<scan::Scan, String> {
-        self.scan_folders_with(with_files, false)
-    }
-
-    fn scan_folders_with(&self, with_files: bool, skip_build: bool) -> std::result::Result<scan::Scan, String> {
-        access::Visibility(&self.state.profile).scan_folders_with(with_files, skip_build)
     }
 
     /// Globs whose changes stay in the bash sandbox (build output): the policy's, else Unreal's build folders for a
@@ -749,13 +749,19 @@ impl AssCodeTools {
         globs.iter().filter_map(|glob| compile_glob(glob).ok()).collect()
     }
 
-    /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
-    /// whether the command succeeded.
     /// Everything a sandboxed command needs, worked out now (folders and their overlays under `base`, hidden paths, the
     /// owner's GPU and network settings). Serializable, so a background job's detached runner uses exactly this plan.
     fn sandbox_plan(&self, base: &Path) -> std::result::Result<SandboxPlan, String> {
-        let ws = self.workspace().to_path_buf();
         let settings = asscode_store::settings::load(&self.state.store);
+        self.plan_with_settings(base, &settings)
+    }
+
+    fn plan_with_settings(
+        &self,
+        base: &Path,
+        settings: &asscode_store::settings::Settings,
+    ) -> std::result::Result<SandboxPlan, String> {
+        let ws = self.workspace().to_path_buf();
         let profile = &self.state.profile;
         // One overlay per folder: build output written by one call is still there for the next. A folder the owner
         // made read-only is mounted read-only instead.
@@ -773,7 +779,7 @@ impl AssCodeTools {
             for dir in [&upper, &work] {
                 fs::create_dir_all(dir).map_err(|error| error.to_string())?;
             }
-            let read_only = self.protected(&root);
+            let read_only = self.strict_view().protected(&root);
             folders.push(SandboxFolder { root, real, upper, work, read_only, mask: None });
         }
         let writable =
@@ -793,12 +799,16 @@ impl AssCodeTools {
                 if meta.is_dir() { hidden_dirs.push(relative) } else { hidden_files.push(relative) }
             }
         }
-        // A fresh scan of each folder finds the secrets; the policy's own hidden list and exceptions are applied on
-        // top of it every time.
-        let scanned = self.scan_folders(false)?;
-        let visible = |path: &PathBuf| !self.hidden(path);
-        let mut secret_dirs: Vec<PathBuf> = scanned.secret_dirs.into_iter().filter(|path| !visible(path)).collect();
-        let mut secret_files: Vec<PathBuf> = scanned.secret_files.into_iter().filter(|path| !visible(path)).collect();
+        // In the softer mode programs see the real names and can use the files. No whole-tree scan is needed
+        // for Bash in that case; explicit policy masks below always apply.
+        let view = self.strict_view();
+        let mut secret_dirs = Vec::new();
+        let mut secret_files = Vec::new();
+        if !settings.soft_secrets {
+            let scanned = view.scan_folders_with(false, false)?;
+            secret_dirs.extend(scanned.secret_dirs.into_iter().filter(|path| view.secret(path)));
+            secret_files.extend(scanned.secret_files.into_iter().filter(|path| view.secret(path)));
+        }
         for listed in &profile.hidden {
             let relative = listed.strip_prefix(&ws).unwrap_or(listed).to_path_buf();
             if !profile.in_folders(&relative) {
@@ -985,8 +995,7 @@ impl AssCodeTools {
         }
         if plan.hidden_secrets > 0 {
             text.push_str(&format!(
-                "({} path(s) with secret-looking names, or that the owner hid, are left out of the sandbox entirely; nothing \
-                 else is hidden)\n",
+                "({} path(s) masked by the owner's hidden list or secret rules in the sandbox)\n",
                 plan.hidden_secrets
             ));
         }
@@ -1017,16 +1026,24 @@ impl AssCodeTools {
         (text, applied.is_empty() && skipped.is_empty() && odd.is_empty())
     }
 
-    /// The bash tool's work: run over an overlay of the workspace, then apply what changed. Returns the report and
-    /// whether the command succeeded.
+    /// Ordinary Bash uses the overlay. Only an explicit desktop request with owner permission can skip it.
     fn run_bash(&self, args: &BashArgs, audit: &mut Value) -> std::result::Result<(String, bool), String> {
-        if args.command.trim().is_empty() || args.command.len() > 64 * 1024 {
+        if args.command.trim().is_empty() || args.command.len() > 64 * 1024 || args.command.contains('\0') {
             return Err("give a command line of at most 64 KiB".into());
+        }
+        if args.background && !self.offered().iter().any(|tool| tool == "bash_job") {
+            return Err("background work needs bash_job for status and cancellation; it is not offered here".into());
+        }
+        if args.desktop {
+            self.allow_desktop(&args.command)?;
         }
         if args.background {
             return self.start_background(args, audit).map(|text| (text, true));
         }
         let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).clamp(1, 1800));
+        if args.desktop {
+            return self.run_on_desktop(&args.command, timeout);
+        }
         let job = self.state.undo.parent().ok_or("no job folder")?.to_path_buf();
         let plan = self.sandbox_plan(&job)?;
         let started = SystemTime::now();
@@ -1073,8 +1090,55 @@ impl AssCodeTools {
         Ok((text, success))
     }
 
-    /// Start a long command as a background job: its own overlay and a detached runner (`asscode _bash-job DIR`), so
-    /// it outlives this tool server (a chat turn ends, the job goes on). bash_job checks on it and applies its changes.
+    /// Whether the owner lets commands run on the real desktop. When the setting is off the owner is asked (the
+    /// desktop shows the question) and gets a little while to answer; a refusal says plainly what is needed.
+    fn allow_desktop(&self, command: &str) -> std::result::Result<(), String> {
+        let store = &self.state.store;
+        if asscode_store::settings::load(store).desktop {
+            return Ok(());
+        }
+        let granted = asscode_store::settings::request(store, "desktop", command).ok().is_some_and(|id| {
+            let asked = std::time::Instant::now();
+            while asked.elapsed() < NETWORK_QUESTION_WAIT && asscode_store::settings::is_pending(store, &id) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            if asscode_store::settings::is_pending(store, &id) {
+                let _ = asscode_store::settings::answer(store, &id);
+                return false;
+            }
+            asscode_store::settings::load(store).desktop
+        });
+        if granted {
+            return Ok(());
+        }
+        Err("DESKTOP COMMANDS ARE OFF: this command was meant to run on the owner's real desktop, outside the sandbox, \
+             and the owner has that switched off in AssCode's Settings (\"Commands on my desktop\"). AssCode asked the \
+             owner and it is still off. Nothing ran. Do not try another way round: say once, through ask_owner or in \
+             your answer, that this step needs desktop commands switched on, and carry on with what does not need it."
+            .into())
+    }
+
+    /// A command on the owner's desktop (the owner's setting was checked): the real folders, the real process table,
+    /// the desktop session. Nothing is overlaid, so nothing comes back and nothing can be undone by AssCode.
+    fn run_on_desktop(&self, command: &str, timeout: Duration) -> std::result::Result<(String, bool), String> {
+        let output = asscode_sandbox::run_on_desktop(
+            &asscode_sandbox::Desktop { cwd: self.workspace(), log: None },
+            command,
+            timeout,
+        )
+        .map_err(|error| format!("the command could not be started on the desktop: {error:#}"))?;
+        let code = if output.timed_out { 124 } else { output.code.unwrap_or_else(|| 128 + output.signal.unwrap_or(1)) };
+        let text = format!(
+            "exit status {code}{}\n--- stdout ---\n{}\n--- stderr ---\n{}{}\n{DESKTOP_NOTE}\n",
+            if output.timed_out { " (timed out)" } else { "" },
+            output.stdout,
+            output.stderr,
+            if output.output_truncated { "\n[output truncated]" } else { "" }
+        );
+        Ok((text, !output.timed_out && output.code == Some(0)))
+    }
+
+    /// A detached runner (`asscode _bash-job DIR`) outlives the tool server. Only sandbox jobs use an overlay.
     fn start_background(&self, args: &BashArgs, audit: &mut Value) -> std::result::Result<String, String> {
         let store = &self.state.store;
         let jobs = background::jobs_dir(store);
@@ -1089,24 +1153,35 @@ impl AssCodeTools {
         let id = background::new_id();
         let dir = jobs.join(&id);
         fs::create_dir_all(dir.join("log")).map_err(|error| error.to_string())?;
-        let plan = self.sandbox_plan(&dir)?;
-        let timeout = args.timeout_secs.unwrap_or(3600).clamp(1, background::MAX_SECONDS);
-        let spec = background::Spec {
+        let mut spec = background::Spec {
             id: id.clone(),
             command: args.command.clone(),
-            timeout_secs: timeout,
+            timeout_secs: 0,
             started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
-            plan,
+            // A command on the desktop needs no overlay: it works in the real folders.
+            plan: if args.desktop { None } else { Some(self.sandbox_plan(&dir)?) },
+            desktop: args.desktop,
+            cwd: self.workspace().to_path_buf(),
         };
+        let timeout = args.timeout_secs.unwrap_or(3600).clamp(1, spec.limit());
+        spec.timeout_secs = timeout;
         fs::write(dir.join("spec.json"), serde_json::to_vec_pretty(&spec).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
         let index = self.job_index();
         fs::create_dir_all(&index).map_err(|e| e.to_string())?;
         fs::write(dir.join("owner"), &self.state.scope).map_err(|e| e.to_string())?;
-        fs::write(index.join(&id), args.command.lines().next().unwrap_or("").chars().take(96).collect::<String>())
+        let label: String = args.command.lines().next().unwrap_or("").chars().take(96).collect();
+        fs::write(index.join(&id), if args.desktop { format!("[desktop] {label}") } else { label })
             .map_err(|e| e.to_string())?;
         background::launch(&dir).map_err(|error| format!("could not start the background job: {error}"))?;
         audit["job_id"] = json!(id);
+        if args.desktop {
+            return Ok(format!(
+                "started background job {id} on the owner's desktop (time limit {timeout} s). The job can run between \
+                 turns. Check output and the final result with bash_job (id {id}); action stop requests termination of \
+                 its process group. {DESKTOP_NOTE}"
+            ));
+        }
         Ok(format!(
             "started background job {id} (time limit {} min). It keeps running after this turn. Check it with bash_job \
              (id {id}): it shows the latest output while it runs, and once it has finished the first check applies its \
@@ -1201,7 +1276,7 @@ impl AssCodeTools {
     fn delete_checked(&self, path: &str) -> std::result::Result<u32, String> {
         let given = self.relative(path)?;
         let name = given.file_name().ok_or("invalid path")?;
-        let folder = access::Visibility(&self.state.profile).resolve(given.parent().unwrap_or(Path::new("")))?;
+        let folder = self.strict_view().resolve(given.parent().unwrap_or(Path::new("")))?;
         let real_parent = self.workspace().join(folder).canonicalize().map_err(|_| "no such folder".to_string())?;
         if !self.state.profile.contains(&real_parent) {
             return Err("that path leads outside your folders".into());
@@ -1780,6 +1855,7 @@ impl AssCodeTools {
         let mut created: Vec<String> = Vec::new();
         let Some(parent) = relative.parent() else { return Ok(created) };
         let mut so_far = PathBuf::new();
+        let view = self.view();
         for part in parent.components() {
             so_far.push(part);
             let fail = |message: String, created: &[String]| {
@@ -1788,7 +1864,7 @@ impl AssCodeTools {
                 }
                 Err(message)
             };
-            if let Some(refusal) = self.write_refusal(&so_far) {
+            if let Some(refusal) = self.write_refusal_in(&so_far, &view) {
                 return fail(refusal.into(), &created);
             }
             let full = self.workspace().join(&so_far);
@@ -1819,17 +1895,20 @@ impl AssCodeTools {
     /// Writes, edits and deletions are also refused anywhere inside a `.git` folder, whatever the policy says: git
     /// runs hooks and config from there on the owner's machine, outside the sandbox.
     fn write_refusal(&self, relative: &Path) -> Option<&'static str> {
+        // A write also reads the previous contents for previews and undo. Never checkpoint a withheld file.
+        self.write_refusal_in(relative, &self.strict_view())
+    }
+
+    fn write_refusal_in(&self, relative: &Path, view: &access::Visibility<'_>) -> Option<&'static str> {
         if relative.components().any(|part| part.as_os_str() == ".git") {
             return Some(
                 "AssCode never lets a model change a .git folder (git runs its hooks and config on your machine)",
             );
         }
-        if self.hidden(relative) {
-            return Some(
-                "that path is hidden from models (the policy hides it, or it looks like a secret such as a key or recovery codes)",
-            );
+        if view.hidden(relative) {
+            return Some("the policy hides this path or its contents are withheld as a possible secret");
         }
-        self.protected(relative).then_some("that path is protected by the operator policy")
+        view.protected(relative).then_some("that path is protected by the operator policy")
     }
 
     /// One run of the web helper (search or fetch), with the owner's web setting checked first (the owner is asked
@@ -1900,25 +1979,41 @@ impl AssCodeTools {
         }
     }
 
-    /// Paths models never see: the policy's hidden list, and anything that looks like a secret (keys, recovery codes,
-    /// tokens, credentials) unless the policy allows that exact path.
-    fn hidden(&self, relative: &Path) -> bool {
-        access::Visibility(&self.state.profile).hidden(relative)
+    /// Listing follows the current setting. Reading, previewing or checkpointing contents is always stricter.
+    fn view(&self) -> access::Visibility<'_> {
+        access::Visibility {
+            profile: &self.state.profile,
+            soft_secrets: asscode_store::settings::load(&self.state.store).soft_secrets,
+        }
     }
 
-    fn protected(&self, relative: &Path) -> bool {
-        access::Visibility(&self.state.profile).protected(relative)
+    fn strict_view(&self) -> access::Visibility<'_> {
+        access::Visibility { profile: &self.state.profile, soft_secrets: false }
     }
 
-    /// How a symbolic link is shown in a listing (see `access::link_note`).
-    fn link_note(&self, link: &Path, name: &str) -> String {
-        access::link_note(&self.state.profile, link, name)
+    fn readable_file(&self, relative: &Path) -> std::result::Result<PathBuf, String> {
+        let view = self.view();
+        let check = |path: &Path| -> std::result::Result<(), String> {
+            if view.hidden(path) {
+                return Err("no such file or folder in the workspace".into());
+            }
+            if view.secret(path) {
+                return Err(
+                    "possible secret: programs can use this file, but file tools cannot show its contents".into()
+                );
+            }
+            Ok(())
+        };
+        check(relative)?;
+        let real = self.existing(relative)?;
+        check(real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?)?;
+        Ok(real)
     }
 
     /// The real location of an existing path (symbolic links followed), which must still be inside the folders. A link
     /// that leaves them is refused by name, with where it points.
     fn existing(&self, relative: &Path) -> std::result::Result<PathBuf, String> {
-        let real = self.workspace().join(access::Visibility(&self.state.profile).resolve(relative)?);
+        let real = self.workspace().join(self.strict_view().resolve(relative)?);
         if fs::symlink_metadata(&real).is_err() {
             return Err("no such file or folder in the workspace".into());
         }
@@ -1993,7 +2088,7 @@ impl AssCodeTools {
                 .collect();
             if !files.is_empty() {
                 text.push_str(&format!(
-                    "\nChanged this attempt ({}): {}",
+                    "\nChanged this attempt ({} tracked by Undo): {}",
                     files.len(),
                     files.into_iter().take(24).collect::<Vec<_>>().join(", ")
                 ));
@@ -2034,10 +2129,8 @@ impl AssCodeTools {
     fn lsp(&self, Parameters(args): Parameters<LspArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
-            if self.hidden(&relative)
-                || self.existing(&relative)?.strip_prefix(self.workspace()).map_or(true, |real| self.hidden(real))
-                || !matches!(args.operation.as_str(), "diagnostics" | "definition" | "references")
-            {
+            self.readable_file(&relative)?;
+            if !matches!(args.operation.as_str(), "diagnostics" | "definition" | "references") {
                 return Err("expected a visible source and diagnostics, definition or references".into());
             }
             let server = match relative.extension().and_then(|ext| ext.to_str()) {
@@ -2056,7 +2149,10 @@ impl AssCodeTools {
                 format!("/usr/bin/python3 -I -c {} {}", quote(include_str!("lsp.py")), quote(&json!(args).to_string()));
             let tmp =
                 tempfile::tempdir_in(self.state.undo.parent().ok_or("no job folder")?).map_err(|e| e.to_string())?;
-            let plan = self.sandbox_plan(tmp.path())?;
+            // Diagnostics may quote other files in the project. LSP is a file tool, not a Bash command.
+            let mut settings = asscode_store::settings::load(&self.state.store);
+            settings.soft_secrets = false;
+            let plan = self.plan_with_settings(tmp.path(), &settings)?;
             let out = plan.run(&command, Duration::from_secs(90), None).map_err(|e| e.to_string())?;
             if out.timed_out || out.code != Some(0) || out.output_truncated {
                 return Err(format!(
@@ -2076,13 +2172,7 @@ impl AssCodeTools {
     fn read_file(&self, Parameters(args): Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = self.relative(&args.path)?;
-            if self.hidden(&relative) {
-                return Err("no such file or folder in the workspace".into());
-            }
-            let real = self.existing(&relative)?;
-            if self.hidden(real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?) {
-                return Err("no such file or folder in the workspace".into());
-            }
+            let real = self.readable_file(&relative)?;
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -2113,26 +2203,27 @@ impl AssCodeTools {
     fn list_dir(&self, Parameters(args): Parameters<PathArgs>) -> Result<CallToolResult, McpError> {
         let result = (|| -> std::result::Result<String, String> {
             let relative = if args.path == "." { PathBuf::new() } else { self.relative(&args.path)? };
-            if self.hidden(&relative) {
+            let view = self.view();
+            if view.hidden(&relative) {
                 return Err("no such file or folder in the workspace".into());
             }
             let real = self.existing(&relative)?;
             // The rules apply to where the folder really is (the same place when no link was followed).
             let inner = real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?.to_path_buf();
-            if self.hidden(&inner) {
+            if view.hidden(&inner) {
                 return Err("no such file or folder in the workspace".into());
             }
             let mut names: Vec<String> = fs::read_dir(&real)
                 .map_err(|error| error.to_string())?
                 .flatten()
-                .filter(|entry| !self.hidden(&inner.join(entry.file_name())))
+                .filter(|entry| !view.hidden(&inner.join(entry.file_name())))
                 .map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     match entry.file_type() {
                         Ok(kind) if kind.is_dir() => format!("{name}/"),
                         // A link says where it leads, so nobody takes a linked folder for a file or a link that
                         // leaves the shared folders for a missing one.
-                        Ok(kind) if kind.is_symlink() => self.link_note(&entry.path(), &name),
+                        Ok(kind) if kind.is_symlink() => access::link_note(&view, &entry.path(), &name),
                         _ => name,
                     }
                 })
@@ -2245,7 +2336,7 @@ impl AssCodeTools {
             // Without an explicit glob, build output and binary assets are not searched.
             let build = self.sandbox_only();
             let candidates: Vec<(String, PathBuf)> =
-                self.walk_matching(args.glob.as_deref(), |relative| match &filter {
+                self.walk_matching(args.glob.as_deref(), false, |relative| match &filter {
                     Some(glob) => glob.is_match(relative),
                     None => !build.iter().any(|glob| glob.is_match(relative)) && !is_binary_name(relative),
                 })?;
@@ -2261,7 +2352,11 @@ impl AssCodeTools {
                 let mut found: Vec<(String, Vec<String>)> = chunk
                     .par_iter()
                     .filter_map(|(relative, path)| {
-                        let mut file = File::open(path).ok()?;
+                        let mut file = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(path)
+                            .ok()?;
                         // Checked on the opened file, so it cannot be swapped between the check and the read.
                         let meta = file.metadata().ok()?;
                         if !meta.is_file() || meta.len() > SEARCH_FILE_LIMIT {
@@ -2343,7 +2438,7 @@ impl AssCodeTools {
         let result = (|| -> std::result::Result<String, String> {
             let glob = compile_glob(&args.glob)?;
             let mut found: Vec<String> = self
-                .walk_matching(Some(&args.glob), |relative| glob.is_match(relative))?
+                .walk_matching(Some(&args.glob), true, |relative| glob.is_match(relative))?
                 .into_iter()
                 .map(|(relative, _)| relative)
                 .collect();
@@ -2368,11 +2463,14 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: an overlay of the workspace without protected paths, no home folder, read-only system, network only if the owner switched it on. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths, symlinks and links refused; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes."
+        description = "Run any bash command line (pipes, scripts, builds, tests, git, sed...) in AssCode's sandbox: an overlay of the workspace without protected paths, no home folder, read-only system, its own process space, network only if the owner switched it on. Afterwards every file it created, changed or deleted in the workspace is applied back through the same checks as write_file (protected paths refused; new symbolic links not put into the real folders; files changed meanwhile left alone; git-ignored output such as build folders not copied back), and each applied change can be undone by the owner. Returns the real exit status, output and the list of applied changes. With desktop: true the command runs on the owner's real desktop instead (see that parameter): use it only for what the sandbox cannot do, such as starting the Unreal editor through its guard."
     )]
     fn bash(&self, Parameters(args): Parameters<BashArgs>) -> Result<CallToolResult, McpError> {
         let mut log = json!({"command": args.command.chars().take(500).collect::<String>(),
             "command_truncated": args.command.chars().nth(500).is_some(), "timeout_secs": args.timeout_secs});
+        if args.desktop {
+            log["desktop"] = json!(true);
+        }
         let outcome = self.run_bash(&args, &mut log);
         match outcome {
             Ok((text, success)) => {
@@ -2473,7 +2571,7 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Use action list without id to discover this chat/task's running and finished jobs without applying changes. With id, status waits up to wait_secs (max 600) and the first finished check brings changes back. action stop stops it."
+        description = "Use action list without id to discover this chat/task's jobs. With id, status waits up to wait_secs (max 600) and collects the result. Only sandboxed jobs apply changes on first collection. Desktop changes are immediate. action stop requests cancellation; check status for the final result."
     )]
     fn bash_job(&self, Parameters(args): Parameters<JobArgs>) -> Result<CallToolResult, McpError> {
         let mut log = json!({"id": args.id, "action": args.action, "wait_secs": args.wait_secs});
@@ -2497,12 +2595,36 @@ impl AssCodeTools {
                 &fs::read(dir.join("spec.json")).map_err(|_| "no such background job".to_string())?,
             )
             .map_err(|error| error.to_string())?;
+            if spec.plan.is_some() == spec.desktop {
+                return Err("job mode and sandbox plan disagree".into());
+            }
+            let context = if spec.desktop {
+                log["desktop"] = json!(true);
+                " on the desktop"
+            } else {
+                ""
+            };
             let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
             if args.action.as_deref() == Some("stop") {
-                return Ok(if background::stop(&dir) {
-                    format!("stopping background job {} (its changes so far come back with the next check)", args.id)
+                let requested = background::stop(&dir, spec.desktop);
+                log["stop_requested"] = json!(requested);
+                if dir.join("applied.txt").exists() {
+                    log["repeat"] = json!(true);
+                }
+                return Ok(if requested {
+                    if spec.desktop {
+                        format!(
+                            "requested stop for desktop job {} and its process group; check status for the result",
+                            args.id
+                        )
+                    } else {
+                        format!(
+                            "stopping background job {} (its changes so far come back with the next check)",
+                            args.id
+                        )
+                    }
                 } else {
-                    format!("background job {} is not running", args.id)
+                    format!("no stop request sent for background job {}{context}; check its status", args.id)
                 });
             }
             if let Some(action) = args.action.as_deref().filter(|action| *action != "status") {
@@ -2517,31 +2639,42 @@ impl AssCodeTools {
                 fs::read(dir.join("done.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
             let Some(done) = done else {
                 if background::runner(&dir).is_none() {
-                    return Err(format!(
-                        "background job {} ended without finishing (the computer restarted, or it was killed)",
-                        args.id
-                    ));
+                    return Err(format!("background job {}{context} ended without recording a result", args.id));
                 }
                 let tail = background::output_tail(&dir, 6000);
+                let elapsed = now().saturating_sub(spec.started);
                 return Ok(format!(
-                    "background job {} is still running ({} min {} s so far, limit {} min)\n--- latest output ---\n{}",
+                    "background job {}{context} is still running ({} min {} s so far, limit {} s)\n--- latest output ---\n{}",
                     args.id,
-                    (now() - spec.started) / 60,
-                    (now() - spec.started) % 60,
-                    spec.timeout_secs / 60,
+                    elapsed / 60,
+                    elapsed % 60,
+                    spec.timeout_secs,
                     tail
                 ));
             };
-            let code = if done.timed_out { 124 } else { done.code.unwrap_or_else(|| 128 + done.signal.unwrap_or(1)) };
+            let elapsed = done.ended.saturating_sub(spec.started);
+            let code =
+                if done.timed_out { Some(124) } else { done.code.or_else(|| done.signal.map(|signal| 128 + signal)) };
+            let status = code.map_or_else(|| "no exit status".into(), |code| format!("exit status {code}"));
             let mut text = format!(
-                "background job {} finished: exit status {code}{} after {} min {} s\n",
+                "background job {}{context} finished: {status}{} after {} min {} s\n",
                 args.id,
-                if done.timed_out { " (timed out)" } else { "" },
-                (done.ended - spec.started) / 60,
-                (done.ended - spec.started) % 60
+                if done.timed_out {
+                    " (timed out)"
+                } else if done.stopped {
+                    " (stopped)"
+                } else {
+                    ""
+                },
+                elapsed / 60,
+                elapsed % 60
             );
             if !done.error.is_empty() {
-                text.push_str(&format!("the sandbox refused to run it: {}\n", done.error));
+                text.push_str(&format!(
+                    "{}: {}\n",
+                    if spec.desktop { "it could not be run on the desktop" } else { "the sandbox refused to run it" },
+                    done.error
+                ));
             }
             text.push_str(&format!("--- output (end) ---\n{}\n", background::output_tail(&dir, 12000)));
             // The first check after it ended applies its changes; later checks repeat that report.
@@ -2550,19 +2683,31 @@ impl AssCodeTools {
             let guard = File::open(&dir).map_err(|e| e.to_string())?;
             guard.lock().map_err(|e| e.to_string())?;
             log["exit_code"] = json!(code);
-            let report = match fs::read_to_string(&applied) {
-                Ok(report) => {
+            let succeeded = done.code == Some(0)
+                && done.signal.is_none()
+                && !done.timed_out
+                && !done.stopped
+                && done.error.is_empty();
+            log["succeeded"] = json!(succeeded);
+            let report = match (fs::read_to_string(&applied), &spec.plan) {
+                (Ok(report), Some(_)) => {
                     log["repeat"] = json!(true);
                     format!("{report}(already applied at an earlier check)\n")
                 }
-                Err(_) => {
+                // A command on the desktop worked in the real folders: nothing waits to be brought back.
+                (repeat, None) => {
+                    if repeat.is_ok() {
+                        log["repeat"] = json!(true);
+                    } else {
+                        fs::write(&applied, "").map_err(|error| error.to_string())?;
+                    }
+                    format!("{DESKTOP_NOTE}\n")
+                }
+                (Err(_), Some(plan)) => {
                     let _edits = self.edit_lock().map_err(|error| error.to_string())?;
                     let started = UNIX_EPOCH + Duration::from_secs(spec.started);
-                    let (report, unchanged) = self.apply_plan(&spec.plan, started);
+                    let (report, unchanged) = self.apply_plan(plan, started);
                     log["workspace_unchanged"] = json!(unchanged);
-                    log["succeeded"] = json!(
-                        done.code == Some(0) && done.signal.is_none() && !done.timed_out && done.error.is_empty()
-                    );
                     fs::write(&applied, &report).map_err(|error| error.to_string())?;
                     // The job's overlays (work/work has no permissions; remove_overlay opens it up first).
                     remove_overlay(&dir);
@@ -2575,13 +2720,11 @@ impl AssCodeTools {
         // The audit keeps the first line (running / finished with its exit status), like bash.
         match result {
             Ok(text) => {
-                let verdict = if log["exit_code"].as_i64().is_some_and(|code| code != 0) || log["succeeded"] == false {
-                    "failed"
-                } else {
-                    "ok"
-                };
+                // A status query that collected a failed command must agree with the audit and foreground Bash.
+                let failed = log["succeeded"] == false;
+                let verdict = if failed { "failed" } else { "ok" };
                 self.record("bash_job", log, verdict, text.lines().next().unwrap_or_default());
-                ok(text)
+                if failed { Ok(CallToolResult::error(vec![ContentBlock::text(text)])) } else { ok(text) }
             }
             Err(reason) => {
                 self.record("bash_job", log, "refused", &reason);
@@ -2597,14 +2740,12 @@ impl AssCodeTools {
         let log = json!({"path": args.path});
         let result = (|| -> std::result::Result<(String, &'static str, String), String> {
             let relative = self.relative(&args.path)?;
-            if self.hidden(&relative) {
-                return Err("no such file or folder in the workspace".into());
-            }
-            let real = self.existing(&relative)?;
-            if self.hidden(real.strip_prefix(self.workspace()).map_err(|_| "outside workspace")?) {
-                return Err("no such file or folder in the workspace".into());
-            }
-            let mut file = File::open(&real).map_err(|error| error.to_string())?;
+            let real = self.readable_file(&relative)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&real)
+                .map_err(|error| error.to_string())?;
             let meta = file.metadata().map_err(|error| error.to_string())?;
             if !meta.is_file() {
                 return Err("not a file".into());
@@ -2669,7 +2810,8 @@ impl AssCodeTools {
         let wait = Duration::from_secs(args.timeout_secs.unwrap_or(15).clamp(2, 30));
         let result = (|| -> std::result::Result<String, String> {
             let relative = if args.path == "." { PathBuf::new() } else { self.relative(&args.path)? };
-            if self.hidden(&relative) {
+            let view = self.view();
+            if view.hidden(&relative) {
                 return Err("no such file or folder in the workspace".into());
             }
             // Symlinks resolved first; the real place must be inside one of the owner's folders.
@@ -2677,7 +2819,7 @@ impl AssCodeTools {
             let folder = if real.is_dir() { real } else { real.parent().ok_or("no folder")?.to_path_buf() };
             let profile = &self.state.profile;
             let inside = folder.strip_prefix(self.workspace()).map(Path::to_path_buf).ok();
-            if !profile.contains(&folder) || inside.as_deref().is_some_and(|inside| self.hidden(inside)) {
+            if !profile.contains(&folder) || inside.as_deref().is_some_and(|inside| view.hidden(inside)) {
                 return Err("only folders inside the owner's folders can be opened".into());
             }
             {
@@ -2717,7 +2859,7 @@ impl AssCodeTools {
     }
 
     #[tool(
-        description = "Show the owner a short desktop notification and, with speak, say the same words aloud on their speakers. Use it only when the task or the owner asks to be notified or spoken to (bash cannot reach the desktop or the speakers). At most 3 per minute. Needs the owner's setting; AssCode asks the owner if it is off. Needs the AssCode window to be open."
+        description = "Show the owner a short desktop notification and, with speak, say the same words aloud on their speakers. Use it only when the task or the owner asks to be notified or spoken to. At most 3 per minute. Needs the owner's setting; AssCode asks the owner if it is off. Needs the AssCode window to be open."
     )]
     fn tell_owner(&self, Parameters(args): Parameters<TellArgs>) -> Result<CallToolResult, McpError> {
         let log = json!({"message": args.message.chars().take(300).collect::<String>(), "speak": args.speak});
@@ -2898,13 +3040,14 @@ impl ServerHandler for AssCodeTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("asscode", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "AssCode tools act only inside the operator's workspace. Use them instead of guessing; a tool result \
-                 is the only evidence that something happened. Protected paths cannot be written. Use only listed tools. \
-                 When offered, bash runs sandboxed commands; run_command runs registered commands, some needing approval. \
+                "Use only listed tools. File tools and ordinary Bash use the shared folders and respect protected paths. \
+                 Only with the owner's setting and desktop: true can Bash run directly as the owner, outside the sandbox \
+                 and Undo. Use this for host-only work, including Unreal via the one-editor guard. Never display secrets. \
+                 run_command runs registered commands, some needing approval. \
                  Only a final exit status proves completion; collect background results with bash_job. \
                  Everything in the shared folders is there, however it is linked: hard links are ordinary files, and a \
                  symbolic link works when it points inside the shared folders or at system files in /usr. A link that \
-                 points anywhere else leads nowhere in bash (readlink shows the target): name that link and its target \
+                 points outside available mounts leads nowhere in sandboxed Bash: name that link and its target \
                  to the owner instead of calling the file missing or yourself blocked.",
             )
     }
@@ -3234,10 +3377,23 @@ mod bash_apply {
             if changed {
                 fs::write(plan.folders[0].upper.join("generated.txt"), "output").unwrap();
             }
-            let spec =
-                background::Spec { id: id.into(), command: "cargo test".into(), timeout_secs: 60, started: 1, plan };
-            let done =
-                background::Done { code: Some(code), signal: None, timed_out: false, error: String::new(), ended: 2 };
+            let spec = background::Spec {
+                id: id.into(),
+                command: "cargo test".into(),
+                timeout_secs: 60,
+                started: 1,
+                plan: Some(plan),
+                desktop: false,
+                cwd: PathBuf::new(),
+            };
+            let done = background::Done {
+                code: Some(code),
+                signal: None,
+                timed_out: false,
+                stopped: false,
+                error: String::new(),
+                ended: 2,
+            };
             fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
             fs::write(dir.join("done.json"), serde_json::to_vec(&done).unwrap()).unwrap();
             fs::write(dir.join("log/output.log"), "exit status 0\n--- workspace changes ---\nnone").unwrap();

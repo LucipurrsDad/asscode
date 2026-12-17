@@ -92,7 +92,7 @@ pub enum Action {
     RememberTools(bool),
     /// Stop the supervisor this window started, unless it still has work.
     Shutdown,
-    /// Undo every file change the selected task's model made (newest first; refuses on conflicts).
+    /// Undo the selected task's checkpointed file changes (newest first; refuses on conflicts).
     Undo {
         key: String,
     },
@@ -874,9 +874,10 @@ impl Backend {
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .map(|call| {
-                        let mark = match call["verdict"].as_str() {
-                            Some("ok") => "✓",
-                            Some("pending") => "⏳",
+                        let mark = match asscode_mcp::checks::display_verdict(&call) {
+                            "ok" => "✓",
+                            "pending" | "started" | "running" | "stop requested" => "⏳",
+                            "external" | "no stop sent" => "–",
                             _ => "✗",
                         };
                         format!("{mark} {} {} — {}", string(&call, "tool"), call["args"], string(&call, "detail"))

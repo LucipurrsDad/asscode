@@ -301,6 +301,7 @@ fn evidence_pages_show_the_work_and_never_run_model_text() {
         turn_dir.join("tools.jsonl"),
         r#"{"time":1797070000,"tool":"web_search","args":{"query":"x"},"verdict":"ok","detail":"1 bytes"}
 {"time":1797070001,"tool":"read_file","args":{"path":".env"},"verdict":"refused","detail":"hidden"}
+{"time":1797070002,"tool":"bash","args":{"command":"make","desktop":true,"job_id":"b1"},"verdict":"ok","detail":"started background job b1"}
 "#,
     )
     .unwrap();
@@ -328,6 +329,8 @@ fn evidence_pages_show_the_work_and_never_run_model_text() {
     assert!(page.contains("&lt;script&gt;") && page.contains("<strong>ok</strong>"));
     assert!(page.contains("web_search") && page.contains("refused") && page.contains("claude-haiku-5-5"));
     assert!(page.contains("1 tool call(s) were refused") && page.contains("web content is untrusted"));
+    assert!(page.contains("bash (desktop)") && page.contains(">started<") && page.contains("file diffs and Undo"));
+    assert!(!page.contains("Ran without AssCode tools"));
     assert!(
         page.contains("clips/run.mp4") && page.contains("Open videos") && !page.contains("<video"),
         "video handling"

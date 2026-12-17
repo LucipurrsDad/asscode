@@ -5,6 +5,11 @@
 //! folders. How a file is linked is never a reason. Hard-link counts are not consulted anywhere, and a symbolic link
 //! works like the path it points to as long as that path is inside the folders; when it is not, the refusal names the
 //! link and where it points, so nobody has to guess why something is missing.
+//!
+//! Names that look like secrets come in two strengths, the owner's choice (Settings). Strict, the default: they are
+//! not there at all, in bash or any tool. Soft ("don't hide, just don't read"): they stay on disk where the programs a
+//! model runs can use them, are listed like any file, and only their contents are kept back by the file tools. The
+//! owner's own hidden list is not there at all either way.
 use crate::scan;
 use asscode_policy::profile::Profile;
 use std::{
@@ -16,16 +21,21 @@ use std::{
 /// Rows of one kind shown in the access report before the rest is only counted.
 const REPORT_ROWS: usize = 200;
 
-pub(crate) struct Visibility<'a>(pub &'a Profile);
+pub(crate) struct Visibility<'a> {
+    pub profile: &'a Profile,
+    /// The owner keeps secret-looking files on disk for programs: they are not hidden, their contents are just never
+    /// shown (see `secret`).
+    pub soft_secrets: bool,
+}
 impl Visibility<'_> {
     /// Every folder scanned on its own (never the rest of their common parent), as one workspace-relative scan.
     fn scan_each(
         &self,
         one: impl Fn(&Path) -> std::result::Result<scan::Scan, String>,
     ) -> std::result::Result<scan::Scan, String> {
-        let ws = self.0.workspace.as_path();
+        let ws = self.profile.workspace.as_path();
         let mut all = scan::Scan::default();
-        for root in self.0.folder_roots() {
+        for root in self.profile.folder_roots() {
             let found = one(&ws.join(&root))?;
             let prefix = |paths: Vec<PathBuf>| paths.into_iter().map(|path| root.join(path)).collect::<Vec<_>>();
             all.secret_dirs.extend(prefix(found.secret_dirs));
@@ -33,6 +43,13 @@ impl Visibility<'_> {
             all.symlinks.extend(prefix(found.symlinks));
             all.files.extend(prefix(found.files));
             all.folders += found.folders;
+        }
+        // The header helper may use an ordinary-looking file in a shared project.
+        for relative in &self.profile.header_paths {
+            if self.profile.in_folders(relative) && ws.join(relative).is_file() && !all.secret_files.contains(relative)
+            {
+                all.secret_files.push(relative.to_owned());
+            }
         }
         Ok(all)
     }
@@ -43,41 +60,52 @@ impl Visibility<'_> {
         skip_build: bool,
     ) -> std::result::Result<scan::Scan, String> {
         self.scan_each(|folder| match (with_files, skip_build) {
-            (true, true) => scan::scan_project_files(folder),
-            (true, false) => scan::scan_with_files(folder),
+            (true, true) => scan::scan_project_files(folder, self.soft_secrets),
+            (true, false) => scan::scan_with_files(folder, self.soft_secrets),
             _ => scan::scan(folder),
         })
     }
 
+    /// Not there for models at all: outside the owner's folders, on the policy's hidden list, or (unless the owner
+    /// keeps such files on disk) a name that looks like a secret.
     pub(crate) fn hidden(&self, relative: &Path) -> bool {
-        let profile = self.0;
+        let profile = self.profile;
         // Outside the owner's folders (siblings of them under their common parent): never seen.
-        if !profile.in_folders(relative) && !profile.leads_to_folder(relative) {
+        if relative.components().any(|part| !matches!(part, Component::Normal(_)))
+            || (!profile.in_folders(relative) && !profile.leads_to_folder(relative))
+        {
             return true;
         }
-        let under =
-            |listed: &PathBuf| relative.starts_with(listed.strip_prefix(self.0.workspace.as_path()).unwrap_or(listed));
+        let under = |listed: &PathBuf| {
+            relative.starts_with(listed.strip_prefix(self.profile.workspace.as_path()).unwrap_or(listed))
+        };
         if profile.hidden.iter().any(under) {
             return true;
         }
-        asscode_policy::secrets::looks_secret(relative)
-            && !profile
-                .secrets_allowed
-                .iter()
-                .any(|allowed| relative == allowed.strip_prefix(self.0.workspace.as_path()).unwrap_or(allowed))
+        !self.soft_secrets && self.secret(relative)
+    }
+
+    /// A name that looks like a secret (a key, a token, `.env`, anything in `.ssh`) and that the policy does not
+    /// allow by its exact path. Its contents are never shown by a file tool, whether or not the file is hidden.
+    pub(crate) fn secret(&self, relative: &Path) -> bool {
+        let matches = |path: &PathBuf| relative == path.strip_prefix(&self.profile.workspace).unwrap_or(path);
+        self.profile.header_paths.iter().any(|p| p == relative)
+            || (asscode_policy::secrets::looks_secret(relative) && !self.profile.secrets_allowed.iter().any(matches))
     }
 
     pub(crate) fn protected(&self, relative: &Path) -> bool {
-        self.0.protected.iter().any(|protected| {
-            let protected = protected.strip_prefix(self.0.workspace.as_path()).unwrap_or(protected);
+        self.profile.protected.iter().any(|protected| {
+            let protected = protected.strip_prefix(self.profile.workspace.as_path()).unwrap_or(protected);
             relative.starts_with(protected)
         })
     }
 
     /// A real path models may reach: inside one of the folders, or a folder on the way down to one.
     fn reachable(&self, real: &Path) -> bool {
-        self.0.contains(real)
-            || real.strip_prefix(self.0.workspace.as_path()).is_ok_and(|inner| self.0.leads_to_folder(inner))
+        self.profile.contains(real)
+            || real
+                .strip_prefix(self.profile.workspace.as_path())
+                .is_ok_and(|inner| self.profile.leads_to_folder(inner))
     }
 
     /// Where a workspace path really is: symbolic links in the part that exists are followed, the rest is kept as
@@ -85,7 +113,7 @@ impl Visibility<'_> {
     /// or points at nothing, is refused by name. The caller still applies the hidden and protected rules to the
     /// result, so a link never opens what its target's own path would not.
     pub(crate) fn resolve(&self, relative: &Path) -> std::result::Result<PathBuf, String> {
-        let ws = self.0.workspace.as_path();
+        let ws = self.profile.workspace.as_path();
         let mut real = ws.to_path_buf();
         let mut shown = PathBuf::new();
         let mut parts = relative.components();
@@ -96,8 +124,13 @@ impl Visibility<'_> {
             match fs::symlink_metadata(&candidate) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     let target = fs::read_link(&candidate).unwrap_or_default();
-                    let resolved = candidate.canonicalize().map_err(|_| {
-                        format!("{} is a symbolic link to {}, which does not exist", shown.display(), target.display())
+                    let resolved = candidate.canonicalize().map_err(|error| {
+                        let reason = if error.kind() == std::io::ErrorKind::NotFound {
+                            "which does not exist".to_owned()
+                        } else {
+                            format!("which could not be resolved: {error}")
+                        };
+                        format!("{} is a symbolic link to {}, {reason}", shown.display(), target.display())
                     })?;
                     if !self.reachable(&resolved) {
                         return Err(format!(
@@ -125,11 +158,14 @@ impl Visibility<'_> {
 
 /// What a symbolic link in a listing points to, as models are shown it: `name -> target`, with a `/` after the name
 /// when it leads to a folder they can enter, and a plain note when it leads out of the shared folders or nowhere.
-pub(crate) fn link_note(profile: &Profile, link: &Path, name: &str) -> String {
-    let view = Visibility(profile);
+pub(crate) fn link_note(view: &Visibility<'_>, link: &Path, name: &str) -> String {
+    let profile = view.profile;
     let target = fs::read_link(link).unwrap_or_default();
     match link.canonicalize() {
-        Err(_) => format!("{name} -> {} (broken link: nothing is there)", target.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            format!("{name} -> {} (broken link: nothing is there)", target.display())
+        }
+        Err(error) => format!("{name} -> {} (could not resolve: {error})", target.display()),
         Ok(real) if !view.reachable(&real) => format!("{name} -> {} (outside the shared folders)", target.display()),
         // What the owner hid stays unnamed, whichever way a model comes to it.
         Ok(real) if real.strip_prefix(&profile.workspace).is_ok_and(|inner| view.hidden(inner)) => {
@@ -141,17 +177,19 @@ pub(crate) fn link_note(profile: &Profile, link: &Path, name: &str) -> String {
 }
 
 /// Owner-facing snapshot of what models cannot reach in the shared folders, and why. Reads names and link targets
-/// only, never file contents.
-pub fn report(profile: &Profile, home: &Path) -> Result<String, String> {
-    let view = Visibility(profile);
-    let scan = view.scan_each(scan::scan_symlinks)?;
+/// only, never file contents. `soft_secrets` is the owner's setting (see the module text).
+pub fn report(profile: &Profile, home: &Path, settings: &asscode_store::settings::Settings) -> Result<String, String> {
+    let soft_secrets = settings.soft_secrets;
+    let view = Visibility { profile, soft_secrets };
+    let scan = view.scan_each(|folder| scan::scan_symlinks(folder, soft_secrets))?;
     let ws = profile.workspace.as_path();
-    let (mut outside, mut broken, mut system) = (Vec::new(), Vec::new(), 0usize);
+    let (mut outside, mut broken, mut unresolved, mut system) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
     for link in scan.symlinks.iter().filter(|path| !view.hidden(path)) {
         let target = fs::read_link(ws.join(link)).unwrap_or_default();
         let row = format!("  {} -> {}", link.display(), target.display());
         match ws.join(link).canonicalize() {
-            Err(_) => broken.push(row),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => broken.push(row),
+            Err(error) => unresolved.push(format!("{row} ({error})")),
             Ok(real) if view.reachable(&real) => {}
             // Bash has the system's own programs and libraries, and what the policy lists as read_only.
             Ok(real) if real.starts_with("/usr") || profile.read_only.iter().any(|path| real.starts_with(path)) => {
@@ -160,17 +198,24 @@ pub fn report(profile: &Profile, home: &Path) -> Result<String, String> {
             Ok(_) => outside.push(row),
         }
     }
-    let hidden_dirs = scan.secret_dirs.iter().filter(|path| view.hidden(path)).count();
-    let hidden_files = scan.secret_files.iter().filter(|path| view.hidden(path)).count();
+    let hidden_dirs = scan.secret_dirs.iter().filter(|path| view.secret(path)).count();
+    let hidden_files = scan.secret_files.iter().filter(|path| view.secret(path)).count();
     let mut text = format!(
-        "Shared folders • {}: {}\nEverything inside them is visible to models, however it is linked (hard links \
-         included). Only what is listed below is kept out.\n\n\
-         Hidden by name • {hidden_dirs} folders, {hidden_files} files that look like secrets (keys, tokens, .env), plus {} \
-         on your hidden list\n\
+        "Shared folders • {}: {}\nFile tools and sandboxed commands use the shared folders. A file is visible \
+         however it is linked (hard links included), subject to these rules.\n\n\
+         {} • {hidden_dirs} folders, {hidden_files} files that look like secrets (keys, tokens, .env), plus {} \
+         on your hidden list\n{}\
          Protected, models may read but not change • {} paths\n\n",
         profile.folders.len(),
         profile.describe(),
+        if soft_secrets { "Kept on disk, contents not shown" } else { "Hidden by name" },
         profile.hidden.len(),
+        if soft_secrets {
+            "Sandbox programs can use these files and may print their contents. File tools list names but withhold \
+             contents. Your hidden list still applies to both.\n"
+        } else {
+            "They are left out of sandboxed Bash and file tools. You can change the name rule in Settings.\n"
+        },
         profile.protected.len(),
     );
     text.push_str(&format!(
@@ -184,9 +229,11 @@ pub fn report(profile: &Profile, home: &Path) -> Result<String, String> {
                 .to_owned()
         }
     ));
-    for (rows, heading) in
-        [(&outside, None), (&broken, Some("Broken symbolic links (they point at nothing on the desktop either)"))]
-    {
+    for (rows, heading) in [
+        (&outside, None),
+        (&broken, Some("Broken symbolic links (they point at nothing on the desktop either)")),
+        (&unresolved, Some("Symbolic links that could not be resolved")),
+    ] {
         if let Some(heading) = heading {
             text.push_str(&format!("\n{heading} • {}\n", rows.len()));
         }
@@ -213,10 +260,11 @@ pub fn report(profile: &Profile, home: &Path) -> Result<String, String> {
     };
     text.push_str(&format!(
         "\nUnreal guard ~/.config/agent-rules/bin/unreal-run • {status}, {}\n\
-         Bash commands run in their own process space, so the guard cannot count the desktop's editors from there: a \
-         model cannot start Unreal through it from inside a shared folder.\n\
+         Sandboxed Bash has a separate process space. To start Unreal use the guard through Bash with desktop: true.\n\
+         Commands on my desktop: {}. Desktop commands run as you, outside the folder rules and Undo.\n\
          Names and link targets only. This does not establish launch permission or whether an editor is running.\n",
-        if profile.contains(&guard) { "under a shared root" } else { "outside shared roots" }
+        if profile.contains(&guard) { "under a shared root" } else { "outside shared roots" },
+        if settings.desktop { "on" } else { "off" }
     ));
     Ok(text)
 }
@@ -250,9 +298,19 @@ mod tests {
         std::os::unix::fs::symlink("nowhere", ws.join("gone")).unwrap();
         std::os::unix::fs::symlink("/usr/bin/env", ws.join("env")).unwrap();
         let profile = profile(home, "protected = [\"private\"]\n");
-        let text = report(&profile, home).unwrap();
+        let mut settings = asscode_store::settings::Settings::default();
+        let text = report(&profile, home, &settings).unwrap();
+        assert!(
+            text.contains("Hidden by name • 0 folders, 1 files") && text.contains("left out of sandboxed Bash"),
+            "{text}"
+        );
+        settings.soft_secrets = true;
+        settings.desktop = true;
+        let soft = report(&profile, home, &settings).unwrap();
+        assert!(soft.contains("Commands on my desktop: on") && text.contains("Commands on my desktop: off"));
+        assert!(soft.contains("Kept on disk, contents not shown • 0 folders, 1 files"), "{soft}");
         assert!(text.contains("however it is linked") && !text.contains("Editor") && !text.contains("alias"), "{text}");
-        assert!(text.contains("0 folders, 1 files that look like secrets") && text.contains("• 1 paths"), "{text}");
+        assert!(text.contains("• 1 paths"), "{text}");
         assert!(
             text.contains("lead outside the shared folders • 1")
                 && text.contains(&format!("  tool -> {}", home.join("elsewhere/tool").display())),
@@ -266,7 +324,7 @@ mod tests {
         fs::write(&guard, b"fixture").unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(ws.join("tool")).unwrap();
-        let refreshed = report(&profile, home).unwrap();
+        let refreshed = report(&profile, home, &settings).unwrap();
         assert!(refreshed.contains("desktop sees file with execute bits, outside shared roots"), "{refreshed}");
         assert!(refreshed.contains("lead outside the shared folders • 0\n") && !refreshed.contains("tool ->"));
     }
@@ -283,8 +341,9 @@ mod tests {
         std::os::unix::fs::symlink("deep/file.txt", ws.join("real/short")).unwrap();
         std::os::unix::fs::symlink(home.join("elsewhere"), ws.join("out")).unwrap();
         std::os::unix::fs::symlink("missing", ws.join("gone")).unwrap();
+        std::os::unix::fs::symlink("cycle", ws.join("cycle")).unwrap();
         let profile = profile(home, "");
-        let view = Visibility(&profile);
+        let view = Visibility { profile: &profile, soft_secrets: false };
         let resolve = |path: &str| view.resolve(Path::new(path));
         assert_eq!(resolve("real/deep/file.txt").unwrap(), Path::new("real/deep/file.txt"));
         assert_eq!(resolve("alias/deep/file.txt").unwrap(), Path::new("real/deep/file.txt"));
@@ -298,9 +357,22 @@ mod tests {
             "{outside}"
         );
         assert_eq!(resolve("gone").unwrap_err(), "gone is a symbolic link to missing, which does not exist");
-        assert_eq!(link_note(&profile, &ws.join("alias"), "alias"), "alias/ -> real");
-        assert_eq!(link_note(&profile, &ws.join("real/short"), "short"), "short -> deep/file.txt");
-        assert!(link_note(&profile, &ws.join("out"), "out").ends_with("(outside the shared folders)"));
-        assert_eq!(link_note(&profile, &ws.join("gone"), "gone"), "gone -> missing (broken link: nothing is there)");
+        assert_eq!(link_note(&view, &ws.join("alias"), "alias"), "alias/ -> real");
+        assert_eq!(link_note(&view, &ws.join("real/short"), "short"), "short -> deep/file.txt");
+        assert!(link_note(&view, &ws.join("out"), "out").ends_with("(outside the shared folders)"));
+        assert_eq!(link_note(&view, &ws.join("gone"), "gone"), "gone -> missing (broken link: nothing is there)");
+        assert!(resolve("cycle").unwrap_err().contains("could not be resolved"));
+        assert!(link_note(&view, &ws.join("cycle"), "cycle").contains("could not resolve"));
+        // Secret-looking names: hidden by default; kept on disk when the owner says so, and then still "secret"
+        // (contents not shown). A folder merely named like a secret holds ordinary files.
+        let soft = Visibility { profile: &profile, soft_secrets: true };
+        for (path, secret) in
+            [(".env", true), (".ssh/config", true), ("keys/id_rsa", true), ("style/token/a.css", false)]
+        {
+            let path = Path::new(path);
+            assert_eq!((view.hidden(path), view.secret(path)), (secret, secret), "{path:?} strict");
+            assert_eq!((soft.hidden(path), soft.secret(path)), (false, secret), "{path:?} soft");
+        }
+        assert!(soft.hidden(Path::new("../outside")), "outside the folders is hidden under either setting");
     }
 }

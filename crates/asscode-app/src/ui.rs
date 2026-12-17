@@ -643,7 +643,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let evidence = gtk::Button::with_label("Open evidence page");
     evidence.set_widget_name("open-evidence");
     evidence.set_tooltip_text(Some(
-        "A self-contained HTML page with the answer, every tool call, file change and caveat, opened in your browser",
+        "A self-contained HTML page with the answer, tool calls, tracked changes and caveats, opened in your browser",
     ));
     let review = gtk::Button::with_label("Open review page");
     review.set_widget_name("open-review");
@@ -734,9 +734,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let use_tools = gtk::CheckButton::with_label("Let it use AssCode tools (first add a folder on the Folders page)");
     use_tools.set_widget_name("use-tools");
     use_tools.set_tooltip_text(Some(
-        "The model may read and write files in the policy's workspace (never its protected paths) and run the \
-         policy's registered commands in the sandbox. Commands marked approval-required wait for you on the Approvals page. \
-         Only tools that passed `asscode qualify` for this build are offered.",
+        "File tools and ordinary Bash follow your folder rules. Registered commands run in the sandbox and may \
+         require approval. Desktop commands and your own MCP servers, if enabled in Settings, act outside the \
+         sandbox and Undo.",
     ));
     composer.append(&use_tools);
     let repository = gtk::Entry::new();
@@ -897,13 +897,21 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     stack.add_named(&settings_scroll, Some("settings"));
     settings_view.append(&label("Settings", "detail-title"));
     settings_view.append(&label(
-        "Everything here starts switched off. A change applies to the next tool call, also in running jobs.",
+        "Everything starts off. Changes apply to new commands. A running command keeps the access it started with.",
         "muted",
     ));
     let toggles: Vec<(gtk::CheckButton, &str)> = [
-        ("network", "Network for bash commands",
-         "Lets a model's bash commands reach the internet, for example to download packages (cargo fetch, pip, npm, git clone). \
+        ("network", "Network for sandboxed bash commands",
+         "Lets sandboxed commands reach the internet, for example to download packages (cargo fetch, pip, npm, git clone). \
           Outgoing only: they can never open a server. While it is off, AssCode asks you when a command needs it."),
+        ("desktop", "Commands on my desktop",
+         "Lets models request Bash outside the sandbox, for example to start Unreal through unreal-run. These commands \
+          run as you, with your files, network, GPU and desktop session. Folder restrictions, hidden paths and Undo \
+          do not apply. Ordinary Bash stays sandboxed. When off, AssCode asks before enabling this for all jobs."),
+        ("soft_secrets", "Let sandbox programs use secret-looking files",
+         "File tools can list names such as .env but won’t show or edit their contents. Sandbox programs can read \
+          these files and may print their contents in command output. Your hidden list still applies. When off, \
+          secret-looking files are hidden from both."),
         ("external_mcp", "My own MCP servers (for example Unreal EngineWire)",
          "Gives the model the MCP servers listed under [mcp_servers] in the open policy, limited to the tools listed there. \
           They act outside AssCode's sandbox (for example in the Unreal editor), so AssCode cannot undo what they do."),
@@ -911,8 +919,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
          "Lets models search the web and read public web pages (web_search, web_fetch) through a private SearXNG on this \
           machine. Pages on this computer or your home network are never fetched, and models are told web content is \
           untrusted. While it is off, AssCode asks you when a model needs it."),
-        ("gpu", "GPU for bash commands (Blender, Vulkan, renders, bakes)",
-         "Lets a model's bash commands use the graphics card, for example to render in Blender, run a Vulkan tool or bake \
+        ("gpu", "GPU for sandboxed bash commands (Blender, Vulkan, renders, bakes)",
+         "Lets sandboxed commands use the graphics card, for example to render in Blender, run a Vulkan tool or bake \
           textures. Commands then also see the system's hardware information (read-only). They share the GPU with \
           everything else on this computer, Unreal included."),
         ("announce", "Let models notify me and speak",
@@ -949,11 +957,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             for (switch, key) in &toggles {
                 switch.set_active(match *key {
                     "network" => current.network,
+                    "desktop" => current.desktop,
+                    "soft_secrets" => current.soft_secrets,
                     "session_logs" => current.session_logs,
                     "web" => current.web,
                     "gpu" => current.gpu,
                     "announce" => current.announce,
-                    _ => current.external_mcp,
+                    "external_mcp" => current.external_mcp,
+                    _ => unreachable!("unknown setting: {key}"),
                 });
             }
             loading.set(false);
@@ -971,11 +982,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let mut current = asscode_store::settings::load(&store);
             match key {
                 "network" => current.network = switch.is_active(),
+                "desktop" => current.desktop = switch.is_active(),
+                "soft_secrets" => current.soft_secrets = switch.is_active(),
                 "session_logs" => current.session_logs = switch.is_active(),
                 "web" => current.web = switch.is_active(),
                 "gpu" => current.gpu = switch.is_active(),
                 "announce" => current.announce = switch.is_active(),
-                _ => current.external_mcp = switch.is_active(),
+                "external_mcp" => current.external_mcp = switch.is_active(),
+                _ => unreachable!("unknown setting: {key}"),
             }
             show_notice(&notice, asscode_store::settings::save(&store, &current).map(|()| "Settings saved.".into()));
         });
@@ -1409,21 +1423,31 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             };
             let web = request.setting == "web";
             let announce = request.setting == "announce";
-            if request.setting != "network" && !web && !announce {
+            let desktop = request.setting == "desktop";
+            if request.setting != "network" && !web && !announce && !desktop {
                 let _ = asscode_store::settings::answer(&store, &request.id);
                 return glib::ControlFlow::Continue;
             }
             asking.set(true);
             let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .message(if web {
+                .message(if desktop {
+                    "Allow commands on your desktop?"
+                } else if web {
                     "A model wants to use the web"
                 } else if announce {
                     "A model wants to tell you something"
                 } else {
                     "A command needs network access"
                 })
-                .detail(if web {
+                .detail(if desktop {
+                    format!(
+                        "A model asked to run this outside the sandbox:\n\n{}\n\nThis turns on desktop commands for \
+                         all chats and jobs until you switch them off in Settings. Commands run as you, with your files, \
+                         network, GPU and desktop session. Folder protections and Undo do not apply.",
+                        request.reason
+                    )
+                } else if web {
                     format!(
                         "A model wants to search the web or read a web page, and web access is switched off:\n\n{}\n\nTurn \
                          web search and pages on for models? The model is waiting for your answer. You can switch it off \
@@ -1443,7 +1467,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                         request.reason
                     )
                 })
-                .buttons(if web {
+                .buttons(if desktop {
+                    ["Keep it off", "Enable desktop commands"]
+                } else if web {
                     ["Keep it off", "Turn web on"]
                 } else if announce {
                     ["Keep it off", "Allow"]
@@ -1457,9 +1483,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             let asking = Rc::clone(&asking);
             let show_settings = show_settings.clone();
             dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
-                if choice == Ok(1) {
+                if choice == Ok(1) && asscode_store::settings::is_pending(&store, &request.id) {
                     let mut current = asscode_store::settings::load(&store);
-                    if web {
+                    if desktop {
+                        current.desktop = true
+                    } else if web {
                         current.web = true
                     } else if announce {
                         current.announce = true
@@ -1661,7 +1689,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let remember_send = send.clone();
     // The Folders page: it tells the worker to open the policy it manages after every change.
     // Straight to the worker (like the tools checkbox): it is not an operator action that holds up the others.
-    let folders_page = crate::folders_ui::build(win.clone().upcast(), notice.clone(), {
+    let folders_page = crate::folders_ui::build(win.clone().upcast(), notice.clone(), store.clone(), {
         let send = send.clone();
         Rc::new(move |policy: Option<PathBuf>| {
             let _ = send.send(Request::Act(Action::Folders(policy.map(|path| path.to_string_lossy().into_owned()))));

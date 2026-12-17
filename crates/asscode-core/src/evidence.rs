@@ -163,17 +163,19 @@ fn calls_html(calls: &[Value]) -> String {
     let mut out =
         String::from("<table><tr><th>Time</th><th>Tool</th><th>Result</th><th>Arguments</th><th>Detail</th></tr>");
     for call in calls {
-        let verdict = call["verdict"].as_str().unwrap_or("?");
+        let verdict = asscode_mcp::checks::display_verdict(call);
         let class = match verdict {
             "ok" => "ok",
-            "external" | "pending" => "warn",
-            _ => "bad",
+            "failed" | "refused" => "bad",
+            _ => "warn",
         };
+        let tool = call["tool"].as_str().unwrap_or("?");
+        let context = if call["args"]["desktop"] == true { " (desktop)" } else { "" };
         let _ = write!(
             out,
             "<tr><td class=\"muted\">{}</td><td><code>{}</code></td><td class=\"{class}\">{}</td><td><code>{}</code></td><td>{}</td></tr>",
             escape(&date(call["time"].as_i64().unwrap_or(0))),
-            escape(call["tool"].as_str().unwrap_or("?")),
+            escape(&format!("{tool}{context}")),
             escape(verdict),
             escape(&call["args"].to_string().chars().take(400).collect::<String>()),
             escape(&call["detail"].as_str().unwrap_or("").chars().take(400).collect::<String>()),
@@ -238,7 +240,7 @@ fn changes_html(runs: &[&Run]) -> String {
 /// What the page cannot vouch for, stated plainly.
 fn caveats(runs: &[&Run], tools_on: bool) -> Vec<String> {
     let mut notes = Vec::new();
-    if !tools_on {
+    if !tools_on && runs.iter().all(|run| run.calls.is_empty()) {
         notes.push("Ran without AssCode tools: the model could not read files or run anything, so any facts about files are its own claims.".into());
     }
     for run in runs {
@@ -280,6 +282,13 @@ fn caveats(runs: &[&Run], tools_on: bool) -> Vec<String> {
         notes.push(format!(
             "{external} call(s) went to the owner's own MCP servers, outside AssCode's sandbox and undo."
         ));
+    }
+    if runs
+        .iter()
+        .flat_map(|run| &run.calls)
+        .any(|call| call["args"]["desktop"] == true && call["verdict"] != "refused")
+    {
+        notes.push("Desktop commands act directly on your computer. Their changes are outside AssCode's file diffs and Undo. A background launch or stop request is not a final result.".into());
     }
     notes.push("Tests or checks the model reports are only as good as the tool output on this page; nothing else was verified.".into());
     notes
@@ -377,6 +386,7 @@ pub fn task_page(store: &Path, key: &str) -> Result<PathBuf> {
         ),
         None => ("?".into(), "?".into(), None, false),
     };
+    let tools_on = tools_on || runs.iter().any(|run| !run.calls.is_empty());
     let policy = spec.as_ref().and_then(|spec| {
         spec.steps.iter().find_map(|step| match step {
             crate::queue::Step::Provider { policy, .. } => policy.clone(),

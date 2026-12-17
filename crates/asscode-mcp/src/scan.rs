@@ -35,6 +35,10 @@ struct Walk {
     root: PathBuf,
     with_files: bool,
     with_symlinks: bool,
+    /// The owner keeps secret-looking files on disk for programs (their contents are still never shown): folders
+    /// with secret-looking names are entered like any other, and every file whose contents must not be shown is
+    /// listed in `secret_files` (by its own name, or for being inside a folder such as `.ssh`).
+    enter_secrets: bool,
     /// Leave build output and caches out (find_files and search_files without a glob naming them).
     skip_build: bool,
     entries: AtomicUsize,
@@ -44,7 +48,7 @@ struct Walk {
 }
 
 impl Walk {
-    fn visit<'s>(&'s self, relative: PathBuf, scope: &rayon::Scope<'s>) {
+    fn visit<'s>(&'s self, relative: PathBuf, inside_secret: bool, scope: &rayon::Scope<'s>) {
         if self.too_big.load(Ordering::Relaxed) {
             return;
         }
@@ -90,19 +94,24 @@ impl Walk {
             if name == ".git" {
                 continue;
             }
-            // Secret folders are never entered, so the name alone decides. Paths are only built when kept.
+            // Secret folders are never entered, so the name alone decides (unless the owner keeps secret-looking
+            // files on disk: then they are entered too). Paths are only built when kept.
             let secret = asscode_policy::secrets::name_looks_secret(&name);
             if kind.is_dir() {
                 let path = relative.join(&name);
-                if secret {
+                if secret && !self.enter_secrets {
                     local.secret_dirs.push(path);
                 } else if self.skip_build && is_build_folder(&name, unreal) {
                     continue;
                 } else {
-                    scope.spawn(move |scope| self.visit(path, scope));
+                    let inside = inside_secret || asscode_policy::secrets::secret_folder(&name);
+                    if secret {
+                        local.secret_dirs.push(path.clone());
+                    }
+                    scope.spawn(move |scope| self.visit(path, inside, scope));
                 }
             } else if kind.is_file() {
-                if secret {
+                if secret || inside_secret {
                     local.secret_files.push(relative.join(&name));
                 }
                 if self.with_files {
@@ -155,18 +164,25 @@ pub const BUILD_FOLDER_NAMES: [&str; 13] = [
     "DerivedDataCache",
 ];
 
-fn run(workspace: &Path, with_files: bool, with_symlinks: bool, skip_build: bool) -> Result<Scan, String> {
+fn run(
+    workspace: &Path,
+    with_files: bool,
+    with_symlinks: bool,
+    skip_build: bool,
+    enter_secrets: bool,
+) -> Result<Scan, String> {
     let walk = Walk {
         root: workspace.to_path_buf(),
         with_files,
         with_symlinks,
+        enter_secrets,
         skip_build,
         entries: AtomicUsize::new(0),
         folders: AtomicUsize::new(0),
         too_big: AtomicBool::new(false),
         found: Mutex::new(Scan::default()),
     };
-    rayon::scope(|scope| walk.visit(PathBuf::new(), scope));
+    rayon::scope(|scope| walk.visit(PathBuf::new(), false, scope));
     if walk.too_big.load(Ordering::Relaxed) {
         return Err(format!(
             "the workspace is too big to scan (more than {ENTRY_LIMIT} entries or folders nested more than {DEPTH_LIMIT} deep)"
@@ -183,22 +199,24 @@ fn run(workspace: &Path, with_files: bool, with_symlinks: bool, skip_build: bool
 
 /// Secrets, for the bash sandbox (the only paths it hides besides the policy's own lists).
 pub fn scan(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, false, false, false)
+    run(workspace, false, false, false, false)
 }
 
 /// Secrets and every symbolic link, for the owner's access report.
-pub fn scan_symlinks(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, false, true, false)
+pub fn scan_symlinks(workspace: &Path, enter_secrets: bool) -> Result<Scan, String> {
+    run(workspace, false, true, false, enter_secrets)
 }
 
-/// Every regular file plus secrets, for find_files and search_files.
-pub fn scan_with_files(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, true, false, false)
+/// Every regular file plus secrets, for find_files and search_files. With `enter_secrets` (the owner keeps
+/// secret-looking files on disk) folders with secret-looking names are listed too, and `secret_files` names every
+/// file whose contents must not be shown.
+pub fn scan_with_files(workspace: &Path, enter_secrets: bool) -> Result<Scan, String> {
+    run(workspace, true, false, false, enter_secrets)
 }
 
 /// Like scan_with_files, without build output, dependencies and caches (see is_build_folder).
-pub fn scan_project_files(workspace: &Path) -> Result<Scan, String> {
-    run(workspace, true, false, true)
+pub fn scan_project_files(workspace: &Path, enter_secrets: bool) -> Result<Scan, String> {
+    run(workspace, true, false, true, enter_secrets)
 }
 
 /// The on-disk scan cache of earlier builds is no longer used.
@@ -221,7 +239,7 @@ mod tests {
         fs::write(ws.join("a/b/plain.txt"), "x").unwrap();
         fs::write(ws.join(".ssh/id"), "x").unwrap();
         fs::write(ws.join(".git/hooks/pre-commit"), "x").unwrap();
-        let first = scan_with_files(&ws).unwrap();
+        let first = scan_with_files(&ws, false).unwrap();
         assert_eq!(first.secret_dirs, vec![PathBuf::from(".ssh")]);
         assert_eq!(first.files, vec![PathBuf::from("a/b/plain.txt")], ".git and secret folders are not listed");
         assert!(
@@ -237,7 +255,7 @@ mod tests {
         // Hard links are ordinary files of the folder, whether their other names are inside it or outside.
         fs::write(dir.path().join("outside.txt"), "x").unwrap();
         fs::hard_link(dir.path().join("outside.txt"), ws.join("c/outside-link.txt")).unwrap();
-        let third = scan_with_files(&ws).unwrap();
+        let third = scan_with_files(&ws, false).unwrap();
         assert_eq!(
             third.files.iter().filter(|path| path.starts_with("c")).count(),
             2,
@@ -247,9 +265,23 @@ mod tests {
         // Symbolic links are never followed by the walk, and are listed only for the access report.
         std::os::unix::fs::symlink(dir.path().join("outside.txt"), ws.join("c/out")).unwrap();
         std::os::unix::fs::symlink("../a", ws.join("c/in")).unwrap();
-        assert_eq!(scan_symlinks(&ws).unwrap().symlinks, vec![PathBuf::from("c/in"), PathBuf::from("c/out")]);
-        let listed = scan_with_files(&ws).unwrap();
+        assert_eq!(scan_symlinks(&ws, false).unwrap().symlinks, vec![PathBuf::from("c/in"), PathBuf::from("c/out")]);
+        let listed = scan_with_files(&ws, false).unwrap();
         assert!(listed.symlinks.is_empty() && !listed.files.iter().any(|path| path.starts_with("c/in")));
+        // When the owner keeps secret-looking files on disk, nothing is left out of the list: folders with
+        // secret-looking names are entered, and the files whose contents must not be shown are named. A folder that
+        // is merely called like a secret (style sheets in `token/`) holds ordinary files.
+        fs::create_dir_all(ws.join("style/token")).unwrap();
+        fs::write(ws.join("style/token/colors.css"), "x").unwrap();
+        let strict = scan_with_files(&ws, false).unwrap();
+        assert!(!strict.files.iter().any(|path| path.starts_with(".ssh") || path.starts_with("style/token")));
+        let soft = scan_with_files(&ws, true).unwrap();
+        for file in [".ssh/id", "style/token/colors.css", "a/b/.env"] {
+            assert!(soft.files.contains(&PathBuf::from(file)), "{file} is not listed: {:?}", soft.files);
+        }
+        let mut unshown = soft.secret_files.clone();
+        unshown.sort();
+        assert_eq!(unshown, vec![PathBuf::from(".ssh/id"), PathBuf::from("a/b/.env")]);
         // Build output, dependencies and caches are left out of the project file list only.
         for folder in ["node_modules/pkg", "rust/target/debug", "game/Intermediate", "game/Source", "notes/Saved"] {
             fs::create_dir_all(ws.join(folder)).unwrap();
@@ -265,7 +297,7 @@ mod tests {
         ] {
             fs::write(ws.join(file), "x").unwrap();
         }
-        let project = super::scan_project_files(&ws).unwrap();
+        let project = super::scan_project_files(&ws, false).unwrap();
         let listed: Vec<String> = project.files.iter().map(|path| path.display().to_string()).collect();
         assert!(
             listed.contains(&"game/Source/a.cpp".to_string()) && listed.contains(&"notes/Saved/keep.md".to_string()),
@@ -278,7 +310,7 @@ mod tests {
             "{listed:?}"
         );
         assert!(
-            scan_with_files(&ws).unwrap().files.iter().any(|path| path.starts_with("node_modules")),
+            scan_with_files(&ws, false).unwrap().files.iter().any(|path| path.starts_with("node_modules")),
             "the full list keeps them"
         );
     }
@@ -296,7 +328,7 @@ mod timing {
             let scan = super::scan(&root).unwrap();
             let for_bash = started.elapsed();
             let started = std::time::Instant::now();
-            let listed = super::scan_with_files(&root).unwrap();
+            let listed = super::scan_with_files(&root, false).unwrap();
             println!(
                 "SCAN round {round}: bash scan {for_bash:?} ({} folders, {} secret files); file list {:?} ({} files)",
                 scan.folders,

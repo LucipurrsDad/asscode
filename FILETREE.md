@@ -44,7 +44,8 @@ asscode/
 │   │   ├── src/github.rs      # GitHub for the owner through gh: read, clone, reviewed push, pull requests
 │   │   └── src/job.rs         # Plan restoration, usage readings, result contracts and advisory review
 │   ├── asscode-mcp/           # stdio MCP tool server, checkpoints/diff/undo, parallel workspace scan (scan.rs), shared visibility rules, symbolic-link resolution and the owner's access report (access.rs), web helper (web/asscode_web.py), qualification suite, client of its own server for local models (client.rs)
-│   │   ├── src/checks.rs      # Shared live and final check interpretation from the private audit
+│   │   ├── src/background.rs  # Detached sandbox and desktop jobs, cancellation requests, log tails and exit receipts
+│   │   ├── src/checks.rs      # Shared live and final check interpretation and display of command outcomes
 │   │   ├── src/patch.rs       # Preflight, preview, grouped write and undo for multi-file edits
 │   │   ├── src/recipes.rs     # Project-specific commands saved by request against successful audit receipts
 │   │   ├── src/updates.rs     # Owner correction delivery, scoped background discovery and completion notices
@@ -52,7 +53,8 @@ asscode/
 │   ├── asscode-policy/        # Protected edits, TOML profiles and evidence gates
 │   ├── asscode-providers/     # Claude/OpenAI CLIs (plan logins), Ollama with its tool loop (local_tools.rs), admission, live transcripts
 │   │   └── src/lib.rs         # Provider calls and content-free model.progress markers for Claude job attempts
-│   ├── asscode-sandbox/       # Read-only snapshots and Linux process isolation
+│   ├── asscode-sandbox/       # Read-only snapshots, Linux process isolation and explicit desktop execution
+│   │   └── src/desktop.rs     # Opt-in host Bash, session environment, process-group supervision and output capture
 │   └── asscode-store/         # SQLite handoffs, sessions, command approvals, owner settings (settings.rs), memory notes (memory.rs), owner questions (questions.rs), folders to open for open_path (opens.rs), messages for tell_owner (announcements.rs)
 ├── docs/                      # Purpose, architecture, policy, providers, tools (MCP); screenshots/ for the README
 │   ├── aur-preflight-1.0.4.md # AssCode 6d01095 release build, staged payload and outstanding AUR checks

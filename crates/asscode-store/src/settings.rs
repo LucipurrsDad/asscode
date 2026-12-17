@@ -13,7 +13,7 @@ use std::{
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// bash commands may use the network (outgoing only; listening is always blocked).
+    /// Sandboxed bash commands may use the network (outgoing only; listening is always blocked).
     pub network: bool,
     /// Pass the owner's own MCP servers from the policy (for example an Unreal editor server) to the model.
     pub external_mcp: bool,
@@ -21,10 +21,18 @@ pub struct Settings {
     pub session_logs: bool,
     /// Models may search the web and read public web pages (AssCode's web_search and web_fetch).
     pub web: bool,
-    /// bash commands may use the GPU (/dev/dri and a read-only /sys): Blender, Vulkan, GPU renders and bakes.
+    /// Sandboxed bash commands may use the GPU (/dev/dri and a read-only /sys): Blender, Vulkan, GPU renders and bakes.
     pub gpu: bool,
     /// Models may show the owner a short notification and say it aloud (tell_owner).
     pub announce: bool,
+    /// A model may run a command on the owner's real desktop, outside the sandbox (bash with `desktop`): the Unreal
+    /// editor through the one-editor guard, GPU applications, long test runs. AssCode cannot undo what such a command
+    /// changes, and hidden or protected paths are not kept from it.
+    pub desktop: bool,
+    /// Files whose names look like secrets stay on disk, visible to the programs a model runs, and the file tools
+    /// never show their contents. Off: such files are left out of the sandbox and of every tool entirely. The owner's
+    /// own hidden list is hidden either way.
+    pub soft_secrets: bool,
 }
 
 /// AssCode's own instructions for every model (`~/.config/asscode/AGENTS.md`), edited on the Settings page.

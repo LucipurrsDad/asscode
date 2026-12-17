@@ -1,4 +1,8 @@
-//! Linux execution boundary. Candidate processes never receive writable host mounts.
+//! Linux execution boundary. Candidate processes never receive writable host mounts. The one exception is `desktop`:
+//! a command on the owner's real desktop, with no boundary at all, for when the owner has switched that on.
+
+mod desktop;
+pub use desktop::{DESKTOP_MAX_SECONDS, Desktop, run_on_desktop, run_on_desktop_until};
 
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self, MemfdFlags, Mode, OFlags};

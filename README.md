@@ -1,9 +1,10 @@
 # AssCode
 
 AssCode is a Linux desktop where Claude, Codex and local Ollama models work in your folders through AssCode's own
-governed tools. Models propose; AssCode decides what runs: every file change is undoable, bash runs in a bubblewrap
-sandbox that cannot see your secrets, rule files change only with your approval, and jobs only start inside your
-plan's included allowance (plan logins, never API keys). OpenCode inspired the workflow; this repository contains no
+governed tools. Bash runs in bubblewrap by default. You can undo edits from file tools and changes applied from
+the sandbox. For work that needs your real desktop, such as launching Unreal, you can enable desktop commands
+in Settings. Those commands run as you, outside the folder rules and Undo. Jobs use your plan's included
+allowance (plan logins, never API keys). OpenCode inspired the workflow; this repository contains no
 translated or copied OpenCode source.
 
 ![Chat: the model's words with its tool calls as collapsible rows](docs/screenshots/chat.png)
@@ -11,7 +12,7 @@ translated or copied OpenCode source.
 | | |
 | --- | --- |
 | ![Folders page](docs/screenshots/folders.png) | ![Settings page](docs/screenshots/settings.png) |
-| **Folders:** the folders models may see, each optionally read-only. Nothing else on the computer is visible to them. | **Settings:** network, your own MCP servers, web search and the GPU for bash, each off until you switch it on (shown with network on). |
+| **Folders:** the folders available to file tools and sandboxed Bash, each optionally read-only. | **Settings:** control desktop commands, sandbox access, your own MCP servers and web search. These permissions start off. |
 | ![Memory page](docs/screenshots/memory.png) | ![Appearance page](docs/screenshots/appearance.png) |
 | **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** 16 Mineral Glass shaders over a moving backdrop, with a pause switch. |
 
@@ -152,8 +153,8 @@ whether it may use AssCode tools in the open policy's folder; that stays fixed
 for the chat. Local models get the file, search, shell and memory tools through
 a loop AssCode runs itself (see docs/providers.md). **Open chat…** lists every chat to reopen in a tab; **×** closes
 a tab without deleting the chat. Answers stream in; **Stop** ends the running
-answer. File changes made in a chat show under **Show file changes** and come
-back with **Undo file changes**. Ctrl+Enter sends.
+answer. **Show file changes** and **Undo file changes** cover the changes
+AssCode tracked. Ctrl+Enter sends.
 
 **Memory and instructions.** Every model, whichever provider, gets the same
 instructions: yours for all of AssCode (Settings → *Instructions for every
@@ -164,9 +165,16 @@ them per workspace to edit, delete or add your own. With *Keep SESSION.md and
 FILETREE.md up to date* on, models with tools maintain those two files.
 Models can look at pictures (renders, screenshots) with `view_image`. Long
 commands (renders, bakes, builds) can run as background jobs that keep going
-between chat turns (`bash` with `background`, checked with `bash_job`). bash runs at
-your folders' real paths (`/workspace` links there); **GPU for bash commands** in
+between chat turns (`bash` with `background`, checked with `bash_job`). Sandboxed Bash runs at
+your folders' real paths (`/workspace` links there); **GPU for sandboxed bash commands** in
 Settings lets it use the graphics card (Vulkan, Blender Cycles through HIP).
+
+**Commands on my desktop** is off by default. When enabled, only Bash calls that explicitly
+request `desktop: true` run as you, with your desktop session, files, network and GPU. They
+change files immediately, including outside your shared folders. AssCode cannot track or undo
+those changes. The switch applies to all chats and jobs; turning it off blocks new desktop
+commands. Background limits are 24 hours on the desktop and 6 hours in the sandbox.
+See [guarded Unreal launches and EngineWire](docs/tools.md#developers-and-unreal).
 
 A model can show you a folder in your file manager with `open_path` (a file
 opens its folder; files are never run; at most 3 a minute; the AssCode window
@@ -175,7 +183,7 @@ opens it, so it must be open).
 A model can notify you, and say it aloud, with `tell_owner`: a short message
 titled "A model says". It is off until you allow it (AssCode asks the first time;
 **Let models notify me and speak** in Settings switches it off again). Speech needs
-`espeak-ng`, and the AssCode window must be open. bash itself cannot reach your
+`espeak-ng`, and the AssCode window must be open. Sandboxed Bash cannot reach your
 desktop or speakers.
 
 When a decision is yours to make, a model asks with the `ask_owner` tool: a
@@ -185,7 +193,7 @@ decides itself and says what it assumed.
 **Open evidence page** on any job (Review, History) or chat builds one
 self-contained HTML page (`~/.local/share/asscode/evidence/`) and opens it in
 your default browser: provider and the exact model, whether tools were on, the
-answer, every tool call with its result, every file change as a diff (images
+answer, tool calls with their recorded outcomes, tracked changes as diffs (images
 embedded), the timeline, and a plain "Not proven by this page" list. Model text
 is escaped and the page allows no scripts. Videos are listed, not played in the
 page: **Open videos** hands them to your system's default video player. Also
@@ -207,12 +215,15 @@ loaded, in order of precedence, and what was not and why. Also
 
 **Folders.** The *Folders* page lists the folders models may work in: **Add
 folder…** opens the normal folder picker, each folder can be made **Read only**
-or removed, and that is all. Models see every folder under the folders' common
-parent (for `~/Documents` and `~/projects`: `Documents/…` and `projects/…`) and
-nothing else on the computer. Models never change anything inside `.git`. Files
+or removed. File tools use paths relative to the folders' common parent (for
+`~/Documents` and `~/projects`: `Documents/…` and `projects/…`). File tools and
+sandbox copy-back refuse changes inside `.git`. Files
 that look like secrets (recovery or backup codes, `.env`, private keys,
 credential and token files, `.ssh`, `.gnupg`, keyrings, `.aws`) are hidden in
-every folder automatically. Behind the page is one policy file
+shared folders by default. **Let sandbox programs use secret-looking files**
+keeps them available to programs and shows their names to file tools. File tools still
+withhold their contents and refuse edits. Program output can contain anything the
+program prints. The explicit `hidden` list still applies to both. Behind the page is one policy file
 (`~/.config/asscode/policies/folders.toml`) that AssCode keeps; advanced
 settings in it (`hidden`, `secrets_allowed`, `commands`, `mcp_servers`) are kept
 when the page changes folders. The policy that was open before moves over on
@@ -271,7 +282,7 @@ The **GitHub** page works on repositories in your Folders:
 - While the agent is working, type up to 2,000 characters in the chat box or the running job's reason field and choose **Send correction**. AssCode shows when a correction is pending and sends it with the next AssCode tool result. If the answer ends first, the correction travels with the next chat message or **Retry step**. A job with an undelivered correction stops for retry.
 - In Review, enter feedback and choose **Request revision**. Retries and revisions get the latest plan, changed paths, recent commands, decisions, blockers and previous check outcome. A revision keeps the task and its evidence, continues an undecided isolated checkout and starts with no passing check. A discarded checkout stays discarded.
 - With qualified tools, `job_status` shows the allowance, plan, changed files, outstanding jobs, prior context and live verification. Each plan entry has a `step` and a `status` of `pending`, `active`, `done` or `blocked`. The model updates the plan. See [tool examples](docs/tools.md#working-in-small-steps) for line ranges, multi-file patches and background results.
-- Ask the agent to save a successful command as a named **project recipe** with a note. Later sessions can look it up and rerun it through the usual sandbox and approvals.
+- Ask the agent to save a successful command as a named **project recipe** with a note. Recipes keep desktop and background options but grant no permissions.
 - `lsp` uses `/usr/bin/rust-analyzer` for Rust and `/usr/bin/clangd` or `/usr/local/bin/clangd` for C/C++ sources and headers. Install the server you need and qualify the tools. `diagnostics`, `definition` and `references` use zero-based lines and UTF-16 columns.
 - Provider jobs must end with a raw JSON line such as `{"status":"blocked","detail":"Missing project fixture"}`. Other statuses are `done` and `failed`. Review warns when a completion lacks recognized check evidence. Inspect the actual tool results before approval.
 
@@ -320,11 +331,12 @@ See [provider setup](docs/providers.md) for admission (quota checks) and
 With **Let it use AssCode tools** ticked, the model works in the workspace of the policy you opened: read, find,
 search, write and edit files (never protected paths), run any bash command line in a sandboxed copy of the
 workspace (its file changes come back for review), and run the policy's registered commands; commands
-marked approval-required wait for you on the Approvals page. Every file change is shown as a diff and can be undone.
-The **Settings** page (everything off by default) lets bash use the network, and lets the model use your own MCP
+marked approval-required wait for you on the Approvals page. Diffs and Undo cover tracked changes only.
+The **Settings** page lets sandboxed Bash use the network, and lets the model use your own MCP
 servers from the policy, for example an Unreal editor's EngineWire; when a command needs network while it is off,
-AssCode asks you. The CLIs' own tools stay off. Nothing is offered until it
-has passed the safety check for this exact build and this exact CLI version, which runs by itself with the first
+AssCode asks you. Desktop commands and your MCP servers act outside the sandbox and Undo.
+The CLIs' own tools stay off. Each AssCode tool must
+pass the safety check for this exact build and this exact CLI version, which runs by itself with the first
 message after an update. Details: [docs/tools.md](docs/tools.md).
 
 Run the GTK operator-action test on a display with

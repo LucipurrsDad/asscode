@@ -34,6 +34,27 @@ impl Check {
     }
 }
 
+const DESKTOP_UNSEEN: &str = "A command ran on the owner's desktop, outside the sandbox, where AssCode cannot see what \
+                              changed. Run a relevant check on the final files.";
+
+/// A successful launch or status request is not a passing result for the command.
+pub fn display_verdict(row: &Value) -> &str {
+    let verdict = row["verdict"].as_str().unwrap_or("?");
+    if verdict != "ok" {
+        return verdict;
+    }
+    let args = &row["args"];
+    match row["tool"].as_str() {
+        Some("bash") if args["job_id"].is_string() => "started",
+        Some("bash_job") if args["stop_requested"] == false => "no stop sent",
+        Some("bash_job") if args["action"] == "stop" => "stop requested",
+        Some("bash_job") if args["action"] != "list" && args["succeeded"].is_null() && args["exit_code"].is_null() => {
+            "running"
+        }
+        _ => verdict,
+    }
+}
+
 // Deliberately small grammar. Never accept a prefix, a shell pipeline or a help / dry-run option.
 fn recognized(args: &Value) -> Option<&'static str> {
     let raw = args["command"].as_str()?;
@@ -137,6 +158,18 @@ pub(crate) fn audit_file(path: &Path) -> Result<Check> {
                     continue;
                 }
                 let command = args["command"].as_str().unwrap_or_default();
+                if args["desktop"] == true && row["verdict"] != "refused" {
+                    // It ran on the owner's desktop, where AssCode does not see what changes: earlier results no longer
+                    // stand. A recognised check is still a check of the real files, made after its own changes.
+                    generation += 1;
+                    last_edit = format!("desktop command: {command}");
+                    last_command = format!("{command}: {}", row["detail"].as_str().unwrap_or_default());
+                    check = match recognized(args) {
+                        Some(label) => Check::outcome(Some(label), ok && row["detail"] == "exit status 0"),
+                        None => Check::missing(DESKTOP_UNSEEN),
+                    };
+                    continue;
+                }
                 if args["workspace_unchanged"] == false {
                     generation += 1;
                     last_edit = format!("bash: {command}");
@@ -167,15 +200,43 @@ pub(crate) fn audit_file(path: &Path) -> Result<Check> {
                 if args["repeat"] == true {
                     continue;
                 }
+                if args["desktop"] == true && ok && args["succeeded"].is_null() && args["exit_code"].is_null() {
+                    // A live desktop job can still change files, including a job discovered after a reconnect.
+                    // A stop request is not evidence of exit. Only a matching start can prove a successful check.
+                    let job = jobs.entry(id.to_owned()).or_insert((generation, None, String::new()));
+                    if args["action"] == "stop" {
+                        job.1 = None;
+                    }
+                    continue;
+                }
                 if args["action"] == "stop" {
                     jobs.remove(id);
-                    check = Check::missing("A background job was stopped. Check the final files again.");
+                    check =
+                        Check::missing("Stop requested for a background job. Check its status and the final files.");
                     continue;
                 }
                 if args["exit_code"].is_null() && ok && jobs.contains_key(id) {
                     continue;
                 }
                 let started = jobs.remove(id);
+                if args["desktop"] == true {
+                    // As above, for a background command on the desktop: only a recognised check that started after
+                    // the last change counts, and whatever else it was, earlier results no longer stand.
+                    let fresh = started.as_ref().is_some_and(|(before, _, _)| *before == generation);
+                    generation += 1;
+                    last_edit = format!("background job {id} on the desktop");
+                    check = match started {
+                        Some((_, Some(label), command)) if fresh => {
+                            last_command = format!("{command} (job {id}): exit {}", args["exit_code"]);
+                            Check::outcome(Some(label), ok && args["succeeded"] == true && args["exit_code"] == 0)
+                        }
+                        Some((_, Some(_), _)) => Check::missing(
+                            "Files changed after the background command started. Run the check again on the final files.",
+                        ),
+                        _ => Check::missing(DESKTOP_UNSEEN),
+                    };
+                    continue;
+                }
                 if args["workspace_unchanged"] != true {
                     generation += 1;
                     last_edit = format!("background job {id}");
@@ -263,6 +324,47 @@ mod tests {
 
     fn finish() -> Value {
         json!({"tool":"bash_job", "verdict":"ok", "args":{"id":"b12", "workspace_unchanged":true, "exit_code":0, "succeeded":true}})
+    }
+
+    /// A command on the owner's desktop is not something AssCode watched: it unsettles earlier results, and counts
+    /// itself only when it is a recognised check that succeeded.
+    #[test]
+    fn desktop_commands_unsettle_earlier_checks_and_count_only_as_real_checks() {
+        let desktop = |cmd: &str, detail: &str| {
+            json!({"tool":"bash", "verdict": if detail == "exit status 0" { "ok" } else { "failed" }, "detail": detail,
+                   "args":{"command":cmd, "desktop":true}})
+        };
+        let launch = "~/.config/agent-rules/bin/unreal-run -- Editor Game.uproject";
+        let after_launch = replay(&[bash("cargo test"), desktop(launch, "exit status 0")]);
+        assert!(!after_launch.passed && after_launch.detail.contains("outside the sandbox"), "{}", after_launch.detail);
+        assert!(replay(&[bash("cargo test"), desktop(launch, "exit status 0"), bash("cargo test")]).passed);
+        assert!(replay(&[desktop("cargo test --locked", "exit status 0")]).passed);
+        assert!(!replay(&[desktop("cargo test --locked", "exit status 101")]).passed);
+        // Refused (the owner has desktop commands off): nothing ran, and nothing is claimed.
+        let refused = json!({"tool":"bash", "verdict":"refused", "detail":"DESKTOP COMMANDS ARE OFF",
+                            "args":{"command":launch,"desktop":true}});
+        let denied = replay(&[refused]);
+        assert!(!denied.passed && !denied.detail.contains("A command ran"));
+        // In the background: a recognised check counts when nothing changed since it started; anything else does not.
+        let started =
+            |cmd: &str| json!({"tool":"bash", "verdict":"ok", "args":{"command":cmd, "job_id":"b12", "desktop":true}});
+        let ended = |code: i64| {
+            json!({"tool":"bash_job", "verdict": if code == 0 { "ok" } else { "failed" },
+                   "args":{"id":"b12", "desktop":true, "exit_code":code, "succeeded": code == 0}})
+        };
+        assert!(replay(&[started("cargo test"), ended(0)]).passed);
+        assert!(!replay(&[started("cargo test"), ended(1)]).passed);
+        let stopping = json!({"tool":"bash_job","verdict":"ok","args":{"id":"b12","action":"stop","desktop":true}});
+        assert!(!replay(&[started("cargo test"), stopping.clone(), bash("cargo test")]).passed);
+        assert!(!replay(&[started("cargo test"), stopping, ended(0)]).passed);
+        let running = json!({"tool":"bash_job","verdict":"ok","args":{"id":"b12","desktop":true}});
+        assert!(!replay(&[running, bash("cargo test")]).passed);
+        assert!(!replay(&[bash("cargo test"), started(launch), ended(0)]).passed);
+        let edit = json!({"tool":"write_file", "verdict":"ok", "args":{"path":"a.rs"}});
+        assert!(!replay(&[started("cargo test"), edit, ended(0)]).passed);
+        let mut again = ended(0);
+        again["args"]["repeat"] = json!(true);
+        assert!(replay(&[started("cargo test"), ended(0), again]).passed, "a repeated poll changes nothing");
     }
 
     #[test]

@@ -22,7 +22,7 @@ timeout_ms = 1000
 approval = "required"
 ```
 
-`run_command` takes only names registered in the profile. Propose a required command, review the exact argv, then approve or deny it through the operator channel. Approvals are single-use and bound to the profile revision. Unknown names fail closed. The separate `bash` tool, when offered, accepts command lines in a sandboxed workspace overlay. Saved recipes grant no permissions. Neither tool runs host package, driver or kernel updates.
+`run_command` takes only names registered in the profile. Propose a required command, review the exact argv, then approve or deny it through the operator channel. Approvals are single-use and bound to the profile revision. Unknown names fail closed. The separate `bash` tool defaults to a sandboxed workspace overlay. A Bash call with `desktop: true` requires **Commands on my desktop** and runs with the owner's host access, outside the policy's folder restrictions and Undo. Saved recipes grant no permissions. See [tool settings](tools.md#settings-desktop-settings-page-all-off-by-default).
 
 ## Mandatory gameplay gates
 

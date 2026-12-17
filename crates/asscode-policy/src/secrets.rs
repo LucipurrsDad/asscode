@@ -1,5 +1,5 @@
 //! The built-in secret guard: file and folder names that usually hold secrets (keys, recovery codes, tokens,
-//! credentials). Every workspace hides them from models unless its policy lists the path in `secrets_allowed`.
+//! credentials). File tools withhold their contents unless the policy lists the path in `secrets_allowed`.
 use std::path::{Component, Path};
 
 /// Folders whose whole contents are secret.
@@ -16,6 +16,12 @@ pub fn looks_secret(relative: &Path) -> bool {
         .collect();
     let Some(name) = parts.last() else { return false };
     parts.iter().any(|part| SECRET_DIRS.contains(&part.as_str())) || secret_name(name)
+}
+
+/// Whether a folder name is one whose whole contents are secret (`.ssh`, `.gnupg`, ...), whatever the files in it are
+/// called. Other folders with secret-looking names (a `token` folder of style sheets) hold ordinary files.
+pub fn secret_folder(name: &std::ffi::OsStr) -> bool {
+    SECRET_DIRS.contains(&name.to_string_lossy().to_ascii_lowercase().as_str())
 }
 
 /// Whether one file or folder name looks like a secret (for walks that never enter secret folders, where the name
@@ -49,6 +55,7 @@ fn secret_name(name: &str) -> bool {
         "secrets.yml",
         "auth.json",
         "token",
+        "capability-token",
         "token.json",
         "tokens.json",
         "client_secret.json",

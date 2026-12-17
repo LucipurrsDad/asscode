@@ -2,7 +2,7 @@
 //! explicit save of a command with a matching, successful audit row is allowed.
 use super::*;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{BufRead, BufReader},
 };
 
@@ -19,8 +19,9 @@ pub struct RecipeArgs {
     pub note: Option<String>,
 }
 
-fn succeeded(audit: &Path, tool: &str, command: &str) -> Result<bool> {
-    let mut launched = HashSet::new();
+fn successful_arguments(audit: &Path, tool: &str, command: &str) -> Result<Option<Value>> {
+    let mut launched = BTreeMap::new();
+    let mut matched = None;
     for line in BufReader::new(File::open(audit)?).lines() {
         let row: Value = serde_json::from_str(&line?)?;
         if row["verdict"] != "ok" {
@@ -29,26 +30,34 @@ fn succeeded(audit: &Path, tool: &str, command: &str) -> Result<bool> {
         let args = &row["args"];
         match (tool, row["tool"].as_str()) {
             ("run_command", Some("run_command")) if args["name"] == command && row["detail"] == "exit 0" => {
-                return Ok(true);
+                matched = Some(json!({"name":command}));
             }
             ("bash", Some("bash")) if args["command"] == command && args["command_truncated"] == false => {
+                let mut invocation = json!({"command":command});
+                if args["desktop"] == true {
+                    invocation["desktop"] = json!(true);
+                }
+                if args["timeout_secs"].is_u64() {
+                    invocation["timeout_secs"] = args["timeout_secs"].clone();
+                }
                 if let Some(id) = args["job_id"].as_str() {
-                    launched.insert(id.to_owned());
+                    invocation["background"] = json!(true);
+                    launched.insert(id.to_owned(), invocation);
                 } else if row["detail"] == "exit status 0" {
-                    return Ok(true);
+                    matched = Some(invocation);
                 }
             }
             ("bash", Some("bash_job"))
-                if args["succeeded"] == true
-                    && args["exit_code"] == 0
-                    && args["id"].as_str().is_some_and(|id| launched.contains(id)) =>
+                if args["succeeded"] == true && args["exit_code"] == 0 && args["repeat"] != true =>
             {
-                return Ok(true);
+                if let Some(invocation) = args["id"].as_str().and_then(|id| launched.remove(id)) {
+                    matched = Some(invocation);
+                }
             }
             _ => {}
         }
     }
-    Ok(false)
+    Ok(matched)
 }
 
 impl AssCodeTools {
@@ -97,11 +106,9 @@ impl AssCodeTools {
                         && command.chars().count() <= 500,
                     "give a bash command or registered command name of up to 500 characters"
                 );
-                ensure!(
-                    succeeded(&self.state.audit_path, &tool, &command)?,
-                    "no matching successful command in this turn or attempt; collect finished background results first"
-                );
-                let arguments = if tool == "bash" { json!({"command":command}) } else { json!({"name":command}) };
+                let arguments = successful_arguments(&self.state.audit_path, &tool, &command)?.context(
+                    "no matching successful command in this turn or attempt; collect finished background results first",
+                )?;
                 recipes.insert(name.to_owned(), json!({"tool":tool,"arguments":arguments,"note":note}));
                 let mut out = tempfile::NamedTempFile::new_in(&root)?;
                 serde_json::to_writer_pretty(&mut out, &recipes)?;

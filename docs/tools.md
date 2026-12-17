@@ -1,16 +1,16 @@
 # AssCode tools (MCP)
 
-Models act only through AssCode's own MCP server. It runs over **stdio only**: the model CLI starts
+AssCode's own MCP server runs over **stdio only**: the model CLI starts
 `asscode _mcp JOB.json` as a child process and talks over pipes, so there is no network listener and no
 network auth layer. Built on the official Rust SDK `rmcp` 3.13 (MCP spec 2026-07-28, compatible with the
-2025-11-25 handshake).
+2025-11-25 handshake). The owner can separately enable their own MCP servers.
 
 ## Folders
 
 A policy names one or more `folders` (older policies one `workspace`). Tool paths are relative to the folders'
 common parent, so with `~/Documents` and `~/projects` a model reads `projects/asscode/README.md`; `list_dir "."`
-shows only the folders. Everything else under the parent is treated as hidden: not read, listed, searched, written
-or visible in bash.
+shows only the folders. Everything else under the parent is hidden from file tools and sandboxed Bash.
+Desktop commands and the owner's MCP servers are outside these rules.
 
 **A shared folder is shared whole.** How a file is linked never hides it or refuses it. A file with several hard
 links is a file of the folder like any other, wherever its other names are (a profiler's cache, a package store, a
@@ -22,9 +22,10 @@ tell the owner exactly which folder to share instead of reporting a missing file
 and place alone: the `hidden` and `protected` lists, names that look like secrets, and everything outside the
 folders. **Folders → Check access** in the desktop lists the links that lead outside.
 
-A folder listed under `protected` is read-only: file tools refuse writes, and bash
-mounts it read-only instead of an overlay. bash mounts each writable folder as its own overlay at
-`/workspace/<folder>`; changes come back folder by folder, git-ignored output is judged by that folder's
+A shared root listed under `protected` is read-only: file tools refuse writes, and sandboxed Bash
+mounts it read-only. Protected paths inside writable roots are masked in the sandbox. Each writable
+folder has its own overlay at its real path (`/workspace` links to the common parent);
+changes come back folder by folder, git-ignored output is judged by that folder's
 repository. Instructions list the folders, read each folder's own AGENTS.md/CLAUDE.md, and include memory notes
 saved for the parent and for each folder. Instructions from other apps the owner shares come last (docs/context.md).
 
@@ -42,22 +43,23 @@ saved for the parent and for each folder. Instructions from other apps the owner
 | `job_status` | reads usage, plan, next step, current evidence, edits, background work and recovery notes; optionally replaces the plan | counts a plan or a previous attempt as verification |
 | `recipe` | lists, retrieves or explicitly saves named successful commands with project notes | runs anything, reuses approval or accepts an unproven command |
 | `lsp` | diagnostics, definition and references in a short-lived sandboxed rust-analyzer or clangd session | queries outside the allowed folders or runs without the corresponding language server |
-| `bash` | any command line, over a sandboxed overlay of the workspace; created, changed and deleted files are applied back through the `write_file` checks | network unless switched on in Settings (listening never); home folder; protected files, secrets and hidden paths (left out entirely: whiteouts in a mask layer, so they are not even listed; nothing is hidden for how it is linked, hard links included); what a symlink that leaves the folders points to (unless it is under `/usr` or a `read_only` path); new symlinks back into the workspace; build output back into the workspace; files changed meanwhile |
+| `bash` (default) | runs a command over a sandboxed overlay; applies changes through the `write_file` checks | copies back new symbolic links, build output or changes to hidden, protected or concurrently modified files |
+| `bash` with `desktop: true` | runs as the owner on the real desktop when allowed; changes take effect immediately | runs with the setting off; provides isolation, copy-back or Undo |
 | `remember` | saves a short note (at most 1000 characters, 200 per workspace) for later chats and jobs in this workspace | saves secrets on purpose (the model is told not to); duplicates |
 | `shared_context` | lists and reads other apps' memory, agents and skills, and searches their past sessions, as far as the owner shares them (Settings; read on every call) | reads credential files; returns a whole session; writes anything; counts as approval |
 | `ask_owner` | asks the owner to decide: a question with 2-6 options (recommendation first), multiple choice if asked; waits up to 10 minutes for the answer from the desktop's question window (option, own words, or Skip) | waits forever: unanswered questions are withdrawn and the model is told to decide and state its assumption |
 | `open_path` | shows the owner a folder in their file manager: a workspace path (a file opens its folder); the AssCode window opens it from the owner's desktop session and reports back | opens or runs files; opens anything outside the owner's folders, hidden paths or through a symlink that leaves the folders (links are resolved by the tool, and the window checks the real folder again); more than 3 per minute; works without the AssCode window open (it says so) |
 | `tell_owner` | shows the owner a short notification titled "A model says" and, with `speak`, says it aloud through espeak-ng; the AssCode window does it (setting off by default, the owner is asked) | over 300 characters, more than 3 a minute, or without the owner's setting; runs no command: the text goes in on standard input |
 | `view_image` | returns an image in the workspace (PNG, JPEG, GIF, WebP, detected from its bytes) as a picture the model can see; scaled down to 1568 px when very large | reads hidden files or anything that is not an image |
-| `bash_job` | checks a background job (`bash` with `background: true`): running or finished, elapsed time, the latest output (`wait_secs` waits up to 600 s); the first check after it ends applies its changes like bash; `action: stop` ends it. Jobs run detached (`asscode _bash-job`, own session) with their own overlay, so they outlive a chat turn; up to 6 h, 3 at once | applies changes twice; loses a job's outcome when it is stopped; touches files changed while it ran |
+| `bash_job` | reports running or finished, elapsed time and latest output (`wait_secs` up to 600 s); `action: stop` requests cancellation. Only sandbox changes are collected on first final status | applies a sandbox result twice; treats a launch or stop request as proof of completion |
 | `web_search` | searches the web through SearXNG on this machine (titles, addresses, snippets), marked as untrusted | runs without the owner's web setting (asks the owner); offered when SearXNG is not installed |
 | `web_fetch` | reads one public http(s) page as text (60k characters), marked as untrusted | fetches this machine, the home network, link-local or cloud metadata addresses, `file:`, or credentials in the address; follows more than 5 redirects |
 | `list_commands` | lists the policy's registered commands | |
 | `run_command` | runs a registered command by name in the sandbox | runs an approval-required command before the owner allows it once |
 
-`bash` runs `/usr/bin/bash -c` in bwrap over an overlay: the real workspace is the read-only lower layer and every
+By default `bash` runs `/usr/bin/bash -c` in bwrap over an overlay: the real workspace is the read-only lower layer and every
 write lands in the job's own upper layer, so nothing is copied up front (a 224 GB Unreal project costs nothing).
-No network (own namespace plus a seccomp socket filter), read-only `/usr`, private `/tmp`, no home, all
+No network by default (own namespace plus a seccomp socket filter), read-only `/usr`, private `/tmp`, no home, all
 capabilities dropped. Afterwards AssCode reads the upper layer (files, whiteouts, opaque folders) and applies each
 change through the `write_file` checks with a checkpoint. Build output stays in the job's overlay for the next
 bash call and never reaches the workspace: git-ignored paths (decided by `git check-ignore` on the owner's real
@@ -87,6 +89,10 @@ any write. An empty `old_text` creates a file. Each changed file gets one checkp
 back its writes or reports a conflict. `{"action":"undo","group":1}` undoes group 1 in the same turn or
 attempt. Undo a later edit to the same file first.
 
+With `background: true`, a detached `asscode _bash-job` runner keeps working between chat turns. Up to three jobs
+can run at once. The default timeout is 3,600 seconds in the background (maximum 21,600 in the sandbox or
+86,400 on the desktop); foreground calls default to 120 seconds (maximum 1,800). A job ID means the runner
+was started. Check its output and final status, even after `{"action":"stop","id":"b123"}`.
 `bash_job` with `{"action":"list"}` shows jobs for the same chat or task and policy. Completion notices ride
 on the next tool result. Listing, notices and `job_status` never collect output changes. Call `bash_job`
 with the ID to collect a finished job. A previous attempt's result cannot verify the new one.
@@ -101,22 +107,46 @@ After `bash` returns exit 0, the agent can save a recipe on request:
 For `run_command`, supply its registered name as `command`. The exact invocation must have succeeded in
 this turn or attempt; for background work collect the result first. Use `{"action":"list"}` or
 `{"action":"get","name":"unit"}` in a later session with the same project folders. A recipe is historical
-data: check it against the project, then use the normal tool. It stores no approval ID. Never include secrets.
+data: it keeps the successful invocation's desktop, background and timeout options, but no approval ID.
+Check it against the project, then use the normal tool. Never include secrets.
 
 ### Settings (desktop: Settings page; all off by default)
 
 | Setting | On means |
 | --- | --- |
-| Network for bash commands | `--share-net` and sockets allowed; `listen()` stays blocked, so commands can connect out but never serve |
+| Network for sandboxed bash commands | `--share-net` and sockets allowed; `listen()` stays blocked, so commands can connect out but never serve |
+| GPU for sandboxed bash commands | gives the sandbox GPU devices and read-only hardware information |
+| Commands on my desktop | permits explicit `desktop: true` Bash calls for all chats and jobs, with your real files, network, GPU and desktop session, outside folder rules and Undo |
+| Let sandbox programs use secret-looking files | programs can use these files; file tools can list names but still withhold the contents |
 | My own MCP servers | the policy's `[mcp_servers]` are given to the model, limited to the tools listed there |
 
-Settings live in `STORE/settings.json` and are read on every call, so a change applies to the next command, also in
-a running job. When network is off and a bash command fails the way network failures look (`Could not resolve
+Settings live in `STORE/settings.json`. Bash checks permissions for new commands. If desktop commands are off,
+AssCode asks whether to enable them for all chats and jobs; declining or timing out runs nothing. Enabling them
+does not change ordinary Bash. Turning them off does not cancel running commands; `bash_job` status and stop
+still work. The runner signals its own desktop process group on exit, cancellation or timeout. A program that
+leaves that group can continue independently. External MCP servers are selected at provider startup.
+
+When network is off and a sandboxed command fails the way network failures look (`Could not resolve
 host`, `socket: Operation not permitted`, ...), the call asks the owner: the desktop shows "A command needs network
 access" with the command; the call waits up to 90 s. Turned on, the model is told to run it again; declined or
 unanswered, the model is told to report that the step needs network and not to work around it.
 
 ### Developers and Unreal
+
+The sandbox has its own process table. For a machine-wide one-editor guard, use **Commands on my desktop**
+and run the guard on the host. For example, first call `bash` with
+`{"desktop":true,"command":"~/.config/agent-rules/bin/unreal-run status"}`. Use the local guard's actual
+paths and flags for a launch:
+
+```json
+{"desktop":true,"background":true,"timeout_secs":28800,
+ "command":"exec ~/.config/agent-rules/bin/unreal-run -- /opt/unreal-engine/Engine/Binaries/Linux/UnrealEditor \"$HOME/Documents/Unreal Projects/MyGame/MyGame.uproject\" -RenderOffscreen"}
+```
+
+Check `bash_job` with the returned ID, then verify the editor and bridge separately. The guard must be installed
+on the host. A successful launch does not establish that EngineWire is connected. To use it, enable **My own
+MCP servers** and configure the policy below. If the provider started before the bridge, start a fresh turn
+once the editor is ready.
 
 Policy keys for build-heavy projects:
 
@@ -135,8 +165,9 @@ headers_from_files = { "X-MCP-Capability-Token" = "/home/you/Documents/Unreal Pr
 tools = ["unreal"]
 ```
 
-Header values are read from their files at job start and written only into the run's private (0600) CLI config,
-which is removed when the run ends; they never appear in the policy, logs or the stream. Every call to an owner
+Header files must be readable when a run starts. Claude uses a `headersHelper` at connection time. Codex receives
+the values in per-process environment variables. AssCode writes references, not header values, into provider
+configs and does not include headers in the tool audit. Every call to an owner
 server is logged in `tools.jsonl` as `external` with its arguments. Those servers act outside AssCode's sandbox,
 so AssCode cannot undo what they do; the model is told so. A call to a tool of that server that is not listed
 stops the job (verified with Claude: the server never received it; Codex is configured with `enabled_tools` and
@@ -147,15 +178,21 @@ Every call is appended to the job's `tools.jsonl` (shown as "Tool calls" in the 
 
 ## Hidden paths and secrets
 
-Every tool, bash included, treats two kinds of path as invisible: the policy's `hidden` list and anything the
+By default, file tools and sandboxed Bash hide the policy's `hidden` list and anything the
 built-in secret guard recognises (`asscode-policy/src/secrets.rs`): recovery and backup codes, `.env*` (not
 `.env.example`), private keys (`id_rsa*`, `*.key`, key-named `*.pem`, keystores), credential and token files,
-and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. They are not read, listed, found, searched or changed;
-in bash they are not there at all (overlay whiteouts: not listed, not openable) and changes to them are not applied. `secrets_allowed` lists exceptions.
-Public certificates (`cacert.pem`) stay visible because tools need them.
+and folders such as `.ssh`, `.gnupg`, keyrings, `.aws`. Sandbox overlays use whiteouts for these paths.
+`secrets_allowed` lists exact exceptions to the name rule. `capability-token` is a recognized name.
+Configured MCP header files are withheld from file tools even under ordinary-looking names. Public
+certificates (`cacert.pem`) stay visible because tools need them.
+
+With **Let sandbox programs use secret-looking files** (`soft_secrets`), the explicit `hidden` list still
+applies. `list_dir` and `find_files` may show secret-looking names. File reads, content searches, image
+previews, LSP, edits and sandbox copy-back still protect their contents. Programs can read and print them,
+including into command output and background logs. Desktop Bash runs outside both sets of path restrictions.
 
 Workspace scans (`asscode-mcp/src/scan.rs`) are a fresh parallel walk on every call, one task per folder on a
-work-stealing pool, never a cache. The bash sandbox uses the scan to mask hidden files (by name only; link counts are not looked at);
+work-stealing pool, never a cache. The Bash sandbox scans for secret names only in the default mode;
 find_files and search_files get the file list, filtered on every core before sorting.
 search_files searches files in parallel. A whole-file prefilter skips nonmatches except for patterns with
 anchors or escapes, which go straight to line-by-line matching. Measured on a 522k-file workspace (warm): bash scan 0.25 s, find 0.23 s, search everything 0.73 s
@@ -179,12 +216,12 @@ and fetch, the owner's question).
 
 Before `write_file` changes anything it saves a checkpoint in the job's `undo/` folder: the old bytes and
 permissions (or that the file did not exist) and the new bytes. If the checkpoint cannot be saved, the write is
-refused. The desktop task view shows every change as a coloured unified diff; **Undo file changes** (or
+refused. The desktop task view shows tracked changes as coloured unified diffs; **Undo file changes** (or
 `asscode undo STORE TASK`) restores replaced files and removes created ones, newest first. Wait for the task
 to stop before using Undo. AssCode checks the files across all open attempts first: if any was changed after
 the model wrote it, nothing is undone and the file is named. For an isolated job, Undo refreshes the combined
 branch diff. A merged or discarded checkout stays closed. Verify the files again after Undo.
-`asscode changes STORE TASK` prints the diffs.
+`asscode changes STORE TASK` prints the diffs. Desktop commands and external MCP effects are outside Undo.
 
 ## Reviewing check evidence
 
@@ -193,6 +230,10 @@ branch diff. A merged or discarded checkout stays closed. Verify the files again
 For jobs with tools, run a relevant project check after editing. Use a separate command where practical. For example, `cd projects/asscode && cargo test --locked -p asscode-core --lib` is recognized. Other examples include `python3 -m pytest -q`, `npm test`, `make test`, `ctest --output-on-failure` and `go test ./...`. `cargo check` and `cargo clippy` are labeled separately. An owner-registered command records its own exit status. Keep using the project's real checks even if their syntax needs manual review.
 
 Background checks need a matching start and first completed `bash_job` poll in the same attempt. Pending work, changes during a check, incomplete copy-back and Undo can leave the job unverified. Pipelines, arbitrary scripts, truncated lines, help and dry runs cannot supply a recognized Bash pass. Read-only calls such as `read_file` and unchanged `git status --short` preserve an earlier check. A status query alone cannot earn a pass.
+
+Because desktop commands may change real files, they invalidate earlier checks. A recognized, successful
+desktop check can establish its own exit status. A failed, stopped or timed-out background command reports
+failure to the model and the audit, even if the status request itself worked.
 
 If verification is missing, inspect the reason, the diff and the actual output before deciding. A manual check outside AssCode is separate evidence. Approval remains the owner's decision. Earlier attempts retain their recorded outcome and cannot gain a pass from a later rule change.
 
