@@ -62,7 +62,8 @@ asscode/
 │   ├── github-review-push.md  # Proposed one-time owner approval for a reviewed GitHub push
 │   ├── enginewire-review.html # Live test blockers, token handling evidence and provider checklist
 │   └── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
-├── packaging/                 # aur/ (PKGBUILD embeds the package revision, install script sets up the meter), launcher .desktop, asscode-usage-meter.service, tarball install.sh, release-notes/
+├── packaging/                 # aur/ (PKGBUILD, meter setup), launcher .desktop, asscode-usage-meter.service, tarball install.sh
+│   └── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)

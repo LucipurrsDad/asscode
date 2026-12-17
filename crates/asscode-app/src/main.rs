@@ -18,6 +18,7 @@ use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, env, path::PathBuf, rc::Rc};
 
 const APP_ID: &str = "org.asscode.Desktop";
+const APP_TITLE: &str = concat!("AssCode ", env!("CARGO_PKG_VERSION"));
 
 fn main() {
     if let Err(error) = run() {
@@ -55,8 +56,12 @@ fn run() -> Result<()> {
             std::thread::spawn(move || notify::watch(watched));
             return asscode_core::supervisor::serve(&path, 2, false);
         }
+        if argument == "--version" {
+            println!("{APP_TITLE}");
+            return Ok(());
+        }
         if argument == "--help" {
-            println!("Usage: asscode-desktop [--store DIRECTORY] [--preview PNG]");
+            println!("Usage: asscode-desktop [--version] [--store DIRECTORY] [--preview PNG]");
             return Ok(());
         }
         let value = PathBuf::from(args.next().context("missing desktop argument value")?);

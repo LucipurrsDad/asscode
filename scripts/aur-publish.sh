@@ -27,8 +27,8 @@ SRCDEST="$work/source" BUILDDIR="$work/build" makepkg --verifysource -f
 file="$work/source/asscode-$commit.tar.gz"
 printf '%s  %s\n' "$sha" "$file" | sha256sum --strict --check
 source_version=$(tar -xOzf "$file" "asscode-$commit/Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')
-[[ -n "$version" && "$source_version" == "$version" ]] || {
-    echo "Archive version $source_version differs from recipe $version" >&2; exit 1;
+[[ -n "$version" && -n "$revision" && "$source_version" == "$version-$revision" ]] || {
+    echo "Archive version $source_version differs from recipe $version-$revision" >&2; exit 1;
 }
 if [[ ${1:-} == --check-gpu ]]; then
     python3 "$repo_root/scripts/verify-gpu/check.py" "$file" "$sha"
@@ -37,6 +37,12 @@ if (( $# )); then
     echo "Verified AssCode $version-$revision source at $commit. No upload."
     exit 0
 fi
+
+# A push to main alone is not a published GitHub release.
+latest="$(gh release view --repo TheAssFoundation/asscode --json tagName,name --jq '[.tagName,.name] | join(" ")')"
+[[ "$latest" == "v$source_version AssCode $source_version" ]] || {
+    echo "Latest GitHub release ($latest) does not match AssCode $source_version" >&2; exit 1;
+}
 
 # AUR transport authentication is separate from archive integrity.
 key="${AUR_KEY:-$HOME/.ssh/aur}"
