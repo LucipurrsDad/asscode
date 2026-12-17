@@ -10,6 +10,7 @@ asscode/
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
 │   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), shared context settings (context_ui.rs), the GitHub page and sign-in (github_ui.rs), messages models show or speak (announce.rs), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs, Mineral Glass; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
+│   │   ├── src/ui.rs           # Main window, running build in the title bar, navigation and settings
 │   │   ├── src/backend/automatic.rs # The high, normal and low priority folders, and Automatic self assign
 │   │   ├── build.rs            # Compile three Vulkan shaders and the native material renderer
 │   │   ├── src/theme.rs        # App-only panel tint, manual text contrast, appearance preferences and icon fallback
@@ -61,7 +62,7 @@ asscode/
 │   ├── github-review-push.md  # Proposed one-time owner approval for a reviewed GitHub push
 │   ├── enginewire-review.html # Live test blockers, token handling evidence and provider checklist
 │   └── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
-├── packaging/                 # aur/ (PKGBUILD, install script that qualifies), launcher .desktop, asscode-usage-meter.service, tarball install.sh, release-notes/
+├── packaging/                 # aur/ (PKGBUILD embeds the package revision, install script sets up the meter), launcher .desktop, asscode-usage-meter.service, tarball install.sh, release-notes/
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)

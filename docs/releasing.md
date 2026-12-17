@@ -31,7 +31,9 @@ scripts/aur-publish.sh --check
 (cd packaging/aur && makepkg --cleanbuild --check)
 ```
 
-Keep package tests enabled. The mock Ollama test needs permission to bind an ephemeral loopback port. Test installation, upgrade, qualification, desktop launch, the user service, widget and removal on a disposable system. After owner acceptance only, `scripts/aur-publish.sh` with **no arguments** publishes to AUR. It repeats source verification. It does not run the package or install tests for you.
+Keep package tests enabled. The mock Ollama test needs permission to bind an ephemeral loopback port. Test installation, upgrade, qualification, desktop launch, the user service, widget and removal on a disposable system. Check that the running window shows `AssCode <pkgver>-<pkgrel>`: the recipe sets `ASSCODE_PACKAGE_VERSION` at build time. Direct Cargo builds and release tarballs use the workspace version.
+
+After owner acceptance only, `scripts/aur-publish.sh` with **no arguments** publishes to AUR. It repeats source verification. It does not run the package or install tests for you.
 
 ## Optional Vulkan cross-check
 

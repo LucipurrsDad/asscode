@@ -55,7 +55,10 @@ before building. Review the recipe and its source revision before installing. Th
 bytes but cannot identify who published the recipe. GitHub release binaries have separate SHA-256 files
 and keyless GitHub Actions provenance. No personal GPG key or GPU is required. See [release checks](docs/releasing.md).
 
-Then open AssCode, sign in to Claude or Codex under **Settings** and send a message.
+Open AssCode to see the running version in the title bar. AUR builds include the package revision after the
+dash. Restart AssCode after an upgrade to run the new version.
+
+Sign in to Claude or Codex under **Settings** and send a message.
 
 ## What you need
 

@@ -324,16 +324,19 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     let controls =
         Rc::new(RefCell::new(Controls { view: View::default(), page: 0, loading: false, render_selection: false }));
 
+    // Show the running build, even if the installed package has since been upgraded.
+    let version = option_env!("ASSCODE_PACKAGE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let title = format!("AssCode {version}");
     let win = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("AssCode")
+        .title(&title)
         .default_width(1136)
         .default_height(738)
         .icon_name(APP_ID)
         .build();
     win.add_css_class("asscode");
     let titlebar = gtk::HeaderBar::new();
-    titlebar.set_title_widget(Some(&label("AssCode", "detail-title")));
+    titlebar.set_title_widget(Some(&label(&title, "detail-title")));
     let refresh = gtk::Button::with_label("Refresh");
     refresh.set_widget_name("refresh");
     titlebar.pack_end(&refresh);
