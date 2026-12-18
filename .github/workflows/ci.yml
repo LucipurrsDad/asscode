@@ -50,3 +50,4 @@ jobs:
           python3 tests/policy_hooks.py --complex
           python3 tests/supervisor.py --portable
           python3 tests/opencode_transfer.py
+          python3 -m unittest discover -s unreal-guard/tests

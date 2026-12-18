@@ -171,7 +171,9 @@ paths and flags for a launch:
 ```
 
 Check `bash_job` with the returned ID, then verify the editor and bridge separately. The guard must be installed
-on the host. A successful launch does not establish that EngineWire is connected. To use it, enable **My own
+on the host. AssCode ships one in [`unreal-guard/`](../unreal-guard/README.md): `unreal-run` takes the same
+`status` and `--` forms, refuses a second editor at once with a notification, and its user service also closes an
+editor that was started around it. A successful launch does not establish that EngineWire is connected. To use it, enable **My own
 MCP servers** and configure the policy below. If the provider started before the bridge, start a fresh turn
 once the editor is ready.
 

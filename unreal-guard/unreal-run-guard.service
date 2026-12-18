@@ -1,0 +1,21 @@
+[Unit]
+Description=One Unreal Editor at a time: closes a second editor while it is starting and says so
+Documentation=https://github.com/TheAssFoundation/asscode/blob/main/unreal-guard/README.md
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Looks at this user's processes once a second. A second editor that was started around `unreal-run --` is closed
+# while it is younger than UNREAL_RUN_GRACE seconds; an older one is never closed, only reported.
+# UNREAL_RUN_MODE=notify reports and closes nothing. Change either with: systemctl --user edit unreal-run-guard
+# The packaged unreal-run is used when installed, otherwise the copy in the home folder.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=UNREAL_RUN_MODE=block
+Environment=UNREAL_RUN_GRACE=60
+ExecStart=/bin/sh -c 'h=/usr/bin/unreal-run; [ -x "$$h" ] || h="$$HOME/.local/bin/unreal-run"; exec "$$h" guard'
+Restart=always
+RestartSec=2
+Nice=10
+
+[Install]
+WantedBy=default.target

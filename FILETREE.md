@@ -67,6 +67,11 @@ asscode/
 │   ├── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
 │   └── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
+├── unreal-guard/              # unreal-run: one Unreal Editor at a time for the whole user session
+│   ├── unreal_run.py          # Launch gate (refuses a second editor, exit 75), status, and the guard loop
+│   ├── unreal-run-guard.service # User service that closes a second editor started around the gate
+│   ├── install.sh             # Per-user install, update and uninstall
+│   └── tests/test_unreal_run.py # Made-up process table plus real processes under a test-only program name
 ├── prototype/                 # Isolated OpenCode compatibility regression adapter
 ├── scripts/                   # Per-user CLI, GTK launcher and web search (SearXNG) installers; e2e-job.sh (a real job end to end, claude|openai|ollama); package-tarball.sh (release tarball); aur-publish.sh (push packaging/aur to the AUR)
 │   ├── verify-gpu/            # Optional independent SHA-256 cross-check, outside the app and package dependencies
