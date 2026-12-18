@@ -5,8 +5,8 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-# Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Plan limits come from Anthropic's usage answer (Claude Code's
-# login, read at query time) and `codex app-server` (Codex's own login). A widget started first hands over to it.
+# Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Claude Code supplies a status-line report.
+# --live-limits queries Codex through its app server. A widget started first hands over to this service.
 # The packaged widget's helper is used when installed, otherwise a copy installed in the home folder.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/bin/sh -c 'h=/usr/share/plasma/plasmoids/local.usagemeter; [ -d "$$h" ] || h="$$HOME/.local/share/plasma/plasmoids/local.usagemeter"; exec /usr/bin/python3 "$$h/contents/helper/usage_meter_helper.py" --daemon --live-limits'

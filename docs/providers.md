@@ -39,6 +39,12 @@ Before every Claude or OpenAI job the plan's limits are checked, fail closed, fr
   a model with a limit of its own (for example Claude Fable's weekly limit) must have room in that window too;
 - OpenAI: the ChatGPT plan limit is not reached and every window has room.
 
+**Claude in 1.0.10-1.** The desktop and Plasma meters read the five-hour and weekly percentages
+provided by the [Claude Code status line](../usage-meter/README.md#remaining-plan-limits).
+The report omits the extra-usage setting and model-specific allowances. With the meter active,
+a fresh report can populate both bars while AssCode still refuses a Claude job because it cannot
+verify that extra usage is off. Signing in again does not supply this field.
+
 While a Claude job runs, the CLI's own rate-limit events are watched: a request reported as using overage, or a limit
 reached, stops the job (blocked).
 

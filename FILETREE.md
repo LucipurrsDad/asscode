@@ -65,7 +65,8 @@ asscode/
 │   └── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
 ├── packaging/                 # aur/ (PKGBUILD, meter setup), launcher .desktop, asscode-usage-meter.service, tarball install.sh
 │   ├── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
-│   └── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
+│   ├── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
+│   └── release-notes/v1.0.10-1.md # Claude usage reporting and job restrictions
 ├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
 ├── unreal-guard/              # unreal-run: one Unreal Editor at a time for the whole user session
 │   ├── unreal_run.py          # Launch gate (refuses a second editor, exit 75), status, and the guard loop
