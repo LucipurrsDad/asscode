@@ -46,22 +46,24 @@ when a required sensor is missing.
 
 ### Remaining plan limits
 
-Off by default. With **Query remaining plan limits** on, the
-helper asks Anthropic how much of each Claude plan window is used and shows
-"5 h left" and "Week left" with reset countdowns. To do that it reads your
-Claude login token from `~/.claude/.credentials.json` every 5 minutes and sends
-it to `api.anthropic.com` over HTTPS, the way Claude Code's own usage screen
-does. The token goes nowhere else and is never stored, shown or logged, and it
-is never refreshed or rewritten. The endpoint is undocumented, so it can stop
-working; then the rows read "unavailable" with the reason.
+Claude's "5 h left" and "Week left" rows come only from Claude Code itself:
+point Claude Code's `statusLine` at `contents/helper/claude_statusline.py`
+(`"statusLine": {"type": "command", "command": "python3 <path>/claude_statusline.py"}`
+in `~/.claude/settings.json`). Claude Code passes the plan windows to its status
+line; the script copies just those numbers to
+`$XDG_RUNTIME_DIR/usage-meter/limits-claude.json`. It updates while Claude Code
+runs, so a report older than 15 minutes is marked stale, and with no report the
+widget shows "Claude · limit unavailable" with the reason instead of hiding the
+rows.
 
-The same answer also lists limits scoped to one model. Claude Fable has its own
-weekly limit there, shown as "Claude Fable · Week left" under the Claude rows.
-When the answer has no Fable scope, the row reads "Claude Fable · limit
-unavailable"; it is never estimated from token counts. The compact view shows
-the lowest of the Claude limits.
+The helper does not read your Claude login and does not call Anthropic.
+Earlier versions sent Claude Code's login token to an undocumented usage
+endpoint; Anthropic's terms reserve that login for Claude Code and Claude.ai,
+so that query was removed. Claude Fable's separate weekly limit is not in the
+status-line report, so there is no Fable row; it is never estimated from token
+counts.
 
-For ChatGPT the same setting uses the documented route: the helper runs
+For ChatGPT, **Query remaining plan limits** (off by default) uses the documented route: the helper runs
 `codex app-server` (the Codex CLI, signed in once with `codex login`) and calls
 `account/rateLimits/read`. Codex does the signing-in and the network request,
 so the helper never sees that token. Windows are named by the length the
@@ -72,10 +74,6 @@ hit the usage limit.
 
 Right-click the widget and choose **Refresh plan limits now** to refresh
 without waiting. A failed refresh keeps the last answer, marked stale.
-
-Without the setting you can still get Claude's numbers the documented way:
-point Claude Code's `statusLine` at `contents/helper/claude_statusline.py`. It
-only updates while Claude Code runs in a terminal.
 
 You can also set your own 5-hour token budget to get a bar on the compact
 view; it is labeled as your budget, not a plan limit.
