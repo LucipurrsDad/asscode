@@ -690,131 +690,6 @@ class Codex:
         return ()
 
 
-class LiveLimits:
-    """Opt-in: asks Anthropic for the plan windows, as Claude Code's own usage screen does.
-
-    This is the one place the helper touches a credential and the network. It
-    is off unless the widget's "Query remaining plan limits" setting is on.
-    The login token is read from Claude Code's credentials file each time,
-    sent only to api.anthropic.com over HTTPS, and never stored, printed or
-    logged. The token is not refreshed here: that is Claude Code's job, and
-    refreshing would change its credentials file. The endpoint is undocumented
-    and may stop working; failures show as "unavailable" with the reason.
-    """
-    URL = "https://api.anthropic.com/api/oauth/usage"
-    INTERVAL = 300      # seconds between queries
-    KEEP = 1200         # how long the last good answer may be shown
-
-    def __init__(self):
-        self.path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude")), ".credentials.json")
-        self.result = None      # last good tool entry
-        self.error = "not queried yet"
-        self.next = 0
-        self.busy = False
-
-    def poll(self, force=False):
-        """Start a query in the background when one is due. Never blocks."""
-        if self.busy or (not force and time.monotonic() < self.next):
-            return
-        self.busy = True
-        self.next = time.monotonic() + self.INTERVAL
-        threading.Thread(target=self._query, daemon=True).start()
-
-    def _query(self):
-        try:
-            self.result, self.error = self._fetch()
-        except Exception as e:  # keep the reason, never the request
-            self.error = type(e).__name__
-        finally:
-            self.busy = False
-
-    def _fetch(self):
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                login = (json.load(f).get("claudeAiOauth") or {})
-        except (OSError, ValueError):
-            return self.result, "Claude login not found (%s)" % self.path
-        token = login.get("accessToken")
-        expires = login.get("expiresAt")
-        if not token:
-            return self.result, "no Claude subscription login in " + self.path
-        if isinstance(expires, (int, float)) and expires / 1000.0 <= time.time():
-            return self.result, "the Claude login token has expired; it is renewed the next time Claude is used"
-        request = urllib.request.Request(self.URL, headers={
-            "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
-            "Accept": "application/json", "User-Agent": "usage-meter/" + VERSION})
-        token = login = None
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                data = json.loads(response.read(200000))
-        except urllib.error.HTTPError as e:
-            return self.result, "Anthropic answered HTTP %d" % e.code
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            return self.result, "could not reach Anthropic (%s)" % type(e).__name__
-        finally:
-            request = None
-        windows = []
-        for key, label in (("five_hour", "5 h"), ("seven_day", "Week")):
-            window = data.get(key)
-            if not isinstance(window, dict):
-                continue
-            used = window.get("utilization_precise", window.get("utilization"))
-            if not isinstance(used, (int, float)):
-                continue
-            resets = None
-            try:
-                resets = datetime.datetime.fromisoformat(str(window.get("resets_at")).replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                pass
-            windows.append({"key": key, "label": label, "used": round(float(used), 1),
-                            "remaining": round(max(0.0, 100.0 - float(used)), 1), "resets_at": resets})
-        if not windows:
-            return self.result, "Anthropic's answer had no 5-hour or weekly window"
-        extra = data.get("extra_usage") if isinstance(data.get("extra_usage"), dict) else {}
-        spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
-        # Whether usage past the plan's windows could be billed (usage credits / extra usage). Read only, for guards.
-        credits = bool(extra.get("is_enabled")) or bool(spend.get("enabled"))
-        return ({"key": "claude", "name": "Claude", "src": self.URL + " (undocumented; your Claude login)",
-                 "updated": time.time(), "windows": windows, "credits_enabled": credits,
-                 "scoped": scoped_limits(data, self.URL)}, None)
-
-    def entry(self, now):
-        return live_entry(self, now)
-
-
-def scoped_limits(data, url):
-    """Model-scoped limits in the same answer (for example Fable's own weekly limit): the entries of its "limits" list
-    whose scope names a model. Each becomes its own tool entry, "Claude <model>". Claude Fable is always reported:
-    when the answer has no Fable scope, its entry says so instead of guessing a number."""
-    found = {}
-    for item in data.get("limits") or []:
-        if not isinstance(item, dict):
-            continue
-        model = ((item.get("scope") or {}).get("model") or {}).get("display_name")
-        used = item.get("percent_precise", item.get("percent"))
-        if not model or not isinstance(used, (int, float)):
-            continue
-        group = item.get("group") or item.get("kind") or ""
-        key, label = ("five_hour", "5 h") if group == "session" else ("seven_day", "Week") if group == "weekly" else (str(group), str(group).title())
-        resets = None
-        try:
-            resets = datetime.datetime.fromisoformat(str(item.get("resets_at")).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            pass
-        slug = "".join(c if c.isalnum() else "_" for c in model.lower())
-        entry = found.setdefault(slug, {"key": "claude_" + slug, "name": "Claude " + model, "windows": [],
-                                        "src": url + ' (undocumented; "limits" entry scoped to model %s)' % model})
-        entry["windows"].append({"key": key, "label": label, "used": round(float(used), 1),
-                                 "remaining": round(max(0.0, 100.0 - float(used)), 1), "resets_at": resets})
-        if item.get("severity") == "critical" and item.get("is_active"):
-            entry["reached"] = "the %s limit for %s is in force" % (label.lower(), model)
-    if "fable" not in found:
-        found["fable"] = {"key": "claude_fable", "name": "Claude Fable", "windows": [], "src": url,
-                          "unavailable": "Anthropic's usage answer has no limit scoped to Fable right now, so there is "
-                                         "no separate Fable figure to show (none is estimated from token counts)."}
-    return list(found.values())
-
-
 def live_entry(source, now):
     """Last good answer, marked stale when a refresh is overdue. Windows whose
     reset time has passed are dropped: their numbers describe the old window."""
@@ -987,13 +862,18 @@ class CodexLimits:
         return entry, None
 
 
+REPORT_FRESH = 15 * 60   # a tool's report older than this is shown as stale (AssCode admission uses the same age)
+CLAUDE_REPORT_SRC = "Claude Code status line (rate_limits), through contents/helper/claude_statusline.py"
+
+
 def read_limits(now):
     """Plan limits shared by a tool through a file in the runtime directory.
 
     Nothing here is measured or estimated by this helper: each file holds the
     percentages a tool itself reported (for Claude Code, `rate_limits` passed
     to a status-line command). A window whose reset time has passed is dropped,
-    because the number in it no longer describes the current window.
+    because the number in it no longer describes the current window. This is the
+    only source of Claude plan limits: the helper never reads Claude's login.
     """
     names = {"claude": "Claude", "codex": "Codex"}
     labels = (("five_hour", "5 h"), ("seven_day", "Week"))
@@ -1019,15 +899,18 @@ def read_limits(now):
                 windows.append({"key": wkey, "label": label, "used": round(used, 1),
                                 "remaining": round(max(0.0, 100.0 - used), 1), "resets_at": resets})
             if windows:
+                updated = float(data.get("updated") or os.stat(path).st_mtime)
                 tools.append({"key": key, "name": names.get(key, key), "src": "%s (%s)" % (data.get("source") or "tool report", path),
-                              "updated": float(data.get("updated") or os.stat(path).st_mtime), "windows": windows})
+                              "updated": updated, "stale": now - updated > REPORT_FRESH, "windows": windows})
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    if tools:
-        return {"ok": True, "tools": tools}
-    return {"ok": False, "tools": [],
-            "why": "Plan limits are not queried by this helper (it runs without --live-limits). AssCode's "
-                   "asscode-usage-meter service, or live plan limits switched on in the widget's settings, queries them."}
+    if not any(t["key"] == "claude" for t in tools):
+        # Never let the Claude rows vanish silently: say where the numbers come from and how to get them.
+        note = ("No current report from Claude Code. Its status line reports the 5-hour and weekly windows while "
+                "Claude Code runs; open Claude Code once (with the Usage Meter status line set up) to update them.")
+        tools.append({"key": "claude", "name": "Claude", "windows": [], "src": CLAUDE_REPORT_SRC,
+                      "error": "no current report from Claude Code", "unavailable": note})
+    return {"ok": any(t["windows"] for t in tools), "tools": tools}
 
 
 def _bucket():
@@ -1047,7 +930,6 @@ class Ai:
     WINDOWS = ("h5", "today", "d7")
 
     def __init__(self, enabled, active_minutes, live_limits=False):
-        self.live = LiveLimits() if live_limits and "claude" in enabled else None
         self.codex = CodexLimits() if live_limits and "codex" in enabled else None
         # Codex CLI token logs are not parsed (format unverified), so it has no row; its plan limits come from CodexLimits.
         self.sources = [s for s in (ClaudeCode(), OpenCode()) if s.key in enabled]
@@ -1057,21 +939,14 @@ class Ai:
     def _limits(self, now, force=False):
         limits = read_limits(now)
         reasons = []
-        for name, source in (("Claude", self.live), ("ChatGPT", self.codex)):
+        for name, source in (("ChatGPT", self.codex),):
             if source is None:
                 continue
             source.poll(force)
             entry = source.entry(now)
             if entry:
                 # A live answer replaces a file report for the same tool.
-                scoped = entry.pop("scoped", None) or []
                 limits["tools"] = [t for t in limits["tools"] if t["key"] != entry["key"]] + [entry]
-                for extra in scoped:   # model-scoped limits from the same answer, same freshness rules
-                    windows = [w for w in extra["windows"] if w["resets_at"] is None or w["resets_at"] > now]
-                    if extra["windows"] and not windows:
-                        continue
-                    limits["tools"].append(dict(extra, windows=windows, updated=entry["updated"], stale=entry.get("stale"),
-                                                error=entry.get("error")))
             else:
                 reasons.append("%s: %s." % (name, source.error or "waiting for the first answer"))
         limits["tools"].sort(key=lambda t: t["key"])
@@ -1241,7 +1116,8 @@ def main():
     ap.add_argument("--no-ai", action="store_true")
     ap.add_argument("--no-gpu", action="store_true")
     ap.add_argument("--live-limits", action="store_true",
-                    help="query remaining plan limits: Anthropic with your Claude login, ChatGPT through the Codex CLI (off by default)")
+                    help="query ChatGPT plan limits through the Codex CLI's app server (off by default); Claude's "
+                         "come only from Claude Code's status line")
     args = ap.parse_args()
     fast = min(60.0, max(0.5, args.fast))
     slow = max(fast, args.slow)
