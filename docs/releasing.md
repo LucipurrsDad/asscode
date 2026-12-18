@@ -42,6 +42,15 @@ Keep package tests enabled. The mock Ollama test needs permission to bind an eph
 
 After owner acceptance, publish and verify the GitHub release below, then run `scripts/aur-publish.sh` with **no arguments**. This repeats source verification and uses `gh` to confirm the latest public GitHub release tag and name match the full package version before uploading to the AUR. It does not run the package or install tests for you.
 
+### Finish an approved release from Arch
+
+After the package tests and main CI pass, use a clean checkout of the approved packaging
+commit with its parent present. Run `scripts/finish-release.sh FULL_PACKAGING_COMMIT_SHA`
+with your signed-in GitHub CLI and your usual AUR key. This publishes to both repositories.
+The script checks the source pin, creates the tag if absent, waits for the release workflow,
+verifies the checksum and GitHub provenance against that commit, then runs the AUR publisher.
+You can repeat it with the same commit. It stops if the tag disagrees or the AUR has other changes.
+
 ## Optional Vulkan cross-check
 
 Run `scripts/aur-publish.sh --check-gpu` on a Linux x86_64 machine with a hardware Vulkan compute device, Python 3.10+, `g++`, Vulkan headers and loader, `glslc` and `spirv-val`. It performs the standard source checks first. It compiles the local helper and shader in a temporary directory, then compares the Vulkan SHA-256 result for each regular file, the complete compressed archive and boundary vectors with Python's `hashlib.sha256`. A missing GPU, unsupported input, short result or mismatch fails the optional command. It never publishes.

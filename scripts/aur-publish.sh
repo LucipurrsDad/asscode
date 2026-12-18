@@ -54,6 +54,15 @@ cp PKGBUILD .SRCINFO asscode.install "$work/asscode/"
 cd "$work/asscode"
 git add PKGBUILD .SRCINFO asscode.install
 if git diff --cached --quiet; then echo "AUR already up to date"; exit 0; fi
+if [[ -n "${ASSCODE_AUR_BASE_TREE:-}" && "$(git rev-parse 'HEAD^{tree}')" != "$ASSCODE_AUR_BASE_TREE" ]]; then
+    echo 'AUR has changed since the source was reviewed. Inspect the new recipe before publishing.' >&2
+    exit 1
+fi
 git -c user.name="TheAssFoundation" -c user.email="356856693+TheAssFoundation@users.noreply.github.com" commit -q -m "asscode $version-$revision"
 git push -q origin HEAD:master
+published=$(git ls-remote --exit-code origin refs/heads/master)
+[[ "${published%%[[:space:]]*}" == "$(git rev-parse HEAD)" ]] || {
+    echo 'AUR HEAD differs after the push. Check the remote before retrying.' >&2
+    exit 1
+}
 echo "published: https://aur.archlinux.org/packages/asscode ($version-$revision)"

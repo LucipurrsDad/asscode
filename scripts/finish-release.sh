@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run on the maintainer's Arch machine, after building and testing the reviewed AUR pin.
+set -euo pipefail
+die() { printf 'Stopped. %s\n' "$*" >&2; exit 1; }
+cd -- "$(dirname -- "$0")/.."
+repo=TheAssFoundation/asscode
+head=$(git rev-parse HEAD)
+[[ $# == 1 && "$1" == "$head" ]] || die "Pass the full approved packaging commit. Here it is $head."
+[[ -z $(git status --porcelain) ]] || die 'Use a clean checkout.'
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || die 'Unexpected workspace version.'
+tag="v$version"
+[[ -s packaging/release-notes/$tag.md ]] || die "Missing notes for $tag."
+source_commit=$(sed -n 's/^_commit=//p' packaging/aur/PKGBUILD)
+[[ $(git rev-parse HEAD^) == "$source_commit" ]] || die 'Use a checkout with the reviewed source as the parent (depth >= 2).'
+export ASSCODE_AUR_BASE_TREE
+ASSCODE_AUR_BASE_TREE=$(git rev-parse HEAD^:packaging/aur)
+[[ -f "${AUR_KEY:-$HOME/.ssh/aur}" ]] || die 'Set AUR_KEY to your local maintainer key or use ~/.ssh/aur.'
+gh auth status --hostname github.com >/dev/null
+gh attestation verify --help | grep -q -- '--source-digest' || die 'Update github-cli to verify the release commit.'
+api() { gh api --hostname github.com "repos/$repo/$1" "${@:2}"; }
+current() {
+    [[ $(api commits/main --jq .sha) == "$head" ]] || die 'GitHub main differs from the approved commit.'
+}
+current
+ci=$(gh run list --repo "$repo" --workflow ci.yml --event push --branch main --commit "$head" \
+    --limit 1 --json conclusion --jq '.[0].conclusion')
+[[ $ci == success ]] || die "Main CI has not passed for $head. Check Actions and rerun after success."
+scripts/aur-publish.sh --check
+existing=$(api "git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+if [[ -z $existing ]]; then
+    current
+    echo "Creating $tag at $head"
+    existing=$(api git/refs -X POST -f ref="refs/tags/$tag" -f sha="$head" --jq .object.sha)
+fi
+[[ $existing == "$head" ]] || die "Existing $tag differs. No tag was moved."
+echo "Checking the GitHub release build for $tag"
+for i in {1..24}; do
+    run=$(gh run list --repo "$repo" --workflow release.yml --event push --commit "$head" \
+        --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+    [[ -z $run ]] || break
+    sleep 5
+done
+[[ $run =~ ^[0-9]+$ ]] || die 'No release run yet. This command can be retried.'
+gh run watch "$run" --repo "$repo" --interval 10 --exit-status
+[[ $(gh run view "$run" --repo "$repo" --json conclusion --jq .conclusion) == success ]] || die 'Release workflow failed.'
+out=$(mktemp -d)
+trap 'rm -rf -- "$out"' EXIT
+asset="asscode-$version-x86_64-linux.tar.gz"
+gh release download "$tag" --repo "$repo" --dir "$out" -p "$asset" -p "$asset.sha256"
+(
+    cd "$out"
+    sha256sum "$asset" | diff -u "$asset.sha256" -
+    gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+        --source-ref "refs/tags/$tag" --source-digest "$head"
+)
+current
+scripts/aur-publish.sh

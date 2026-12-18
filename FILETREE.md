@@ -79,6 +79,7 @@ asscode/
 │   │   ├── check.py           # Verify the archive, batch files and test vectors, compare Vulkan against hashlib
 │   │   ├── batch.cpp          # Dispatch the compute shader on a hardware Vulkan device and return digest words
 │   │   └── sha256.comp        # SHA-256 compression, one padded message per invocation
+│   ├── finish-release.sh      # Verify the reviewed release, tag it, check GitHub provenance and publish the AUR recipe
 │   ├── check-shared-context.sh # Owner-side check of the shared context rules and CLIs, apart from the installed AssCode
 │   └── enginewire-check.sh    # Owner-side release pair preflight and isolated desktop test stages
 └── tests/                     # Kernel, gameplay contracts, red team, recovery, sessions, web helper, fake_ollama.py (CI only)
