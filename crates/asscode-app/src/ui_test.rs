@@ -1305,6 +1305,31 @@ fn attachment_and_decision_preview() {
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
     drop_draft_files(&root, tmp.path());
     let row = draft_row(&root);
+    if std::env::var_os("ASSCODE_TEST_PRIVATE_CLIPBOARD").is_some() {
+        let input = widget::<gtk::TextView>(&root, "chat-input");
+        let clipboard = input.clipboard();
+        let paste = widget::<gtk::Button>(&root, "chat-paste");
+        clipboard.set_text("paste test");
+        paste.emit_clicked();
+        wait_for(|| input.buffer().char_count() == 10);
+        input.buffer().set_text("");
+        let texture =
+            gtk::gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!("../assets/asscode-128.png")))
+                .unwrap();
+        clipboard.set_texture(&texture);
+        input.emit_paste_clipboard();
+        wait_for(|| row.observe_children().n_items() == 3);
+        let files = gtk::gdk::FileList::from_array(&[gio::File::for_path(tmp.path().join("notes.txt"))]);
+        clipboard.set(&files);
+        gtk::prelude::WidgetExt::activate_action(&input, "chat.paste", None).unwrap();
+        wait_for(|| row.observe_children().n_items() == 4);
+        paste.emit_clicked();
+        assert_eq!(row.observe_children().n_items(), 4);
+        for _ in 0..2 {
+            widget::<gtk::Button>(&root, "chat-remove-attachment").emit_clicked();
+        }
+        assert_eq!(input.buffer().char_count(), 0);
+    }
     if let Some(path) = std::env::var_os("ASSCODE_ATTACHMENT_PROOF") {
         let child = win.child().unwrap();
         wait_for(|| capture_view(&win, &child, std::path::Path::new(&path)).is_ok());
@@ -1349,12 +1374,20 @@ fn attachment_and_decision_preview() {
 }
 
 fn draft_row(root: &gtk::Widget) -> gtk::Widget {
-    widget::<gtk::Button>(root, "chat-attach").parent().unwrap().last_child().unwrap().first_child().unwrap()
+    widget::<gtk::Button>(root, "chat-attach")
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .last_child()
+        .unwrap()
+        .first_child()
+        .unwrap()
 }
 fn drop_draft_files(root: &gtk::Widget, dir: &std::path::Path) {
     let attach = widget::<gtk::Button>(root, "chat-attach");
     wait_for(|| attach.is_mapped());
-    let inner = attach.parent().unwrap().parent().unwrap();
+    let inner = attach.parent().unwrap().parent().unwrap().parent().unwrap();
     let drop = inner
         .observe_controllers()
         .iter::<glib::Object>()
@@ -1368,7 +1401,7 @@ fn drop_draft_files(root: &gtk::Widget, dir: &std::path::Path) {
     let files = gtk::gdk::FileList::from_array(&[gio::File::for_path(note), gio::File::for_path(logo)]);
     let value = glib::BoxedValue(files.to_value());
     assert!(drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
-    let row = attach.parent().unwrap().last_child().unwrap().first_child().unwrap();
+    let row = draft_row(root);
     wait_for(|| row.is_mapped() && row.width() > 0 && row.observe_children().n_items() == 2);
 }
 

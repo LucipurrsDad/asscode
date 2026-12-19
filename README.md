@@ -157,6 +157,8 @@ access before sending a new chat. Clear the text and remove the attachments to
 discard a draft. Closing a tab keeps it. Draft files are local and unencrypted.
 A forced quit can lose changes since the last switch.
 
+**Paste.** Ctrl+V and the Paste button insert text or attach copied local files and pictures. For pictures and files you can also right-click the input and choose **Paste files or picture**. Review attachments before sending.
+
 **Attachments.** Choose **Attach…** or drop local files into the chat. Check the
 names and thumbnails, then click a file to remove it or **Send** to share copies
 with the selected provider. No folder access is required. You can send files

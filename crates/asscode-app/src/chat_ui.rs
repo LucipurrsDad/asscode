@@ -539,7 +539,7 @@ pub fn build(
     let input_scroll =
         gtk::ScrolledWindow::builder().child(&input).min_content_height(70).max_content_height(180).build();
     input_scroll.set_propagate_natural_height(true);
-    let tray = attachments::Tray::new(&state, &notice, &parent, &inner, &input_scroll);
+    let tray = attachments::Tray::new(&state, &notice, &parent, &inner, &input_scroll, &input);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let send = gtk::Button::with_label("Send");
     send.set_widget_name("chat-send");

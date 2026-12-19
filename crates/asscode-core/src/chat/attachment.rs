@@ -44,6 +44,11 @@ impl Attachment {
         Self::decode(name, bytes)
     }
 
+    pub fn clipboard_image(bytes: Vec<u8>) -> Result<Self> {
+        ensure!(image::guess_format(&bytes).is_ok(), "Clipboard does not contain a supported image");
+        Self::decode("Clipboard.png".into(), bytes)
+    }
+
     fn decode(name: String, bytes: Vec<u8>) -> Result<Self> {
         ensure!(
             !name.is_empty() && !name.contains(['/', '\0']) && !name.contains(char::is_control),

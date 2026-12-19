@@ -17,6 +17,7 @@ impl Tray {
         parent: &gtk::ApplicationWindow,
         inner: &gtk::Box,
         scroll: &gtk::ScrolledWindow,
+        input: &gtk::TextView,
     ) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let attach = gtk::Button::builder()
@@ -26,7 +27,13 @@ impl Tray {
         attach.set_widget_name("chat-attach");
         let composer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         attach.set_valign(gtk::Align::Start);
-        composer.append(&attach);
+        let buttons = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let paste = gtk::Button::with_label("Paste");
+        paste.set_widget_name("chat-paste");
+        paste.set_tooltip_text(Some("Paste text, pictures or copied files (Ctrl+V)"));
+        buttons.append(&attach);
+        buttons.append(&paste);
+        composer.append(&buttons);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
         body.set_hexpand(true);
         body.append(&row);
@@ -34,6 +41,100 @@ impl Tray {
         composer.append(&body);
         inner.append(&composer);
         let tray = Self { row, state: state.clone(), notice: notice.clone(), loading: Rc::default() };
+        let weak = input.downgrade();
+        paste.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.grab_focus();
+                view.emit_paste_clipboard();
+            }
+        });
+        // GTK's stock menu disables Paste for non-text formats. Offer an explicit
+        // action there too, using the same signal as the button and Ctrl+V.
+        let menu = gio::Menu::new();
+        menu.append(Some("Paste files or picture"), Some("chat.paste"));
+        let actions = gio::SimpleActionGroup::new();
+        let action = gio::SimpleAction::new("paste", None);
+        let weak = input.downgrade();
+        action.connect_activate(move |_, _| {
+            if let Some(view) = weak.upgrade() {
+                view.emit_paste_clipboard();
+            }
+        });
+        actions.add_action(&action);
+        input.insert_action_group("chat", Some(&actions));
+        input.set_extra_menu(Some(&menu));
+        let target = tray.clone();
+        input.connect_paste_clipboard(move |view| {
+            let clipboard = view.clipboard();
+            let formats = clipboard.formats();
+            let files =
+                formats.contains_type(gdk::FileList::static_type()) || formats.contain_mime_type("text/uri-list");
+            let images = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+            if !files
+                && !formats.contains_type(gdk::Texture::static_type())
+                && !images.iter().any(|m| formats.contain_mime_type(m))
+            {
+                return;
+            }
+            view.stop_signal_emission_by_name("paste-clipboard");
+            if !target.ready() {
+                return;
+            }
+            let Some(tab) = target.state.borrow().active.clone() else {
+                target.notice.set_text("Open a chat first.");
+                return;
+            };
+            if target.state.borrow().files().len() >= MAX_FILES {
+                target.notice.set_text("Attach up to four files per message.");
+                return;
+            }
+            let tray = target.clone();
+            tray.loading.set(true);
+            tray.notice.set_text("Reading clipboard…");
+            glib::spawn_future_local(async move {
+                if files {
+                    let result =
+                        clipboard.read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT).await;
+                    tray.loading.set(false);
+                    if tray.state.borrow().active.as_ref() != Some(&tab) {
+                        tray.notice.set_text("Chat changed. Paste cancelled.");
+                        return;
+                    }
+                    match result.ok().and_then(|v| v.get::<gdk::FileList>().ok()) {
+                        Some(list) if !list.files().is_empty() => {
+                            tray.add(list.files());
+                        }
+                        _ => tray.notice.set_text("Could not read copied files."),
+                    }
+                    return;
+                }
+                let result = async {
+                    let (stream, _) = clipboard.read_future(&images, glib::Priority::DEFAULT).await?;
+                    let mut bytes = Vec::new();
+                    loop {
+                        let chunk = stream.read_bytes_future(65536, glib::Priority::DEFAULT).await?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        anyhow::ensure!(bytes.len() + chunk.len() <= 16 * 1024 * 1024, "Maximum file size is 16 MiB");
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    gio::spawn_blocking(move || Attachment::clipboard_image(bytes))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Could not decode picture"))?
+                }
+                .await;
+                tray.loading.set(false);
+                if tray.state.borrow().active.as_ref() != Some(&tab) {
+                    tray.notice.set_text("Chat changed. Paste cancelled.");
+                    return;
+                }
+                match result {
+                    Ok(image) => tray.append(tab, vec![image]),
+                    Err(e) => tray.notice.set_text(&format!("Nothing pasted. {e}")),
+                }
+            });
+        });
         let owner = parent.downgrade();
         let pick = tray.clone();
         attach.connect_clicked(move |_| {
@@ -108,18 +209,18 @@ impl Tray {
                 return;
             }
             match result {
-                Ok(Ok(files)) => {
-                    tray.state.borrow_mut().files.entry(tab).or_default().extend(files);
-                    tray.state.borrow_mut().files_changed = true;
-                    tray.render();
-                    tray.notice
-                        .set_text("Attached copies go to the selected model on Send. Check for sensitive content.");
-                }
+                Ok(Ok(files)) => tray.append(tab, files),
                 Ok(Err(e)) => tray.notice.set_text(&format!("Nothing added. {e}")),
                 Err(_) => tray.notice.set_text("Could not prepare attachments."),
             }
         });
         true
+    }
+    fn append(&self, tab: Tab, files: Vec<Attachment>) {
+        self.state.borrow_mut().files.entry(tab).or_default().extend(files);
+        self.state.borrow_mut().files_changed = true;
+        self.render();
+        self.notice.set_text("Attached copies go to the selected model on Send. Check for sensitive content.");
     }
     pub(super) fn render(&self) {
         while let Some(child) = self.row.first_child() {
