@@ -694,7 +694,6 @@ impl Backend {
             2 => self.approval_view(&mut view)?,
             3 => view.title = "Folders".into(),
             PAGE_GITHUB => view.title = "GitHub".into(),
-            4 => view.title = "Appearance".into(),
             PAGE_USAGE => {
                 view.title = "Usage".into();
                 view.subtitle = "Included plan allowance, as each provider reports it · Usage Meter".into();

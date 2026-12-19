@@ -26,7 +26,6 @@ pub fn build(
     changed: Rc<dyn Fn(Option<PathBuf>)>,
 ) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
     for set in
         [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end]
@@ -44,7 +43,6 @@ pub fn build(
     ));
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     list.set_widget_name("folders-list");
-    list.add_css_class("material-card");
     inner.append(&list);
     let add = gtk::Button::with_label("Add folder…");
     add.set_widget_name("add-folder");

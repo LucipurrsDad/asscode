@@ -5,12 +5,11 @@ mod context_ui;
 mod folders;
 mod folders_ui;
 mod github_ui;
+mod layout;
 mod memory_ui;
-mod mineral;
 mod notify;
 mod questions_ui;
 mod sign_in;
-mod theme;
 mod ui;
 
 use anyhow::{Context, Result, bail, ensure};

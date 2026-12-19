@@ -31,7 +31,6 @@ type Refill = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gtk::Label) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
     for set in
         [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end]
@@ -58,7 +57,6 @@ pub fn build(store: PathBuf, policy: Rc<dyn Fn() -> Option<PathBuf>>, notice: gt
     list.set_widget_name("memory-notes");
     let scroll =
         gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
-    scroll.add_css_class("material-card");
     inner.append(&scroll);
     let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let new_note = gtk::Entry::builder().placeholder_text("Add a note of your own…").hexpand(true).build();

@@ -20,7 +20,6 @@ install -Dm755 scripts/install-web-search.sh "$root/share/asscode/install-web-se
 install -Dm755 packaging/tarball-install.sh "$root/install.sh"
 install -Dm644 LICENSE "$root/LICENSE"
 mkdir -p "$root/share/licenses/asscode"
-cp -r crates/asscode-app/assets/mineral "$root/share/licenses/asscode/"
 install -Dm644 README.md "$root/README.md"
 cp -r docs "$root/docs"
 

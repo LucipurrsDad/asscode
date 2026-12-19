@@ -57,7 +57,6 @@ fn show(
     ] {
         side(body.upcast_ref(), 16);
     }
-    body.add_css_class("material-card");
     window.set_child(Some(&body));
     body.append(&label(&format!("{} asks:", origin_name(store, &question.origin)), "muted"));
     let asked = label(&question.question, "detail-title");

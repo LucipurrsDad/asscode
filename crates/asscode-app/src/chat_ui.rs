@@ -402,7 +402,6 @@ pub fn build(
 ) -> ChatPage {
     let state = Rc::new(RefCell::new(State::default()));
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
     inner.set_margin_top(10);
     inner.set_margin_bottom(10);
@@ -471,7 +470,6 @@ pub fn build(
     view.set_widget_name("chat-view");
     view.buffer().create_tag(Some("who"), &[("weight", &700i32)]);
     let transcript = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
-    transcript.add_css_class("material-card");
     inner.append(&transcript);
 
     let input = gtk::TextView::builder()
@@ -485,7 +483,6 @@ pub fn build(
     let input_scroll =
         gtk::ScrolledWindow::builder().child(&input).min_content_height(70).max_content_height(180).build();
     input_scroll.set_propagate_natural_height(true);
-    input_scroll.add_css_class("material-card");
     inner.append(&input_scroll);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let send = gtk::Button::with_label("Send");

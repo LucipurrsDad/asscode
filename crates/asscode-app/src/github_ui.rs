@@ -226,7 +226,6 @@ pub fn build(
     compose: Compose,
 ) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    root.add_css_class("material-card");
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
     for set in
         [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end]
@@ -268,7 +267,6 @@ pub fn build(
     list.set_widget_name("github-items");
     let left = gtk::ScrolledWindow::builder().width_request(270).vexpand(true).child(&list).build();
     left.set_hscrollbar_policy(gtk::PolicyType::Never);
-    left.add_css_class("material-card");
     let text = gtk::TextView::builder()
         .editable(false)
         .monospace(true)
@@ -280,7 +278,6 @@ pub fn build(
         .build();
     text.set_widget_name("github-detail");
     let right = gtk::ScrolledWindow::builder().hexpand(true).vexpand(true).child(&text).build();
-    right.add_css_class("material-card");
     let panes = row(&[left.upcast_ref(), right.upcast_ref()]);
     panes.set_vexpand(true);
     inner.append(&panes);

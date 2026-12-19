@@ -22,7 +22,6 @@ fi
 
 cargo install --locked --path "$repo_root/crates/asscode-app" --root "$install_root"
 install -Dm644 "$repo_root/LICENSE" "$data_root/licenses/asscode/LICENSE"
-cp -r "$repo_root/crates/asscode-app/assets/mineral" "$data_root/licenses/asscode/"
 icon=org.asscode.Desktop
 install -Dm644 -- "$repo_root/crates/asscode-app/assets/asscode.svg" \
     "$data_root/icons/hicolor/scalable/apps/$icon.svg"

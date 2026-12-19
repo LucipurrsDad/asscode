@@ -7,14 +7,7 @@ in Settings. Those commands run as you, outside the folder rules and Undo. Jobs 
 allowance (plan logins, never API keys). OpenCode inspired the workflow; this repository contains no
 translated or copied OpenCode source.
 
-![Chat: the model's words with its tool calls as collapsible rows](docs/screenshots/chat.png)
-
-| | |
-| --- | --- |
-| ![Folders page](docs/screenshots/folders.png) | ![Settings page](docs/screenshots/settings.png) |
-| **Folders:** the folders available to file tools and sandboxed Bash, each optionally read-only. | **Settings:** control desktop commands, sandbox access, your own MCP servers and web search. These permissions start off. |
-| ![Memory page](docs/screenshots/memory.png) | ![Appearance page](docs/screenshots/appearance.png) |
-| **Memory:** notes models saved with the remember tool, and your own; every later chat and job in that folder gets them. | **Appearance:** 16 Mineral Glass shaders over a moving backdrop, with a pause switch. |
+![AssCode with the system GTK theme](docs/screenshots/native-gtk.png)
 
 **A shared folder is shared whole.** How a file is linked never hides it from models or refuses it: a file with several hard links is a file of the folder like any other, and a symbolic link works like the path it points to as long as that stays inside your folders. **Folders → Check access** shows what models still cannot reach and why: names hidden as secrets or by your hidden list, symbolic links that lead outside the shared folders (each with its target, so you can share that place too) and whether the desktop sees the Unreal guard. It reads names and link targets only and changes nothing.
 
@@ -26,7 +19,7 @@ translated or copied OpenCode source.
 git clone https://github.com/TheAssFoundation/asscode && cd asscode/packaging/aur && makepkg -si
 ```
 
-**Any x86_64 Linux** with GTK 4.10+, the Vulkan loader, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
+**Any x86_64 Linux** with GTK 4.10+, bubblewrap 0.11+ and git (Ubuntu 24.04 ships bubblewrap 0.9: AssCode runs there,
 but its bash tools stay off): download `asscode-<version>-x86_64-linux.tar.gz` from the
 [releases](https://github.com/TheAssFoundation/asscode/releases), then
 
@@ -71,8 +64,6 @@ AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with 
 | --- | --- | --- |
 | Rust 1.89 or newer (cargo) | builds AssCode | `rust` (or rustup) |
 | GTK 4.10 or newer | the desktop app | `gtk4` |
-| Vulkan loader and C++ runtime | the desktop app, including when using the palette fallback | `vulkan-icd-loader` `libstdc++` |
-| C++17, Vulkan 1.3 headers and `glslc` | build the desktop renderer and embed its shaders | `gcc` `vulkan-headers` `shaderc` |
 | SQLite 3 | handoffs, sessions, approvals | `sqlite` |
 | Bubblewrap 0.11 or newer (`/usr/bin/bwrap`) | the sandbox; 0.11 added the overlay the bash tool uses | `bubblewrap` |
 | Unprivileged user namespaces and overlayfs (kernel 5.11 or newer) | bwrap needs both; enabled on most current distro kernels | (kernel) |
@@ -80,11 +71,11 @@ AssCode runs on Linux only. It has been built and tested on CachyOS (Arch) with 
 | Python 3 | web search (SearXNG) and the test suites | `python` |
 
 ```sh
-sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python gcc vulkan-headers vulkan-icd-loader shaderc
+sudo pacman -S --needed rust gtk4 sqlite bubblewrap git python
 ```
 
 Other distributions: install the development headers too. On Debian/Ubuntu the desktop build uses
-`libgtk-4-dev libvulkan-dev glslc g++ pkg-config`.
+`libgtk-4-dev pkg-config`.
 
 **At least one model provider.** The New job page only offers providers AssCode finds working on this
 computer; the ones it cannot use are listed with the reason, and **Refresh** looks again.
@@ -108,8 +99,7 @@ SearXNG as a library for one search at a time: no server, no open port. Models
 use it once you switch on **Web search and pages for models** in Settings (or
 answer yes when a model asks).
 
-**Optional:** a hardware Vulkan 1.3 driver with dynamic rendering for the shaders;
-the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
+**Optional:** the [Usage Meter](docs/providers.md) for checking plan limits before every job; an MCP server of your
 own, such as EngineWire in the Unreal editor, for the **My own MCP servers** setting.
 
 Installing only installs. The first message or job for a provider runs a short safety check inside the app (a minute or
@@ -143,7 +133,7 @@ integration tests above to test a staged or installed executable.
 ## Install the GTK desktop
 
 Run `./scripts/install-desktop.sh` and open **AssCode** from the desktop launcher
-or run `asscode-desktop`. The desktop builds against GTK 4 and Vulkan.
+or run `asscode-desktop`. The desktop builds against GTK 4.
 An optional install root stages both the binary and the desktop entry.
 
 A build installed this way is found before the AUR package. Installing or updating the package moves it (both programs,
@@ -309,15 +299,6 @@ folder…**, remembered): its brief files and subfolders, **↑ Up** to go back.
 A brief shows its ledger status, or "not registered" when it is not in a
 handoff ledger; click it to read it. Checkpoints are picked from a list, and
 policy, evidence and conversation exports come from the standard file chooser.
-
-**Appearance.** Choose a **Material shader** to render [Mineral Glass](crates/asscode-app/assets/mineral/README.md)
-over the moving showcase artwork across the workspace. Try LabradoriteGL for the colour sweep,
-SlimeGL for the eyes, RiptideGL for water or RetroGL for a rotating arcade. Turn off
-**Animate material** to hold a still frame while reading. Changes save automatically.
-**Text contrast** stays on **Light text** or **Dark text** as you switch materials.
-**Panel tint** controls how much of the shader shows through the reading panes.
-These effects are drawn entirely inside AssCode. If the GPU cannot run the shaders,
-Appearance shows the reason and the interface uses the selected colour palette.
 
 ## Model providers
 

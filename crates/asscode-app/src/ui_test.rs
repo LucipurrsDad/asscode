@@ -42,135 +42,6 @@ fn wait_for(condition: impl Fn() -> bool) {
 }
 
 #[test]
-#[ignore = "requires GTK and hardware Vulkan 1.3; run separately from the other GTK test"]
-fn mineral_glass_renders_in_workspace() {
-    gtk::init().unwrap();
-    let sandbox = tempfile::tempdir_in("/tmp/opencode").unwrap();
-    let store = sandbox.path().join("store");
-    fs::create_dir(&store).unwrap();
-    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    // A legacy request for compositor glass and automatic text must not re-enable them.
-    fs::write(store.join("desktop-appearance.json"), r#"{"material":7,"glass":true,"contrast":0,"opacity":35}"#)
-        .unwrap();
-    unsafe {
-        std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1");
-        std::env::set_var("XDG_CONFIG_HOME", sandbox.path().join("config"));
-    }
-    let app = gtk::Application::new(Some("org.asscode.Desktop.MaterialTest"), gtk::gio::ApplicationFlags::NON_UNIQUE);
-    app.register(gtk::gio::Cancellable::NONE).unwrap();
-    open(&app, store.clone(), None).unwrap();
-    let window = app.active_window().unwrap().downcast::<gtk::ApplicationWindow>().unwrap();
-    let root = window.clone().upcast::<gtk::Widget>();
-    let picture = widget::<gtk::Picture>(&root, "mineral-layer");
-    let status = widget::<gtk::Label>(&root, "shader-status");
-    let material = widget::<gtk::DropDown>(&root, "material-picker");
-    let contrast = widget::<gtk::DropDown>(&root, "text-contrast");
-    let motion = widget::<gtk::Switch>(&root, "shader-motion");
-    let proof = std::env::var_os("ASSCODE_MATERIAL_PROOF").map(PathBuf::from);
-    let texture = || picture.paintable().and_downcast::<gtk::gdk::Texture>().unwrap();
-    let pixels = || {
-        let image = texture();
-        let stride = image.width() as usize * 4;
-        let mut rgba = vec![0; stride * image.height() as usize];
-        image.download(&mut rgba, stride);
-        rgba
-    };
-    let snapshot = |name: &str| {
-        if let Some(path) = &proof {
-            let child = window.child().unwrap();
-            let settled = Instant::now();
-            wait_for(|| {
-                settled.elapsed() > Duration::from_millis(210)
-                    && capture_view(&window, &child, &path.join(name)).is_ok()
-            });
-        }
-    };
-    wait_for(|| status.text().contains("RubyGL · Vulkan · Live"));
-    assert!(picture.is_mapped() && !picture.can_target() && motion.is_active());
-    widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);
-    wait_for(|| material.is_mapped());
-    assert_eq!(contrast.model().unwrap().n_items(), 2);
-    assert_eq!(contrast.selected(), 0);
-    assert_eq!(picture.opacity(), 1.0);
-    motion.set_active(false);
-    wait_for(|| status.text().ends_with("Paused"));
-    // Verify the actual GTK ink stays put across a bright and a dark material.
-    let light_ink = status.color();
-    assert!(light_ink.red() > 0.6);
-    material.set_selected(4);
-    let settled = Instant::now();
-    wait_for(|| status.text().starts_with("JadeGL") && settled.elapsed() > Duration::from_millis(200));
-    assert_eq!(status.color(), light_ink);
-    contrast.set_selected(1);
-    wait_for(|| status.color().red() < 0.4);
-    let dark_ink = status.color();
-    assert_eq!(Appearance::load(&store).unwrap().contrast, 2);
-    snapshot("dark-text.png");
-    material.set_selected(0);
-    let settled = Instant::now();
-    wait_for(|| status.text().starts_with("Black OpalGL") && settled.elapsed() > Duration::from_millis(200));
-    assert_eq!(status.color(), dark_ink);
-    contrast.set_selected(0);
-    wait_for(|| status.color() == light_ink);
-    let mut unique = std::collections::HashSet::new();
-    for (index, item) in MATERIALS.iter().enumerate() {
-        material.set_selected(index as u32);
-        wait_for(|| status.text().starts_with(item.name));
-        let data = pixels();
-        let rgba = data.as_chunks::<4>().0;
-        assert!(rgba.iter().all(|p| p[3] == 255), "{} exposed the desktop", item.name);
-        let samples: Vec<_> = rgba.iter().step_by(97).map(|p| (p[0], p[1], p[2])).collect();
-        assert!(samples.iter().collect::<std::collections::HashSet<_>>().len() > 128, "{} was flat", item.name);
-        assert!(unique.insert(samples), "{} rendered another material", item.name);
-        if let Some(path) = &proof {
-            texture().save_to_png(path.join(format!("{index:02}.png"))).unwrap();
-        }
-        if matches!(index, 0 | 4 | 9 | 13 | 14) {
-            snapshot(&format!("ui-{index:02}.png"));
-        }
-    }
-    assert!(!Appearance::load(&store).unwrap().motion);
-    let frozen = texture();
-    let start = Instant::now();
-    wait_for(|| start.elapsed() > Duration::from_millis(220));
-    assert_eq!(frozen, texture(), "paused shader kept drawing");
-    motion.set_active(true);
-    for index in [1, 9, 13, 14, 15] {
-        material.set_selected(index);
-        wait_for(|| status.text().starts_with(MATERIALS[index as usize].name) && status.text().ends_with("Live"));
-        let first = pixels();
-        let start = Instant::now();
-        wait_for(|| start.elapsed() > Duration::from_millis(300) && first != pixels());
-        if index == 9 {
-            snapshot("live.png");
-        }
-    }
-    window.set_visible(false);
-    let hidden = texture();
-    let start = Instant::now();
-    wait_for(|| start.elapsed() > Duration::from_millis(220));
-    assert_eq!(hidden, texture(), "unmapped window kept drawing");
-    // Exercise a fresh native surface as well: the app-only material must
-    // resume on it without re-enabling the old compositor preference.
-    gtk::prelude::WidgetExt::unrealize(&window);
-    window.present();
-    wait_for(|| picture.is_mapped() && texture() != hidden);
-    assert_eq!(picture.opacity(), 1.0);
-    material.set_selected(0);
-    widget::<gtk::ToggleButton>(&root, "nav-8").set_active(true);
-    wait_for(|| !material.is_mapped() && status.text().starts_with("Black OpalGL"));
-    snapshot("workspace.png");
-    motion.set_active(false);
-    wait_for(|| status.text().ends_with("Paused"));
-    let initial = (picture.width(), texture());
-    window.set_default_size(1250, 810);
-    wait_for(|| picture.width() != initial.0 && texture() != initial.1);
-    motion.set_active(true);
-    assert!(Appearance::load(&store).unwrap().motion);
-    window.close();
-}
-
-#[test]
 #[ignore = "requires a GTK display; run locally on Wayland or under Xvfb"]
 fn desktop_commits_real_operator_actions() {
     gtk::init().unwrap();
@@ -528,13 +399,8 @@ fn desktop_commits_real_operator_actions() {
     // It switched to the Work queue, which lists active tasks only.
     wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_active() && records.row_at_index(1).is_some());
 
-    widget::<gtk::ToggleButton>(&root, "nav-4").set_active(true);
-    let material = widget::<gtk::DropDown>(&root, "material-picker");
-    material.set_selected(4);
-    assert_eq!(Appearance::load(&store).unwrap().material, 4);
+    assert!(window.child().unwrap().is::<gtk::Box>());
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF") {
-        let shader = widget::<gtk::Label>(&root, "shader-status");
-        wait_for(|| shader.text().starts_with("JadeGL") || shader.text().starts_with("Shader unavailable"));
         let child = window.child().unwrap().downcast::<gtk::Box>().unwrap();
         let window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);
@@ -542,7 +408,6 @@ fn desktop_commits_real_operator_actions() {
     }
     // Settings: all off at first; a switch saves at once; a tool's question shows a dialog, and dismissing it
     // answers "no" without changing anything.
-    material.set_selected(0);
     widget::<gtk::ToggleButton>(&root, "nav-7").set_active(true);
     let network = widget::<gtk::CheckButton>(&root, "setting-network");
     let external = widget::<gtk::CheckButton>(&root, "setting-external_mcp");
@@ -1298,7 +1163,7 @@ fn desktop_commits_real_operator_actions() {
     wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
     toggle.emit_clicked();
     wait_for(|| !widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
-    assert!(Appearance::load(&store).unwrap().side_panel_hidden);
+    assert!(Layout::load(&store).unwrap().side_panel_hidden);
     assert_eq!(toggle.tooltip_text().unwrap().as_str(), "Show the side panel (F9)");
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_FOLDED") {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
@@ -1307,7 +1172,7 @@ fn desktop_commits_real_operator_actions() {
     }
     toggle.emit_clicked();
     wait_for(|| widget::<gtk::ToggleButton>(&root, "nav-0").is_mapped());
-    assert!(!Appearance::load(&store).unwrap().side_panel_hidden);
+    assert!(!Layout::load(&store).unwrap().side_panel_hidden);
     if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_UNFOLDED") {
         let app_window = window.clone().downcast::<gtk::ApplicationWindow>().unwrap();
         let path = PathBuf::from(path);

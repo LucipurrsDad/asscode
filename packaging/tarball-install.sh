@@ -26,7 +26,6 @@ install -Dm644 "$here/share/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"
     "$data/icons/hicolor/scalable/apps/org.asscode.Desktop.svg"
 install -Dm755 "$here/share/asscode/install-web-search.sh" "$prefix/share/asscode/install-web-search.sh"
 install -Dm644 "$here/LICENSE" "$data/licenses/asscode/LICENSE"
-cp -r "$here/share/licenses/asscode/mineral" "$data/licenses/asscode/"
 mkdir -p -- "$data/applications"
 cat > "$data/applications/org.asscode.Desktop.desktop" <<EOF
 [Desktop Entry]

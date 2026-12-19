@@ -4,7 +4,7 @@ use crate::{
         Action, Backend, PAGE_CHAT, PAGE_GITHUB, PAGE_HISTORY, PAGE_MEMORY, PAGE_QUEUE, PAGE_REVIEW, PAGE_SETTINGS,
         PAGE_USAGE, Row, View, brief_prompt, is_task_page,
     },
-    theme::{self, Appearance, MATERIALS},
+    layout::Layout,
 };
 use anyhow::{Context, Result};
 use gtk::{gio, glib, graphene, prelude::*};
@@ -314,7 +314,7 @@ pub(crate) fn act_for_test(action: Action) {
 
 pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) -> Result<()> {
     let backend = Backend::open(store.clone())?;
-    let appearance = Rc::new(RefCell::new(Appearance::load(&store)?));
+    let layout = Rc::new(RefCell::new(Layout::load(&store)?));
     let (send, requests) = mpsc::channel();
     let closer = send.clone();
     #[cfg(test)]
@@ -331,7 +331,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         .default_height(738)
         .icon_name(APP_ID)
         .build();
-    win.add_css_class("asscode");
     let titlebar = gtk::HeaderBar::new();
     titlebar.set_title_widget(Some(&label(crate::APP_TITLE, "detail-title")));
     let refresh = gtk::Button::with_label("Refresh");
@@ -370,11 +369,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
-    let provider = theme::install(&display);
-    theme::apply(&provider, &appearance.borrow());
+    crate::layout::install_fallback_icons(&display);
 
     let shell = horizontal(0);
-    shell.add_css_class("mineral-workspace");
     let sidebar = vertical(8);
     sidebar.set_width_request(182);
     sidebar.add_css_class("sidebar");
@@ -398,7 +395,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         (PAGE_GITHUB, "GitHub"),
         (PAGE_MEMORY, "Memory"),
         (PAGE_USAGE, "Usage"),
-        (4, "Appearance"),
         (PAGE_SETTINGS, "Settings"),
     ] {
         let item = gtk::ToggleButton::with_label(name);
@@ -452,14 +448,14 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 })]);
             }
         };
-        show(appearance.borrow().side_panel_hidden);
-        let appearance = Rc::clone(&appearance);
+        show(layout.borrow().side_panel_hidden);
+        let layout = Rc::clone(&layout);
         let store = store.clone();
         side_toggle.connect_clicked(move |_| {
-            let hidden = !appearance.borrow().side_panel_hidden;
-            appearance.borrow_mut().side_panel_hidden = hidden;
+            let hidden = !layout.borrow().side_panel_hidden;
+            layout.borrow_mut().side_panel_hidden = hidden;
             show(hidden);
-            let _ = appearance.borrow().save(&store);
+            let _ = layout.borrow().save(&store);
         });
         let keys = gtk::ShortcutController::new();
         keys.set_scope(gtk::ShortcutScope::Global);
@@ -523,13 +519,11 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    scroll.add_css_class("material-card");
     scroll.set_margin_end(5);
     work.set_start_child(Some(&scroll));
     let details = vertical(7);
     margins(&details, 11);
     let card = vertical(0);
-    card.add_css_class("material-card");
     card.set_hexpand(true);
     card.set_vexpand(true);
     card.append(&details);
@@ -622,7 +616,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     details.append(&files);
     let (output, output_view) = editor(true);
     output_view.set_widget_name("record-detail");
-    output.add_css_class("material-card");
     details.append(&output);
     let reason = entry("Reason for the decision");
     reason.set_widget_name("reason");
@@ -683,7 +676,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
 
     let composer = vertical(8);
     margins(&composer, 12);
-    composer.add_css_class("material-card");
     stack.add_named(&composer, Some("compose"));
     let title = entry("Job title");
     title.set_widget_name("job-title");
@@ -788,7 +780,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     provider_pick.connect_selected_notify(move |widget| picked(widget.selected()));
     let (edit, input) = editor(false);
     input.set_widget_name("job-input");
-    edit.add_css_class("material-card");
     composer.append(&edit);
     let save_row = horizontal(7);
     let submit = gtk::Button::with_label("Queue job");
@@ -822,72 +813,9 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     composer.append(&save_row);
     let composing_json = Rc::new(Cell::new(false));
 
-    let appearance_view = vertical(13);
-    appearance_view.set_halign(gtk::Align::Start);
-    appearance_view.set_valign(gtk::Align::Start);
-    appearance_view.set_width_request(424);
-    appearance_view.add_css_class("material-card");
-    appearance_view.add_css_class("mineral-controls");
-    stack.add_named(&appearance_view, Some("appearance"));
-    appearance_view.append(&label("Mineral Glass", "detail-title"));
-    let shader_status = label("Preparing the material…", "muted");
-    shader_status.set_widget_name("shader-status");
-    shader_status.set_max_width_chars(42);
-    appearance_view.append(&shader_status);
-    let material_names: Vec<_> = MATERIALS.iter().map(|material| material.name).collect();
-    let materials = gtk::DropDown::from_strings(&material_names);
-    materials.set_widget_name("material-picker");
-    materials.set_selected(appearance.borrow().material as u32);
-    materials.set_hexpand(true);
-    labelled(&appearance_view, "Material shader", &materials);
-    let motion = gtk::Switch::builder().active(appearance.borrow().motion).build();
-    motion.set_widget_name("shader-motion");
-    labelled(&appearance_view, "Animate material", &motion);
-    let contrast = gtk::DropDown::from_strings(&["Light text", "Dark text"]);
-    contrast.set_widget_name("text-contrast");
-    contrast.set_selected(appearance.borrow().contrast - 1);
-    contrast.set_hexpand(true);
-    labelled(&appearance_view, "Text contrast", &contrast);
-    let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 35.0, 100.0, 1.0);
-    opacity.set_value(appearance.borrow().opacity);
-    opacity.set_draw_value(true);
-    opacity.set_hexpand(true);
-    labelled(&appearance_view, "Panel tint (%)", &opacity);
-
-    let appearance_signal = {
-        let appearance = Rc::clone(&appearance);
-        let store = store.clone();
-        let notice = notice.clone();
-        move |change: &dyn Fn(&mut Appearance)| {
-            let mut appearance = appearance.borrow_mut();
-            change(&mut appearance);
-            if let Err(error) = appearance.save(&store) {
-                show_notice(&notice, Err(error));
-            }
-        }
-    };
-    let apply_appearance = appearance_signal.clone();
-    materials.connect_selected_notify(move |widget| {
-        if let Ok(material) = usize::try_from(widget.selected())
-            && material < MATERIALS.len()
-        {
-            apply_appearance(&|state| state.material = material);
-        }
-    });
-    let apply_appearance = appearance_signal.clone();
-    motion.connect_active_notify(move |widget| apply_appearance(&|state| state.motion = widget.is_active()));
-    let apply_appearance = appearance_signal.clone();
-    contrast.connect_selected_notify(move |widget| {
-        if let choice @ 0..=1 = widget.selected() {
-            apply_appearance(&|state| state.contrast = choice + 1);
-        }
-    });
-    opacity.connect_value_changed(move |widget| appearance_signal(&|state| state.opacity = widget.value()));
-
     // Settings: everything off until the owner switches it on; read again whenever the page is shown.
     let settings_view = vertical(10);
     margins(&settings_view, 17);
-    settings_view.add_css_class("material-card");
     // Settings scroll: the page is longer than a small window.
     let settings_scroll = gtk::ScrolledWindow::builder()
         .child(&settings_view)
@@ -1013,7 +941,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     instructions_view.set_widget_name("global-instructions");
     instructions_scroll.set_min_content_height(120);
     instructions_scroll.set_vexpand(true);
-    instructions_scroll.add_css_class("material-card");
     // Read the file whenever Settings is shown, so the box never holds an older copy that Save would write back.
     {
         let view = instructions_view.clone();
@@ -1619,7 +1546,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
                 heading.set_text(&name);
                 reason.set_text("");
                 stack.set_visible_child_name(match page as i32 {
-                    4 => "appearance",
                     PAGE_SETTINGS => "settings",
                     PAGE_CHAT => "chat",
                     PAGE_MEMORY => "memory",
@@ -2073,7 +1999,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         reviewer.set_selected(0);
         repository.set_text("");
     });
-    let shell = crate::mineral::workspace(&win, &shell, Rc::clone(&appearance), &shader_status);
     win.set_child(Some(&shell));
 
     let widgets = Widgets {
@@ -2120,7 +2045,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     };
     widgets.clear();
     let weak = win.downgrade();
-    let mut theme_key = None;
     let sent_auto: Cell<Option<bool>> = Cell::new(None);
     let mut starting = false;
     glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -2237,12 +2161,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         }
         widgets.service.set_sensitive(!starting && !controls.borrow().loading);
         widgets.submit.set_sensitive(!controls.borrow().loading);
-        let appearance = appearance.borrow();
-        let key = (appearance.material, appearance.opacity, appearance.contrast);
-        if theme_key != Some(key) {
-            theme::apply(&provider, &appearance);
-            theme_key = Some(key);
-        }
         glib::ControlFlow::Continue
     });
     if let Some(path) = preview {
@@ -2285,15 +2203,6 @@ fn choose_file(parent: &gtk::ApplicationWindow, title: &str, patterns: &[&str], 
             chosen(path.to_string_lossy().into_owned());
         }
     });
-}
-
-fn labelled(parent: &gtk::Box, text: &str, widget: &impl IsA<gtk::Widget>) {
-    let row = horizontal(10);
-    let caption = label(text, "muted");
-    caption.set_width_chars(22);
-    row.append(&caption);
-    row.append(widget);
-    parent.append(&row);
 }
 
 fn capture_view(window: &impl IsA<gtk::Native>, shell: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<()> {
@@ -2360,7 +2269,7 @@ impl Widgets {
 
     fn visible(&self, page: i32, view: &View) {
         let queue = is_task_page(page);
-        self.scroll.set_visible(page != 3 && page != 4 && page != PAGE_GITHUB);
+        self.scroll.set_visible(page != 3 && page != PAGE_GITHUB);
         self.local.set_visible(queue || page == 1);
         self.task_json.set_visible(page == PAGE_QUEUE);
         self.queue_brief.set_visible(page == 1 && view.selection.starts_with("file:"));
@@ -2399,13 +2308,7 @@ impl Widgets {
 
     fn update(&self, controller: &RefCell<Controls>, view: View, starting: bool) {
         let mut control = controller.borrow_mut();
-        if control.page != 4 {
-            self.visible(control.page, &view);
-        } else {
-            self.local.set_visible(false);
-            self.task_json.set_visible(false);
-            self.queue_brief.set_visible(false);
-        }
+        self.visible(control.page, &view);
         if control.view.rows != view.rows || control.view.selection != view.selection {
             let replace = control.view.rows != view.rows;
             control.render_selection = true;
@@ -2461,7 +2364,7 @@ impl Widgets {
             PAGE_CHAT => "Talk to a model. Each tab is one conversation it remembers.".into(),
             PAGE_USAGE => "Usage Meter readings for Claude and OpenAI.".into(),
             PAGE_MEMORY => "What models remember about each workspace between sessions.".into(),
-            _ => "Choose a material for the whole workspace. Changes are saved automatically.".into(),
+            _ => String::new(),
         };
         self.heading.set_text(&heading);
         if is_task_page(control.page)
