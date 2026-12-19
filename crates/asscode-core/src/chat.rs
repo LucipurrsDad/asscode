@@ -3,9 +3,11 @@
 //!
 //! Layout: `STORE/chats/<id>/chat.json`, `messages.jsonl`, `workdir/` (the CLI's working folder, where it files the
 //! session), `turns/<n>/` (prompt, stream, tool log, checkpoints) and `running` (the turn worker's pid while busy).
+pub mod attachment;
 use anyhow::{Context, Result, bail, ensure};
 use asscode_mcp::updates;
 use asscode_providers::{Job, Provider, Session, Stop, ToolAccess};
+use attachment::Attachment;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -186,14 +188,28 @@ pub fn delivery(store: &Path, id: &str) -> Option<&'static str> {
 
 /// Record the owner's message and prepare its turn; the caller then starts `turn_worker` for the returned number.
 pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
+    send_files(store, id, text, &[])
+}
+
+pub fn send_files(store: &Path, id: &str, text: &str, files: &[Attachment]) -> Result<u32> {
     let text = text.trim();
-    ensure!(!text.is_empty(), "type a message first");
+    ensure!(!text.is_empty() || !files.is_empty(), "type a message or attach a file first");
+    let mut displayed = text.to_string();
+    for f in files {
+        if !displayed.is_empty() {
+            displayed.push('\n');
+        }
+        displayed.push_str(&format!("📎 {}", f.name()));
+    }
+    let text = displayed.as_str();
     ensure!(text.len() <= 200 * 1024, "the message is too long");
     ensure!(running(store, id).is_none(), "the model is still answering the last message");
     let mut chat = load(store, id)?;
     let number = turns(store, id).last().map_or(1, |(number, _)| number + 1);
     let turn = dir(store, id)?.join("turns").join(number.to_string());
+    attachment::validate(files, chat.provider)?;
     fs::create_dir_all(&turn)?;
+    attachment::save_files(&turn, files)?;
     // Ollama has no session of its own: it gets the conversation so far with every message.
     let prompt = if chat.provider == Provider::Ollama {
         let mut history = String::new();
@@ -296,6 +312,10 @@ fn turn_prompt(store: &Path, chat: &Chat, number: u32, turn: &Path) -> Result<(S
         required = format!(
             "\n\nUndelivered owner corrections from before this message (the newer request takes precedence):\n{notes}"
         );
+    }
+    let files = turn.join("attachments.txt");
+    if files.try_exists()? {
+        required.push_str(&fs::read_to_string(files)?);
     }
     if chat.provider == Provider::Ollama {
         write_atomic(&turn.join(updates::LOCAL_INPUT), required.as_bytes())?;

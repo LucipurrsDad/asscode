@@ -9,14 +9,16 @@ asscode/
 ├── {README,SECURITY,DECISIONS,PROGRESS,SESSION,FILETREE}.md
 ├── LICENSE                    # GPL v3 text; workspace selects GPL-3.0-or-later
 ├── crates/
-│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), shared context settings (context_ui.rs), the GitHub page and sign-in (github_ui.rs), messages models show or speak (announce.rs), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs; assets/ (logo SVG + built-in 128 px PNG for the title-bar button)
+│   ├── asscode-app/           # GTK desktop: Chat (chat_ui.rs), Memory (memory_ui.rs), Folders (folders_ui.rs + folders.rs, the managed policy), shared context settings (context_ui.rs), the GitHub page and sign-in (github_ui.rs), messages models show or speak (announce.rs), notifications (notify.rs), questions (questions_ui.rs), supervisor autostart, jobs, dialogs; assets/ (logo SVG + built-in 128 px PNG for the toolbar button)
 │   │   ├── src/ui.rs           # Main window, running build in the title bar, navigation and settings
 │   │   ├── src/backend/automatic.rs # The high, normal and low priority folders, and Automatic self assign
+│   │   ├── src/chat_ui/attachments.rs # GTK picker, drops, preview and removal for each chat
 │   │   ├── src/layout.rs       # Sidebar visibility and missing icon fallbacks
 │   │   └── src/ui_test.rs      # GTK interaction and window checks
 │   ├── asscode-cli/           # JSON CLI for policy, sandbox, approval, queue and sessions; progress.rs (qualify rows)
 │   ├── asscode-context/       # Shared context from other apps: built-in rules (lib.rs), deny list (guard.rs), finding and reading files (read.rs), history search (history.rs)
 │   ├── asscode-core/          # Lifecycle, scheduling, worker supervision, chats (chat.rs), evidence pages (evidence.rs)
+│   │   ├── src/chat/attachment.rs # Validate and snapshot owner-selected text and images
 │   │   ├── src/resume.rs      # Build retry context from earlier attempts, plan, decisions and corrections
 │   │   ├── src/supervisor.rs  # Worker lifecycle, activity sampling, idle pause and hard deadlines
 │   │   ├── src/queue.rs       # Durable states, receipts, owner feedback, resume and revision requeue
@@ -42,12 +44,15 @@ asscode/
 │   ├── github-review-push.md  # Proposed one-time owner approval for a reviewed GitHub push
 │   ├── enginewire-review.html # Live test blockers, token handling evidence and provider checklist
 │   ├── gate5-review.html      # Self-contained Gate 5 development evidence and remaining host checks
+│   ├── screenshots/attachments.png # Chat file selection and picture thumbnail
+│   ├── screenshots/decision.png # Opaque decision panel
 │   └── screenshots/native-gtk.png # GTK desktop preview
 ├── packaging/                 # aur/ (PKGBUILD, meter setup), launcher .desktop, asscode-usage-meter.service, tarball install.sh
 │   ├── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
 │   ├── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
 │   ├── release-notes/v1.0.10-1.md # Claude usage reporting and job restrictions
-│   └── release-notes/v1.0.11-1.md # Structured Claude Code plan readings
+│   ├── release-notes/v1.0.11-1.md # Structured Claude Code plan readings
+│   └── release-notes/v1.0.12-1.md # Chat attachments and native window decorations
 ├── usage-meter/               # Plasma widget and plan, system and GPU helper
 │   ├── tests/test_read_limits.py # Status-line fallback checks
 │   └── tests/test_claude_usage.py # Structured /usage and billing checks

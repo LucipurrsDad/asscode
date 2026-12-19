@@ -106,7 +106,7 @@ fn desktop_commits_real_operator_actions() {
     );
     let notice = widget::<gtk::Label>(&root, "notice");
     let detail = widget::<gtk::TextView>(&root, "record-detail");
-    // While a chat answer (or a job) runs, a moving bar shows in the title bar; it goes away when the work ends.
+    // While a chat answer (or a job) runs, a moving bar shows in the toolbar; it goes away when the work ends.
     {
         let working = widget::<gtk::ProgressBar>(&root, "working");
         assert!(!working.is_visible(), "no bar while nothing runs");
@@ -1283,4 +1283,81 @@ fn the_last_supervisor_message_is_online() {
         thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(last, "Supervisor online.", "the window was left saying {last:?}");
+}
+
+#[test]
+#[ignore = "requires a GTK display, run this fixture separately"]
+fn attachment_and_decision_preview() {
+    gtk::init().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp/opencode").unwrap();
+    let store = tmp.path().join("store");
+    unsafe {
+        std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1");
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    }
+    let app = gtk::Application::new(Some("org.asscode.Desktop.Test"), gtk::gio::ApplicationFlags::NON_UNIQUE);
+    app.register(gtk::gio::Cancellable::NONE).unwrap();
+    open(&app, store.clone(), None).unwrap();
+    let win = app.active_window().unwrap();
+    assert!(win.titlebar().is_none());
+    let root = win.clone().upcast::<gtk::Widget>();
+    widget::<gtk::Button>(&root, "new-chat").emit_clicked();
+    let attach = widget::<gtk::Button>(&root, "chat-attach");
+    wait_for(|| attach.is_mapped());
+    let inner = attach.parent().unwrap().parent().unwrap();
+    let drop = inner
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .flatten()
+        .find_map(|c| c.downcast::<gtk::DropTarget>().ok())
+        .unwrap();
+    let note = tmp.path().join("notes.txt");
+    fs::write(&note, "Compare the colors.").unwrap();
+    let logo = tmp.path().join("logo.png");
+    fs::write(&logo, include_bytes!("../assets/asscode-128.png")).unwrap();
+    let files = gtk::gdk::FileList::from_array(&[gio::File::for_path(note), gio::File::for_path(logo)]);
+    let value = glib::BoxedValue(files.to_value());
+    assert!(drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
+    let row = attach.parent().unwrap().last_child().unwrap().first_child().unwrap();
+    wait_for(|| row.is_mapped() && row.width() > 0 && row.observe_children().n_items() == 2);
+    if let Some(path) = std::env::var_os("ASSCODE_ATTACHMENT_PROOF") {
+        let child = win.child().unwrap();
+        wait_for(|| capture_view(&win, &child, std::path::Path::new(&path)).is_ok());
+    }
+    for expected in [1, 0] {
+        widget::<gtk::Button>(&root, "chat-remove-attachment").emit_clicked();
+        assert_eq!(row.observe_children().n_items(), expected);
+    }
+    let choices = [
+        ("Keep original (Recommended)", "Save the edited picture as a separate file."),
+        ("Replace original", "Update the file in place."),
+    ]
+    .into_iter()
+    .map(|(label, description)| asscode_store::questions::Choice {
+        label: label.into(),
+        description: description.into(),
+    })
+    .collect();
+    let id =
+        asscode_store::questions::ask(&store, "Where should I save the edited picture?", choices, false, tmp.path())
+            .unwrap();
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.widget_name() == "question-window" && w.is_mapped())
+    };
+    wait_for(|| dialog().is_some());
+    let dialog = dialog().unwrap();
+    assert!(dialog.titlebar().is_none());
+    let body = dialog.child().unwrap();
+    widget::<gtk::CheckButton>(&body, "question-option").set_active(true);
+    let start = Instant::now();
+    wait_for(|| start.elapsed() > Duration::from_millis(180));
+    if let Some(path) = std::env::var_os("ASSCODE_DESKTOP_PROOF_QUESTION2") {
+        wait_for(|| body.width() > 0 && capture_view(&dialog, &body, std::path::Path::new(&path)).is_ok());
+    }
+    widget::<gtk::Button>(&body, "question-answer").emit_clicked();
+    assert_eq!(asscode_store::questions::take_answer(&store, &id).unwrap().chosen, ["Keep original (Recommended)"]);
+    win.close();
 }

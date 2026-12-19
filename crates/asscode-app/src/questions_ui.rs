@@ -46,7 +46,6 @@ fn show(
         .modal(false)
         .default_width(560)
         .build();
-    window.add_css_class("asscode");
     window.set_widget_name("question-window");
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     for side in [
@@ -57,9 +56,22 @@ fn show(
     ] {
         side(body.upcast_ref(), 16);
     }
-    window.set_child(Some(&body));
-    body.append(&label(&format!("{} asks:", origin_name(store, &question.origin)), "muted"));
-    let asked = label(&question.question, "detail-title");
+    // Paint a solid base even when the desktop theme makes transient windows translucent.
+    let panel = gtk::Overlay::new();
+    let background = gtk::DrawingArea::new();
+    background.set_draw_func(|area, cr, _, _| {
+        let fg = area.color();
+        let light_text = fg.red() * 0.21 + fg.green() * 0.72 + fg.blue() * 0.07 > 0.55;
+        let shade = if light_text { 0.14 } else { 0.98 };
+        cr.set_source_rgb(shade, shade, shade);
+        let _ = cr.paint();
+    });
+    panel.set_child(Some(&background));
+    panel.add_overlay(&body);
+    panel.set_measure_overlay(&body, true);
+    window.set_child(Some(&panel));
+    body.append(&label(&format!("{} asks:", origin_name(store, &question.origin)), ""));
+    let asked = label(&question.question, "heading");
     asked.set_selectable(true);
     body.append(&asked);
     let mut buttons: Vec<(gtk::CheckButton, String)> = Vec::new();
@@ -73,7 +85,7 @@ fn show(
         }
         body.append(&button);
         if !option.description.is_empty() {
-            let detail = label(&option.description, "muted");
+            let detail = label(&option.description, "");
             detail.set_margin_start(28);
             body.append(&detail);
         }
@@ -84,8 +96,9 @@ fn show(
         .build();
     own.set_widget_name("question-text");
     body.append(&own);
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&own));
     let note =
-        label(if question.multiple { "You can pick several." } else { "Pick one, or type your own answer." }, "muted");
+        label(if question.multiple { "You can pick several." } else { "Pick one, or type your own answer." }, "");
     body.append(&note);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::End);

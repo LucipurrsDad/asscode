@@ -1,8 +1,10 @@
 //! The Chat page: open chats as tabs, an "Open chat…" list of every chat, a conversation view that streams the
 //! model's answer, and a message box. Each message runs as its own turn process (`--chat-turn`), so the window stays
 //! responsive and Stop can end exactly that turn.
+mod attachments;
 use asscode_core::chat;
 use asscode_providers::{Provider, Status};
+use chat::attachment::Attachment;
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::RefCell,
@@ -15,7 +17,7 @@ use std::{
 };
 
 /// An open tab: a chat on disk, or a new chat whose provider is still being chosen.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Tab {
     Draft,
     Chat(String),
@@ -24,6 +26,8 @@ enum Tab {
 #[derive(Default)]
 struct State {
     tabs: Vec<Tab>,
+    files: HashMap<Tab, Vec<Attachment>>,
+    sent_files: HashMap<String, (String, Vec<Attachment>)>,
     active: Option<Tab>,
     /// Turn workers started by this window, by chat id.
     workers: HashMap<String, Child>,
@@ -37,6 +41,12 @@ struct State {
     tool_rows: HashMap<String, (gtk::Expander, gtk::Label)>,
     /// Count the chat's videos again (after a turn ended or another chat was opened).
     recount_videos: bool,
+}
+
+impl State {
+    fn files(&self) -> &[Attachment] {
+        self.active.as_ref().and_then(|tab| self.files.get(tab)).map(Vec::as_slice).unwrap_or_default()
+    }
 }
 
 /// One piece of the conversation view.
@@ -483,7 +493,7 @@ pub fn build(
     let input_scroll =
         gtk::ScrolledWindow::builder().child(&input).min_content_height(70).max_content_height(180).build();
     input_scroll.set_propagate_natural_height(true);
-    inner.append(&input_scroll);
+    let tray = attachments::Tray::new(&state, &notice, &parent, &inner, &input_scroll);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let send = gtk::Button::with_label("Send");
     send.set_widget_name("chat-send");
@@ -586,6 +596,7 @@ pub fn build(
     // Tabs and the "Open chat" list from the state and the chats on disk.
     let rebuild: Rebuild = Rc::default();
     let rebuild_tabs: Rc<dyn Fn()> = {
+        let tray = tray.clone();
         let state = Rc::clone(&state);
         let store = store.clone();
         let tab_strip = tab_strip.clone();
@@ -596,6 +607,7 @@ pub fn build(
         let about = about.clone();
         let show_models = show_models.clone();
         Rc::new(move || {
+            tray.render();
             while let Some(child) = tab_strip.first_child() {
                 tab_strip.remove(&child);
             }
@@ -646,6 +658,7 @@ pub fn build(
                         let mut state = closing_state.borrow_mut();
                         let index = state.tabs.iter().position(|tab| *tab == gone);
                         state.tabs.retain(|tab| *tab != gone);
+                        state.files.remove(&gone);
                         if state.active.as_ref() == Some(&gone) {
                             let next = index
                                 .and_then(|index| state.tabs.get(index.saturating_sub(1)).cloned())
@@ -788,7 +801,7 @@ pub fn build(
         Rc::new(move |fresh: Option<Status>| {
             let buffer = input.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && state.borrow().files().is_empty() {
                 return;
             }
             let active = state.borrow().active.clone();
@@ -812,6 +825,10 @@ pub fn build(
                         notice.set_text("Unknown provider.");
                         return;
                     };
+                    if let Err(error) = chat::attachment::validate(state.borrow().files(), provider) {
+                        notice.set_text(&error.to_string());
+                        return;
+                    }
                     match chat::create(&store, provider, model, tools) {
                         Ok(made) => {
                             let mut state = state.borrow_mut();
@@ -820,6 +837,9 @@ pub fn build(
                                 *slot = tab.clone();
                             } else {
                                 state.tabs.push(tab.clone());
+                            }
+                            if let Some(files) = state.files.remove(&Tab::Draft) {
+                                state.files.insert(tab.clone(), files);
                             }
                             state.active = Some(tab);
                             made.id
@@ -831,7 +851,8 @@ pub fn build(
                     }
                 }
             };
-            let turn = match chat::send(&store, &id, &text) {
+            let prepared = chat::send_files(&store, &id, &text, state.borrow().files());
+            let turn = match prepared {
                 Ok(turn) => turn,
                 Err(error) => {
                     notice.set_text(&format!("{error:#}"));
@@ -857,7 +878,14 @@ pub fn build(
             });
             match worker {
                 Ok(child) => {
-                    state.borrow_mut().workers.insert(id.clone(), child);
+                    let mut s = state.borrow_mut();
+                    if let Some(files) = s.files.remove(&Tab::Chat(id.clone()))
+                        && !files.is_empty()
+                    {
+                        s.sent_files.insert(id.clone(), (text.clone(), files));
+                    }
+                    s.workers.insert(id.clone(), child);
+                    drop(s);
                     buffer.set_text("");
                     notice.set_text("Sent.");
                 }
@@ -877,13 +905,22 @@ pub fn build(
         let (provider_pick, input, notice) = (provider_pick.clone(), input.clone(), notice.clone());
         Rc::new(move || {
             let buffer = input.buffer();
-            if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().is_empty() {
+            if !tray.ready() {
+                return;
+            }
+            if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().is_empty()
+                && state.borrow().files().is_empty()
+            {
                 return;
             }
             let active = state.borrow().active.clone();
             if let Some(Tab::Chat(id)) = &active
                 && chat::running(&store, id).is_some()
             {
+                if !state.borrow().files().is_empty() {
+                    notice.set_text("Send attachments after the current answer finishes.");
+                    return;
+                }
                 let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
                 match chat::steer(&store, id, &text) {
                     Ok(()) => {
@@ -1047,12 +1084,21 @@ pub fn build(
             });
             // A message that was not sent goes back into the box, ready to be sent again.
             let active = state.borrow().active.clone();
-            for id in ended.iter().filter(|id| active.as_ref() == Some(&Tab::Chat((*id).clone()))) {
-                let buffer = input.buffer();
-                if buffer.char_count() == 0
-                    && let Some(text) = not_sent(&chat::messages(&store, id))
-                {
-                    buffer.set_text(&text);
+            for id in &ended {
+                let sent = state.borrow_mut().sent_files.remove(id);
+                let tab = Tab::Chat(id.clone());
+                if let Some(text) = not_sent(&chat::messages(&store, id)) {
+                    let original = if let Some((original, files)) = sent {
+                        if state.borrow().tabs.contains(&tab) && !state.borrow().files.contains_key(&tab) {
+                            state.borrow_mut().files.insert(tab.clone(), files);
+                        }
+                        original
+                    } else {
+                        text
+                    };
+                    if active.as_ref() == Some(&tab) && input.buffer().char_count() == 0 {
+                        input.buffer().set_text(&original);
+                    }
                 }
             }
             if finished {

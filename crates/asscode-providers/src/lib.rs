@@ -657,6 +657,20 @@ fn run_with(job: &Job, dir: &Path, mut chat: Option<(&Path, &mut Session)>) -> s
         (None, _) => None,
     };
     let mut stream = Stream::create(&dir.join("stream.txt"))?;
+    if chat.is_some() && dir.join("image-count").try_exists()? {
+        let count: usize = fs::read_to_string(dir.join("image-count"))?.parse()?;
+        if !(1..=4).contains(&count) || job.provider == Provider::Ollama {
+            return Err(Stop::Blocked("Unsupported image attachments".into()));
+        }
+        for index in 1..=count {
+            let path = dir.join(format!("image-{index}.png"));
+            let info = path.symlink_metadata()?;
+            if !info.is_file() || info.len() > 5 * 1024 * 1024 {
+                return Err(Stop::Blocked("Invalid image attachment".into()));
+            }
+            stream.images.push(path.canonicalize()?);
+        }
+    }
     if chat.is_none() && job.provider == Provider::Claude {
         stream.watch_progress(dir)?;
     }
@@ -1065,6 +1079,7 @@ fn instructions_with(global: Option<PathBuf>, tools: Option<&ToolAccess>, source
 }
 
 pub struct Stream {
+    images: Vec<PathBuf>,
     file: File,
     written: usize,
     progress: Option<(File, Option<std::time::Instant>)>,
@@ -1073,7 +1088,7 @@ pub struct Stream {
 impl Stream {
     pub fn create(path: &Path) -> Result<Self> {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        Ok(Self { file, written: 0, progress: None })
+        Ok(Self { file, written: 0, progress: None, images: Vec::new() })
     }
 
     fn watch_progress(&mut self, dir: &Path) -> Result<()> {
@@ -1186,6 +1201,20 @@ pub fn claude_args(rules: &str, model: Option<&str>, mcp_config: Option<&Path>, 
     args
 }
 
+fn claude_input(args: &mut Vec<String>, prompt: &str, images: &[PathBuf]) -> Result<String> {
+    use base64::Engine;
+    if images.is_empty() {
+        return Ok(prompt.to_owned());
+    }
+    args.extend(["--input-format".into(), "stream-json".into()]);
+    let mut content = vec![json!({"type":"text","text":prompt})];
+    for path in images {
+        let data = base64::engine::general_purpose::STANDARD.encode(fs::read(path)?);
+        content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
+    }
+    Ok(format!("{}\n", json!({"type":"user","message":{"role":"user","content":content}})))
+}
+
 /// Claude through the user's claude CLI: no built-in tools, no MCP servers but AssCode's, no user/project settings,
 /// no saved session. The stream's rate-limit events say whether a request draws on overage; the job stops if one does.
 pub fn claude(
@@ -1231,8 +1260,9 @@ pub fn claude(
         args.push(if *started { "--resume".into() } else { "--session-id".into() });
         args.push(id.clone());
     }
+    let input = claude_input(&mut args, prompt, &stream.images)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut child = process::spawn_streaming(&exe, &args, workdir, prompt)?;
+    let mut child = process::spawn_streaming(&exe, &args, workdir, &input)?;
     let reader = BufReader::new(child.stdout.take().context("no claude output")?);
     let mut observed = Observed::default();
     let mut result = None;
@@ -1479,6 +1509,10 @@ pub fn codex(
         if let (true, Some(id)) = (session.started, session.id.as_deref()) {
             args.extend(["resume", id]);
         }
+    }
+    // Both exec and exec resume accept repeated --image flags before the stdin marker.
+    for path in &stream.images {
+        args.extend(["--image", path.to_str().context("invalid attachment path")?]);
     }
     args.push("-");
     // The owner's header values, read from their files now, live only in this codex process's environment.
@@ -2088,4 +2122,22 @@ mod launch_tests {
         assert!(headers_json("s", &[("Bad Header".into(), dir.path().join("x"))]).is_err());
         assert_eq!(headers_json("s", &[]).unwrap(), "{}");
     }
+}
+
+#[test]
+fn claude_attachments_are_content_blocks_not_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.png");
+    fs::write(&path, [0, 1, 2])?;
+    let mut args = Vec::new();
+    assert_eq!(claude_input(&mut args, "plain", &[])?, "plain");
+    assert!(args.is_empty());
+    let input = claude_input(&mut args, "two\nlines", &[path])?;
+    assert_eq!(input.lines().count(), 1);
+    assert_eq!(args, ["--input-format", "stream-json"]);
+    let event: Value = serde_json::from_str(&input)?;
+    let parts = &event["message"]["content"];
+    assert_eq!(parts[0]["text"], "two\nlines");
+    assert_eq!(parts[1]["source"], json!({"type":"base64","media_type":"image/png","data":"AAEC"}));
+    Ok(())
 }

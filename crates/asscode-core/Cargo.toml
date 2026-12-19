@@ -21,6 +21,7 @@ signal-hook.workspace = true
 sha2.workspace = true
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 base64 = "0.23.1"
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -340,3 +340,35 @@ fn evidence_pages_show_the_work_and_never_run_model_text() {
     assert_eq!(fs::read(&videos[0]).unwrap().len(), 2048);
     assert!(videos[0].to_string_lossy().ends_with("-run.mp4"), "the player is chosen by the file name: {videos:?}");
 }
+
+#[test]
+#[ignore = "uses one included plan turn per provider, plus readiness checks if required"]
+fn chat_attachment_vision() {
+    use chat::attachment::Attachment;
+    let temp = store();
+    let store = temp.path();
+    let note = store.join("note.txt");
+    fs::write(&note, "PLUM72").unwrap();
+    let picture = store.join("picture.png");
+    let mut image = image::RgbImage::from_pixel(300, 180, image::Rgb([255u8, 255, 255]));
+    for (x, y, p) in image.enumerate_pixels_mut() {
+        if (x as i32 - 150).pow(2) + (y as i32 - 90).pow(2) < 65 * 65 {
+            *p = image::Rgb([0, 0, 255]);
+        }
+    }
+    image.save(&picture).unwrap();
+    let files = [Attachment::read(&note).unwrap(), Attachment::read(&picture).unwrap()];
+    let mut passed = 0;
+    for provider in [Provider::Claude, Provider::OpenAi] {
+        let made = chat::create(store, provider, None, None).unwrap();
+        let turn=chat::send_files(store,&made.id,"Only reply with the code from the text file, then the color and shape in the center of the image, in English. No tools.",&files).unwrap();
+        let code = chat::turn_worker(store, &made.id, turn);
+        let answer = last(store, &made.id).text.to_ascii_lowercase();
+        let checks = ["plum72", "blue", "circle"].map(|s| answer.contains(s));
+        println!("{provider:?} worker={code} text/color/shape={checks:?}");
+        if code == 0 && checks == [true; 3] {
+            passed += 1;
+        }
+    }
+    assert_eq!(passed, 2);
+}

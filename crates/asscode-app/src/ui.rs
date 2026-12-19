@@ -331,11 +331,8 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
         .default_height(738)
         .icon_name(APP_ID)
         .build();
-    let titlebar = gtk::HeaderBar::new();
-    titlebar.set_title_widget(Some(&label(crate::APP_TITLE, "detail-title")));
     let refresh = gtk::Button::with_label("Refresh");
     refresh.set_widget_name("refresh");
-    titlebar.pack_end(&refresh);
     // The AssCode logo, as a framed button: folds the side panel away for more room and brings it back.
     let side_toggle = gtk::Button::new();
     side_toggle.set_widget_name("toggle-side-panel");
@@ -348,15 +345,13 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     ));
     toggle_logo.set_pixel_size(22);
     side_toggle.set_child(Some(&toggle_logo));
-    titlebar.pack_start(&side_toggle);
-    // While a job or a chat answer is running, a moving bar in the title bar's free space (hidden when idle).
+    // While a job or a chat answer is running, a moving bar in the page toolbar (hidden when idle).
     let working = gtk::ProgressBar::new();
     working.set_widget_name("working");
     working.set_pulse_step(0.08);
     working.set_valign(gtk::Align::Center);
     working.set_width_request(150);
     working.set_visible(false);
-    titlebar.pack_start(&working);
     {
         let bar = working.downgrade();
         glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -367,7 +362,6 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
             glib::ControlFlow::Continue
         });
     }
-    win.set_titlebar(Some(&titlebar));
     let display = gtk::prelude::WidgetExt::display(&win);
     crate::layout::install_fallback_icons(&display);
 
@@ -475,9 +469,12 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     margins(&content, 16);
     shell.append(&content);
     let heading_line = horizontal(8);
+    heading_line.append(&side_toggle);
     let heading = label("Work queue", "heading");
     heading.set_hexpand(true);
     heading_line.append(&heading);
+    heading_line.append(&working);
+    heading_line.append(&refresh);
     let local = gtk::Button::with_label("New job");
     local.set_widget_name("new-job");
     local.add_css_class("suggested-action");
