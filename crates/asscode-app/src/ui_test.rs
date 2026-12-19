@@ -1303,24 +1303,8 @@ fn attachment_and_decision_preview() {
     assert_eq!(win.has_css_class("asscode-workspace"), gtk::check_version(4, 24, 0).is_none());
     let root = win.clone().upcast::<gtk::Widget>();
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
-    let attach = widget::<gtk::Button>(&root, "chat-attach");
-    wait_for(|| attach.is_mapped());
-    let inner = attach.parent().unwrap().parent().unwrap();
-    let drop = inner
-        .observe_controllers()
-        .iter::<glib::Object>()
-        .flatten()
-        .find_map(|c| c.downcast::<gtk::DropTarget>().ok())
-        .unwrap();
-    let note = tmp.path().join("notes.txt");
-    fs::write(&note, "Compare the colors.").unwrap();
-    let logo = tmp.path().join("logo.png");
-    fs::write(&logo, include_bytes!("../assets/asscode-128.png")).unwrap();
-    let files = gtk::gdk::FileList::from_array(&[gio::File::for_path(note), gio::File::for_path(logo)]);
-    let value = glib::BoxedValue(files.to_value());
-    assert!(drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
-    let row = attach.parent().unwrap().last_child().unwrap().first_child().unwrap();
-    wait_for(|| row.is_mapped() && row.width() > 0 && row.observe_children().n_items() == 2);
+    drop_draft_files(&root, tmp.path());
+    let row = draft_row(&root);
     if let Some(path) = std::env::var_os("ASSCODE_ATTACHMENT_PROOF") {
         let child = win.child().unwrap();
         wait_for(|| capture_view(&win, &child, std::path::Path::new(&path)).is_ok());
@@ -1361,5 +1345,103 @@ fn attachment_and_decision_preview() {
     }
     widget::<gtk::Button>(&body, "question-answer").emit_clicked();
     assert_eq!(asscode_store::questions::take_answer(&store, &id).unwrap().chosen, ["Keep original (Recommended)"]);
+    win.close();
+}
+
+fn draft_row(root: &gtk::Widget) -> gtk::Widget {
+    widget::<gtk::Button>(root, "chat-attach").parent().unwrap().last_child().unwrap().first_child().unwrap()
+}
+fn drop_draft_files(root: &gtk::Widget, dir: &std::path::Path) {
+    let attach = widget::<gtk::Button>(root, "chat-attach");
+    wait_for(|| attach.is_mapped());
+    let inner = attach.parent().unwrap().parent().unwrap();
+    let drop = inner
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .flatten()
+        .find_map(|c| c.downcast::<gtk::DropTarget>().ok())
+        .unwrap();
+    let note = dir.join("notes.txt");
+    fs::write(&note, "Compare the colors.").unwrap();
+    let logo = dir.join("logo.png");
+    fs::write(&logo, include_bytes!("../assets/asscode-128.png")).unwrap();
+    let files = gtk::gdk::FileList::from_array(&[gio::File::for_path(note), gio::File::for_path(logo)]);
+    let value = glib::BoxedValue(files.to_value());
+    assert!(drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
+    let row = attach.parent().unwrap().last_child().unwrap().first_child().unwrap();
+    wait_for(|| row.is_mapped() && row.width() > 0 && row.observe_children().n_items() == 2);
+}
+
+#[test]
+#[ignore = "requires a GTK display, run this fixture separately"]
+fn draft_restart() {
+    gtk::init().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp/opencode").unwrap();
+    let store = tmp.path().join("store");
+    unsafe {
+        std::env::set_var("ASSCODE_DESKTOP_NO_AUTOSTART", "1");
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    }
+    let app = gtk::Application::new(Some("org.asscode.Desktop.Test"), gtk::gio::ApplicationFlags::NON_UNIQUE);
+    app.register(gtk::gio::Cancellable::NONE).unwrap();
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let chat = asscode_core::chat::create(&store, asscode_providers::Provider::Claude, None, None).unwrap();
+    asscode_core::chat::save_tabs(&store, std::slice::from_ref(&chat.id)).unwrap();
+    let reopen = || {
+        open(&app, store.clone(), None).unwrap();
+        let win = app.active_window().unwrap();
+        let root = win.clone().upcast::<gtk::Widget>();
+        let input = widget::<gtk::TextView>(&root, "chat-input").buffer();
+        (win, root, input)
+    };
+    let (win, root, input) = reopen();
+    input.set_text("existing conversation");
+    widget::<gtk::Button>(&root, "new-chat").emit_clicked();
+    assert_eq!(input.char_count(), 0);
+    input.set_text("new draft 🌎\nsecond line");
+    drop_draft_files(&root, tmp.path());
+    win.close();
+    fs::remove_file(tmp.path().join("notes.txt")).unwrap();
+    fs::remove_file(tmp.path().join("logo.png")).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "draft_process_reader", "--nocapture"])
+        .env("ASSCODE_TEST_DRAFT_STORE", &store)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (win, root, input) = reopen();
+    assert_eq!(input.text(&input.start_iter(), &input.end_iter(), false), "new draft 🌎\nsecond line");
+    assert_eq!(draft_row(&root).observe_children().n_items(), 2);
+    for _ in 0..2 {
+        widget::<gtk::Button>(&root, "chat-remove-attachment").emit_clicked();
+    }
+    input.set_text("");
+    widget::<gtk::ToggleButton>(&root, "chat-tab").emit_by_name::<()>("clicked", &[]);
+    assert_eq!(input.text(&input.start_iter(), &input.end_iter(), false), "existing conversation");
+    assert_eq!(draft_row(&root).observe_children().n_items(), 0);
+    assert!(!store.join("chats/new-draft.json").exists());
+    drop_draft_files(&root, tmp.path());
+    win.close();
+    let (win, root, input) = reopen();
+    assert_eq!(input.text(&input.start_iter(), &input.end_iter(), false), "existing conversation");
+    assert_eq!(draft_row(&root).observe_children().n_items(), 2);
+    assert!(asscode_core::chat::messages(&store, &chat.id).is_empty());
+    win.close();
+}
+
+#[test]
+#[ignore = "child of draft_restart"]
+fn draft_process_reader() {
+    let Some(store) = std::env::var_os("ASSCODE_TEST_DRAFT_STORE") else { return };
+    gtk::init().unwrap();
+    let app = gtk::Application::new(Some("org.asscode.Desktop.Test"), gtk::gio::ApplicationFlags::NON_UNIQUE);
+    app.register(gtk::gio::Cancellable::NONE).unwrap();
+    open(&app, store.into(), None).unwrap();
+    let win = app.active_window().unwrap();
+    let root = win.clone().upcast::<gtk::Widget>();
+    let input = widget::<gtk::TextView>(&root, "chat-input").buffer();
+    assert_eq!(input.text(&input.start_iter(), &input.end_iter(), false), "new draft 🌎\nsecond line");
+    assert_eq!(draft_row(&root).observe_children().n_items(), 2);
     win.close();
 }

@@ -110,6 +110,7 @@ impl Tray {
             match result {
                 Ok(Ok(files)) => {
                     tray.state.borrow_mut().files.entry(tab).or_default().extend(files);
+                    tray.state.borrow_mut().files_changed = true;
                     tray.render();
                     tray.notice
                         .set_text("Attached copies go to the selected model on Send. Check for sensitive content.");
@@ -156,6 +157,7 @@ impl Tray {
                     && i < files.len()
                 {
                     files.remove(i);
+                    s.files_changed = true;
                 }
                 drop(s);
                 Tray { row, state: state.clone(), notice: notice.clone(), loading: loading.clone() }.render();

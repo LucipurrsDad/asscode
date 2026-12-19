@@ -150,6 +150,13 @@ a tab without deleting the chat. Answers stream in; **Stop** ends the running
 answer. **Show file changes** and **Undo file changes** cover the changes
 AssCode tracked. Ctrl+Enter sends.
 
+**Drafts.** Switching chats or closing the window saves unsent text and attachment
+copies in your private local store. Each chat has its own draft, including one for
+**New chat**. Reopening does not send anything. Choose the provider and check tool
+access before sending a new chat. Clear the text and remove the attachments to
+discard a draft. Closing a tab keeps it. Draft files are local and unencrypted.
+A forced quit can lose changes since the last switch.
+
 **Attachments.** Choose **Attach…** or drop local files into the chat. Check the
 names and thumbnails, then click a file to remove it or **Send** to share copies
 with the selected provider. No folder access is required. You can send files

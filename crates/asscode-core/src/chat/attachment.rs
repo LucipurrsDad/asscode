@@ -41,6 +41,16 @@ impl Attachment {
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         ensure!(!bytes.is_empty() && bytes.len() as u64 <= MAX_BYTES, "Empty or oversized attachment");
+        Self::decode(name, bytes)
+    }
+
+    fn decode(name: String, bytes: Vec<u8>) -> Result<Self> {
+        ensure!(
+            !name.is_empty() && !name.contains(['/', '\0']) && !name.contains(char::is_control),
+            "Invalid filename"
+        );
+        ensure!(!asscode_policy::secrets::looks_secret(Path::new(&name)), "Secret-looking filename");
+        ensure!(!bytes.is_empty() && bytes.len() as u64 <= MAX_BYTES, "Empty or oversized attachment");
         let data = if let Ok(format) = image::guess_format(&bytes) {
             let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
             let mut limits = image::Limits::default();
@@ -114,6 +124,93 @@ pub(super) fn save_files(turn: &Path, files: &[Attachment]) -> Result<()> {
     if images > 0 {
         write_atomic(&turn.join("image-count"), images.to_string().as_bytes())?;
     }
+    Ok(())
+}
+
+// Only owner-selected bytes and display names survive a restart. Never reopen a stored path.
+#[derive(Serialize, Deserialize)]
+struct Draft {
+    text: String,
+    files: Vec<(String, String)>,
+}
+
+fn draft_path(store: &Path, id: Option<&str>) -> Result<PathBuf> {
+    Ok(match id {
+        Some(id) => dir(store, id)?.join("draft.json"),
+        None => root(store).join("new-draft.json"),
+    })
+}
+
+pub fn save_draft(store: &Path, id: Option<&str>, text: &str, files: &[Attachment]) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let path = draft_path(store, id)?;
+    if text.is_empty() && files.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        };
+    }
+    ensure!(files.len() <= MAX_FILES, "Too many files");
+    fs::create_dir_all(root(store))?;
+    let files = files
+        .iter()
+        .map(|f| {
+            let bytes = match &f.data {
+                Data::Text(t) => t.as_bytes(),
+                Data::Png(p) => p.as_slice(),
+            };
+            (f.name.clone(), STANDARD.encode(bytes))
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&Draft { text: text.into(), files })?;
+    ensure!(bytes.len() <= 32 * 1024 * 1024, "Draft exceeds 32 MiB");
+    write_atomic(&path, &bytes)
+}
+
+pub fn load_draft(store: &Path, id: Option<&str>) -> Result<(String, Vec<Attachment>)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(draft_path(store, id)?)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 32 * 1024 * 1024, "Invalid draft");
+    let mut bytes = Vec::new();
+    file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 32 * 1024 * 1024, "Draft too large");
+    let draft: Draft = serde_json::from_slice(&bytes)?;
+    ensure!(draft.files.len() <= MAX_FILES && !draft.text.contains('\0'), "Invalid draft");
+    let files = draft
+        .files
+        .into_iter()
+        .map(|(name, bytes)| Attachment::decode(name, STANDARD.decode(bytes)?))
+        .collect::<Result<_>>()?;
+    Ok((draft.text, files))
+}
+
+#[test]
+fn private_draft_roundtrip() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path();
+    let path = store.join("note.txt");
+    fs::write(&path, "original")?;
+    save_draft(store, None, "hello 🌍\n", &[Attachment::read(&path)?])?;
+    fs::write(&path, "changed")?;
+    let (text, files) = load_draft(store, None)?;
+    assert_eq!(text, "hello 🌍\n");
+    assert!(matches!(&files[0].data,Data::Text(t) if t == "original"));
+    let draft = draft_path(store, None)?;
+    assert_eq!(draft.metadata()?.permissions().mode() & 0o777, 0o600);
+    assert!(load_draft(store, Some("../bad")).is_err());
+    fs::write(&draft, br#"{"text":"x","files":[["../bad","YQ=="]]}"#)?;
+    assert!(load_draft(store, None).is_err());
+    save_draft(store, None, "", &[])?;
+    assert!(!draft.exists());
     Ok(())
 }
 

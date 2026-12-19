@@ -29,6 +29,8 @@ struct State {
     files: HashMap<Tab, Vec<Attachment>>,
     sent_files: HashMap<String, (String, Vec<Attachment>)>,
     active: Option<Tab>,
+    editing: Option<Tab>,
+    files_changed: bool,
     /// Turn workers started by this window, by chat id.
     workers: HashMap<String, Child>,
     /// What the conversation view shows now (re-rendered only when it changes).
@@ -43,7 +45,51 @@ struct State {
     recount_videos: bool,
 }
 
+impl Tab {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Chat(id) => Some(id),
+            Self::Draft => None,
+        }
+    }
+}
+
 impl State {
+    fn flush(&mut self, store: &Path, buffer: &gtk::TextBuffer) -> anyhow::Result<()> {
+        if let Some(tab) = &self.editing
+            && (buffer.is_modified() || self.files_changed)
+        {
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+            let files = self.files.get(tab).map(Vec::as_slice).unwrap_or_default();
+            chat::attachment::save_draft(store, tab.id(), &text, files)?;
+            buffer.set_modified(false);
+            self.files_changed = false;
+        }
+        Ok(())
+    }
+
+    fn switch_input(&mut self, store: &Path, buffer: &gtk::TextBuffer) -> anyhow::Result<()> {
+        if self.editing == self.active {
+            return Ok(());
+        }
+        self.flush(store, buffer)?;
+        if let Some(old) = self.editing.take() {
+            self.files.remove(&old);
+        }
+        buffer.set_text("");
+        buffer.set_modified(false);
+        if let Some(tab) = self.active.clone() {
+            let (text, files) = chat::attachment::load_draft(store, tab.id())?;
+            if !files.is_empty() {
+                self.files.insert(tab.clone(), files);
+            }
+            buffer.set_text(&text);
+            buffer.set_modified(false);
+            self.editing = Some(tab);
+        }
+        Ok(())
+    }
+
     fn files(&self) -> &[Attachment] {
         self.active.as_ref().and_then(|tab| self.files.get(tab)).map(Vec::as_slice).unwrap_or_default()
     }
@@ -593,10 +639,23 @@ pub fn build(
     let models = show_models.clone();
     provider_pick.connect_selected_notify(move |_| models());
 
+    // Flush even when the window closes immediately after a drop or keystroke.
+    {
+        let (state, buffer, store, notice) = (state.clone(), input.buffer(), store.clone(), notice.clone());
+        parent.connect_close_request(move |_| {
+            if let Err(e) = state.borrow_mut().flush(&store, &buffer) {
+                notice.set_text(&format!("Could not save draft: {e}"));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
     // Tabs and the "Open chat" list from the state and the chats on disk.
     let rebuild: Rebuild = Rc::default();
     let rebuild_tabs: Rc<dyn Fn()> = {
         let tray = tray.clone();
+        let input = input.clone();
+        let notice = notice.clone();
         let state = Rc::clone(&state);
         let store = store.clone();
         let tab_strip = tab_strip.clone();
@@ -607,6 +666,18 @@ pub fn build(
         let about = about.clone();
         let show_models = show_models.clone();
         Rc::new(move || {
+            let switched = state.borrow_mut().switch_input(&store, &input.buffer());
+            if let Err(e) = switched {
+                notice.set_text(&format!("Could not change draft: {e}"));
+                let mut s = state.borrow_mut();
+                s.active = s.editing.clone();
+                if let Some(tab) = s.active.clone()
+                    && !s.tabs.contains(&tab)
+                {
+                    s.tabs.push(tab);
+                }
+            }
+            input.set_editable(state.borrow().active.is_some());
             tray.render();
             while let Some(child) = tab_strip.first_child() {
                 tab_strip.remove(&child);
@@ -617,7 +688,11 @@ pub fn build(
             };
             let ids: Vec<String> =
                 tabs.iter().filter_map(|tab| if let Tab::Chat(id) = tab { Some(id.clone()) } else { None }).collect();
-            let _ = chat::save_tabs(&store, &ids);
+            if let Err(e) = chat::save_tabs(&store, &ids)
+                .and_then(|_| chat::save_focus(&store, active.as_ref().map(|t| t.id().unwrap_or(""))))
+            {
+                notice.set_text(&format!("Could not save chat tabs: {e}"));
+            }
             for tab in &tabs {
                 let title = match tab {
                     Tab::Draft => "New chat".to_owned(),
@@ -658,7 +733,6 @@ pub fn build(
                         let mut state = closing_state.borrow_mut();
                         let index = state.tabs.iter().position(|tab| *tab == gone);
                         state.tabs.retain(|tab| *tab != gone);
-                        state.files.remove(&gone);
                         if state.active.as_ref() == Some(&gone) {
                             let next = index
                                 .and_then(|index| state.tabs.get(index.saturating_sub(1)).cloned())
@@ -735,7 +809,16 @@ pub fn build(
     {
         let mut state = state.borrow_mut();
         state.tabs = chat::open_tabs(&store).into_iter().map(Tab::Chat).collect();
-        state.active = state.tabs.first().cloned();
+        let focus = chat::focus(&store);
+        if store.join("chats/new-draft.json").is_file() && focus.as_deref() != Some("closed") {
+            state.tabs.push(Tab::Draft);
+        }
+        state.active = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id().unwrap_or("")) == focus.as_deref())
+            .cloned()
+            .or_else(|| state.tabs.first().cloned());
     }
     rebuild_tabs();
 
@@ -841,7 +924,18 @@ pub fn build(
                             if let Some(files) = state.files.remove(&Tab::Draft) {
                                 state.files.insert(tab.clone(), files);
                             }
+                            state.editing = Some(tab.clone());
                             state.active = Some(tab);
+                            state.files_changed = true;
+                            if let Err(e) = state
+                                .flush(&store, &buffer)
+                                .and_then(|_| chat::attachment::save_draft(&store, None, "", &[]))
+                            {
+                                notice.set_text(&format!("Could not transfer draft: {e}"));
+                                drop(state);
+                                rebuild_tabs();
+                                return;
+                            }
                             made.id
                         }
                         Err(error) => {
@@ -887,7 +981,12 @@ pub fn build(
                     s.workers.insert(id.clone(), child);
                     drop(s);
                     buffer.set_text("");
-                    notice.set_text("Sent.");
+                    let mut s = state.borrow_mut();
+                    s.files_changed = true;
+                    match s.flush(&store, &buffer) {
+                        Ok(()) => notice.set_text("Sent."),
+                        Err(e) => notice.set_text(&format!("Sent. Could not clear draft: {e}")),
+                    }
                 }
                 Err(error) => {
                     let _ = chat::note(&store, &id, &format!("Could not start the turn: {error:#}"));
@@ -905,7 +1004,7 @@ pub fn build(
         let (provider_pick, input, notice) = (provider_pick.clone(), input.clone(), notice.clone());
         Rc::new(move || {
             let buffer = input.buffer();
-            if !tray.ready() {
+            if state.borrow().editing != state.borrow().active || !tray.ready() {
                 return;
             }
             if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().is_empty()
@@ -925,7 +1024,11 @@ pub fn build(
                 match chat::steer(&store, id, &text) {
                     Ok(()) => {
                         buffer.set_text("");
-                        notice.set_text("Correction saved.");
+                        buffer.set_modified(true);
+                        match state.borrow_mut().flush(&store, &buffer) {
+                            Ok(()) => notice.set_text("Correction saved."),
+                            Err(e) => notice.set_text(&format!("Correction saved. Could not clear draft: {e}")),
+                        }
                     }
                     Err(error) => notice.set_text(&format!("{error:#}")),
                 }
@@ -1088,16 +1191,20 @@ pub fn build(
                 let sent = state.borrow_mut().sent_files.remove(id);
                 let tab = Tab::Chat(id.clone());
                 if let Some(text) = not_sent(&chat::messages(&store, id)) {
-                    let original = if let Some((original, files)) = sent {
-                        if state.borrow().tabs.contains(&tab) && !state.borrow().files.contains_key(&tab) {
-                            state.borrow_mut().files.insert(tab.clone(), files);
+                    let (original, files) = sent.unwrap_or((text, Vec::new()));
+                    if active.as_ref() == Some(&tab) {
+                        if input.buffer().char_count() == 0 && state.borrow().files().is_empty() {
+                            let mut s = state.borrow_mut();
+                            s.files.insert(tab, files);
+                            s.files_changed = true;
+                            input.buffer().set_text(&original);
                         }
-                        original
-                    } else {
-                        text
-                    };
-                    if active.as_ref() == Some(&tab) && input.buffer().char_count() == 0 {
-                        input.buffer().set_text(&original);
+                    } else if let Ok((draft, attached)) = chat::attachment::load_draft(&store, Some(id))
+                        && draft.is_empty()
+                        && attached.is_empty()
+                        && let Err(e) = chat::attachment::save_draft(&store, Some(id), &original, &files)
+                    {
+                        notice.set_text(&format!("Could not restore unsent draft: {e}"));
                     }
                 }
             }
@@ -1138,15 +1245,16 @@ pub fn build(
                     .and_then(|chat| chat::turns(&store, &chat.id).pop())
                     .is_some_and(|(_, dir)| dir.join(asscode_providers::CHECKING).exists());
             let delivery = chat.as_ref().and_then(|chat| chat::delivery(&store, &chat.id));
-            hint.set_text(if let Some(status) = delivery {
+            let status = if let Some(status) = delivery {
                 status
             } else if checking {
                 "Safety check before the first answer… (Stop ends it)"
             } else if busy {
                 "Answering… (Stop ends it)"
             } else {
-                "Ctrl+Enter sends."
-            });
+                ""
+            };
+            hint.set_text(format!("Ctrl+Enter sends. {status}").trim_end());
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;

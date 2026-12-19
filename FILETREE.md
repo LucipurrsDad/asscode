@@ -53,7 +53,8 @@ asscode/
 │   ├── release-notes/v1.0.10-1.md # Claude usage reporting and job restrictions
 │   ├── release-notes/v1.0.11-1.md # Structured Claude Code plan readings
 │   ├── release-notes/v1.0.12-1.md # Chat attachments and native window decorations
-│   └── release-notes/v1.0.13-1.md # Workspace compositor blur
+│   ├── release-notes/v1.0.13-1.md # Workspace compositor blur
+│   └── release-notes/v1.0.14-1.md # Unsent chat drafts and visible shortcut
 ├── usage-meter/               # Plasma widget and plan, system and GPU helper
 │   ├── tests/test_read_limits.py # Status-line fallback checks
 │   └── tests/test_claude_usage.py # Structured /usage and billing checks

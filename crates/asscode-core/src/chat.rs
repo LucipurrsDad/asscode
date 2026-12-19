@@ -138,6 +138,14 @@ pub fn open_tabs(store: &Path) -> Vec<String> {
         .collect()
 }
 
+pub fn save_focus(store: &Path, id: Option<&str>) -> Result<()> {
+    write_atomic(&root(store).join("focus"), id.unwrap_or("closed").as_bytes())
+}
+
+pub fn focus(store: &Path) -> Option<String> {
+    fs::read_to_string(root(store).join("focus")).ok()
+}
+
 pub fn save_tabs(store: &Path, ids: &[String]) -> Result<()> {
     fs::create_dir_all(root(store))?;
     write_atomic(&root(store).join("open.json"), &serde_json::to_vec(ids)?)
