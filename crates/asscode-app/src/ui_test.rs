@@ -1375,6 +1375,17 @@ fn drop_draft_files(root: &gtk::Widget, dir: &std::path::Path) {
 #[test]
 #[ignore = "requires a GTK display, run this fixture separately"]
 fn draft_restart() {
+    // GTK's default main context belongs to one thread. The full ignored suite
+    // also drives the operator window on a different test thread.
+    if std::env::var_os("ASSCODE_DRAFT_FIXTURE_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "ui::tests::draft_restart", "--nocapture"])
+            .env("ASSCODE_DRAFT_FIXTURE_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     gtk::init().unwrap();
     let tmp = tempfile::tempdir_in("/tmp/opencode").unwrap();
     let store = tmp.path().join("store");
