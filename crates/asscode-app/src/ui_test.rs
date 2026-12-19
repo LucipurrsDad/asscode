@@ -1300,6 +1300,7 @@ fn attachment_and_decision_preview() {
     open(&app, store.clone(), None).unwrap();
     let win = app.active_window().unwrap();
     assert!(win.titlebar().is_none());
+    assert_eq!(win.has_css_class("asscode-workspace"), gtk::check_version(4, 24, 0).is_none());
     let root = win.clone().upcast::<gtk::Widget>();
     widget::<gtk::Button>(&root, "new-chat").emit_clicked();
     let attach = widget::<gtk::Button>(&root, "chat-attach");
@@ -1350,6 +1351,7 @@ fn attachment_and_decision_preview() {
     wait_for(|| dialog().is_some());
     let dialog = dialog().unwrap();
     assert!(dialog.titlebar().is_none());
+    assert!(!dialog.has_css_class("asscode-workspace"));
     let body = dialog.child().unwrap();
     widget::<gtk::CheckButton>(&body, "question-option").set_active(true);
     let start = Instant::now();

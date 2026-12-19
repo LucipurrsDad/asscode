@@ -166,6 +166,8 @@ without a message. Wait for a running answer to finish before sending attachment
 
 ![Chat message with a text file and picture ready to send](docs/screenshots/attachments.png)
 
+On GTK 4.24 and later the main window requests compositor blur. Your theme controls transparency and the compositor determines the visible effect.
+
 **Decisions.** Questions open in a separate GTK window with an opaque panel. The main window and question window use the desktop’s default decorations where supported.
 
 ![A question with two options and a field for a custom answer](docs/screenshots/decision.png)

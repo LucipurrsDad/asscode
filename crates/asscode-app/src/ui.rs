@@ -364,6 +364,7 @@ pub fn open(app: &gtk::Application, store: PathBuf, preview: Option<PathBuf>) ->
     }
     let display = gtk::prelude::WidgetExt::display(&win);
     crate::layout::install_fallback_icons(&display);
+    crate::layout::request_workspace_blur(&win, &display);
 
     let shell = horizontal(0);
     let sidebar = vertical(8);

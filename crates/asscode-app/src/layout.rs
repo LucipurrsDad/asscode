@@ -8,6 +8,21 @@ use std::{
     path::Path,
 };
 
+/// Let the compositor blur what shows through the theme's workspace background.
+/// Older GTK parsers reject backdrop-filter. Leave their default styling intact.
+pub fn request_workspace_blur(window: &gtk::ApplicationWindow, display: &gdk::Display) {
+    use gtk::prelude::WidgetExt;
+    if gtk::check_version(4, 24, 0).is_some() {
+        return;
+    }
+    window.add_css_class("asscode-workspace");
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data("window.asscode-workspace { backdrop-filter: blur(16px); }");
+    gtk::style_context_add_provider_for_display(display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let display = display.clone();
+    window.connect_destroy(move |_| gtk::style_context_remove_provider_for_display(&display, &provider));
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Layout {
