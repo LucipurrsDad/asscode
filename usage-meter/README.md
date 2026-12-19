@@ -46,22 +46,19 @@ when a required sensor is missing.
 
 ### Remaining plan limits
 
-Claude's "5 h left" and "Week left" rows come only from Claude Code itself:
-point Claude Code's `statusLine` at `contents/helper/claude_statusline.py`
-(`"statusLine": {"type": "command", "command": "python3 <path>/claude_statusline.py"}`
-in `~/.claude/settings.json`). Claude Code passes the plan windows to its status
-line; the script copies just those numbers to
-`$XDG_RUNTIME_DIR/usage-meter/limits-claude.json`. It updates while Claude Code
-runs, so a report older than 15 minutes is marked stale, and with no report the
-widget shows "Claude · limit unavailable" with the reason instead of hiding the
-rows.
+With **Query remaining plan limits** on, the helper asks Claude Code 2.1.352
+or newer for its [structured /usage report](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusagereport)
+every five minutes. This is the first CLI version tested here. Claude Code handles
+the plan login. The helper runs the built-in command without tools, MCP servers
+or project settings and accepts only a zero-turn, zero-cost result. It reads no
+login file. Session, weekly and model-specific windows come from the report.
+AssCode requires explicit confirmation that usage credits are off.
 
-The helper does not read your Claude login and does not call Anthropic.
-Earlier versions sent Claude Code's login token to an undocumented usage
-endpoint; Anthropic's terms reserve that login for Claude Code and Claude.ai,
-so that query was removed. Claude Fable's separate weekly limit is not in the
-status-line report, so there is no Fable row; it is never estimated from token
-counts.
+With live queries disabled or unavailable, you can still display the five-hour
+and weekly percentages by setting Claude Code's `statusLine` command to
+`python3 /path/to/contents/helper/claude_statusline.py`. This writes only window
+readings to `$XDG_RUNTIME_DIR/usage-meter/limits-claude.json`. The fallback
+cannot authorize jobs. Reports older than 15 minutes are stale.
 
 For ChatGPT, **Query remaining plan limits** (off by default) uses the documented route: the helper runs
 `codex app-server` (the Codex CLI, signed in once with `codex login`) and calls
@@ -73,7 +70,7 @@ falls back to what OpenCode's records show: whether the last ChatGPT request
 hit the usage limit.
 
 Right-click the widget and choose **Refresh plan limits now** to refresh
-without waiting. A failed refresh keeps the last answer, marked stale.
+without waiting. A failed Claude refresh invalidates billing confirmation immediately.
 
 You can also set your own 5-hour token budget to get a bar on the compact
 view; it is labeled as your budget, not a plan limit.

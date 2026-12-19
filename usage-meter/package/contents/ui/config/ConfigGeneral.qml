@@ -48,10 +48,10 @@ Kirigami.FormLayout {
     QQC2.CheckBox {
         id: live
         Kirigami.FormData.label: qsTr("Plan limits:")
-        text: qsTr("Query remaining ChatGPT plan limits")
+        text: qsTr("Query remaining Claude and ChatGPT plan limits")
     }
     QQC2.Label {
-        text: qsTr("Off by default. Every 5 minutes the helper runs the Codex CLI's documented app server, which uses its own login (run `codex login` once); the helper never sees that token. Claude's limits come only from Claude Code's status line (see the README); the helper never reads your Claude login. Right-click the widget to refresh now.")
+        text: qsTr("Off by default. Every 5 minutes the helper runs the Codex CLI's documented app server, which uses its own login (run `codex login` once); the helper never sees that token. Claude Code 2.1.352+ reports limits and billing status through /usage using its own login. Right-click the widget to refresh now.")
         wrapMode: Text.WordWrap
         Layout.maximumWidth: Kirigami.Units.gridUnit * 22
         opacity: 0.7

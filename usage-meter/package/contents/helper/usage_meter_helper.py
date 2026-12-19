@@ -866,6 +866,113 @@ REPORT_FRESH = 15 * 60   # a tool's report older than this is shown as stale (As
 CLAUDE_REPORT_SRC = "Claude Code status line (rate_limits), through contents/helper/claude_statusline.py"
 
 
+class ClaudeLimits:
+    """Claude Code's built-in /usage command. No model prompts or direct HTTP."""
+    INTERVAL = 300
+
+    def __init__(self):
+        self.binary = shutil.which('claude')
+        self.next = 0
+        self.busy = False
+        self.snapshot = ([], 'waiting for Claude Code /usage' if self.binary else 'Claude Code is not installed')
+
+    def poll(self, force=False):
+        if not self.binary or self.busy or (not force and time.monotonic() < self.next):
+            return
+        self.busy = True
+        self.next = time.monotonic() + self.INTERVAL
+        threading.Thread(target=self._query, daemon=True).start()
+
+    def _query(self):
+        try:
+            # Run outside any project, with no inherited provider overrides, tools or MCP servers.
+            env = {k: os.environ[k] for k in ('HOME', 'PATH', 'CLAUDE_CONFIG_DIR') if k in os.environ}
+
+            def run(*args):
+                return subprocess.run([self.binary, *args], cwd='/', env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20,
+                                      check=True, text=True).stdout
+
+            version = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', run('--version'))
+            if not version or tuple(map(int, version.groups())) < (2, 1, 352):
+                self.snapshot = ([], 'Claude Code 2.1.352 or later required for structured /usage')
+                return
+            auth = json.loads(run('auth', 'status', '--json'))
+            if auth.get('loggedIn') is not True or auth.get('authMethod') != 'claude.ai':
+                self.snapshot = ([], 'Claude Code requires a Claude plan login')
+                return
+            stream = run('-p', '/usage', '--verbose', '--output-format', 'stream-json', '--no-session-persistence',
+                         '--tools', '', '--strict-mcp-config', '--setting-sources', '')
+            self.snapshot = (self.parse(stream, time.time()), None)
+        except Exception as exc:
+            # Never publish raw CLI output. Discard previous billing evidence on failure.
+            self.snapshot = ([], 'Claude Code /usage unavailable (%s)' % type(exc).__name__)
+        finally:
+            self.busy = False
+
+    @staticmethod
+    def parse(stream, now):
+        events = [json.loads(line) for line in stream.splitlines() if line.strip()]
+        result = events[-1]
+        if (result.get('type') != 'result' or result.get('subtype') != 'success' or result.get('is_error')
+                or result.get('total_cost_usd') != 0 or result.get('num_turns') != 0):
+            raise ValueError('expected a successful zero-turn report')
+        report, = [e['usage_report'] for e in events if e.get('type') == 'assistant' and 'usage_report' in e]
+        rates = report['rate_limits']
+        credits = (rates.get('extra_usage') or {}).get('is_enabled')
+        entries = {}
+        for row in rates['limits']:
+            scope = row.get('scope') or {}
+            model = (scope.get('model') or {}).get('display_name')
+            if scope.get('surface') or (model and not re.fullmatch('[A-Za-z0-9-]+', model)):
+                raise ValueError('unsupported scope')
+            kind = row['kind']
+            if kind == 'session' and not model and row['group'] == 'session':
+                key, label = 'five_hour', '5 h'
+            elif kind == ('weekly_scoped' if model else 'weekly_all') and row['group'] == 'weekly':
+                key, label = 'seven_day', 'Week'
+            else:
+                raise ValueError('unknown Claude limit')
+            used = row['percent']
+            if type(used) not in (float, int) or not 0 <= used <= 100:
+                raise ValueError('invalid percentage')
+            reset = row['resets_at']
+            if reset is not None:
+                dt = datetime.datetime.fromisoformat(reset.replace('Z', '+00:00'))
+                if not dt.tzinfo or dt.timestamp() <= now:
+                    raise ValueError('invalid reset')
+                reset = dt.timestamp()
+            elif used != 0 or row.get('is_active') is not False:
+                raise ValueError('missing reset')
+            slug = 'claude_' + model.lower() if model else 'claude'
+            entry = entries.setdefault(slug, {'key': slug, 'name': 'Claude ' + model if model else 'Claude',
+                                              'src': 'Claude Code /usage', 'updated': now, 'windows': []})
+            if any(w['key'] == key for w in entry['windows']):
+                raise ValueError('duplicate limit')
+            entry['windows'].append({'key': key, 'label': label, 'used': used,
+                                     'remaining': 100 - used, 'resets_at': reset})
+        if len(entries['claude']['windows']) != 2:
+            raise ValueError('incomplete Claude windows')
+        if isinstance(credits, bool):
+            entries['claude']['credits_enabled'] = credits
+        # Keep Fable admission closed if its separate allowance was omitted.
+        entries.setdefault('claude_fable', {'key': 'claude_fable', 'name': 'Claude Fable', 'windows': [],
+                                            'src': 'Claude Code /usage', 'updated': now,
+                                            'unavailable': 'Claude Code did not report a Fable allowance',
+                                            'error': 'no Fable limit in Claude Code /usage'})
+        return list(entries.values())
+
+    def entries(self, now):
+        rows, error = self.snapshot
+        if error:
+            return [], error
+        if any(now < t['updated'] or now - t['updated'] > REPORT_FRESH or any(
+                w['resets_at'] is not None and w['resets_at'] <= now for w in t['windows'])
+               for t in rows if t['windows']):
+            return [], 'Claude Code /usage needs a fresh report'
+        return rows, None
+
+
 def read_limits(now):
     """Plan limits shared by a tool through a file in the runtime directory.
 
@@ -873,7 +980,7 @@ def read_limits(now):
     percentages a tool itself reported (for Claude Code, `rate_limits` passed
     to a status-line command). A window whose reset time has passed is dropped,
     because the number in it no longer describes the current window. This is the
-    only source of Claude plan limits: the helper never reads Claude's login.
+    display fallback for Claude plan limits: the helper never reads Claude's login.
     """
     names = {"claude": "Claude", "codex": "Codex"}
     labels = (("five_hour", "5 h"), ("seven_day", "Week"))
@@ -930,6 +1037,7 @@ class Ai:
     WINDOWS = ("h5", "today", "d7")
 
     def __init__(self, enabled, active_minutes, live_limits=False):
+        self.claude = ClaudeLimits() if live_limits and "claude" in enabled else None
         self.codex = CodexLimits() if live_limits and "codex" in enabled else None
         # Codex CLI token logs are not parsed (format unverified), so it has no row; its plan limits come from CodexLimits.
         self.sources = [s for s in (ClaudeCode(), OpenCode()) if s.key in enabled]
@@ -939,6 +1047,19 @@ class Ai:
     def _limits(self, now, force=False):
         limits = read_limits(now)
         reasons = []
+        if self.claude:
+            self.claude.poll(force)
+            rows, error = self.claude.entries(now)
+            if rows:
+                limits['tools'] = [t for t in limits['tools'] if t['key'] != 'claude'
+                                   and not t['key'].startswith('claude_')] + rows
+            else:
+                for t in limits['tools']:
+                    if t['key'] == 'claude':
+                        t['error'] = error
+                        if not t['windows']:
+                            t['unavailable'] = error
+                reasons.append(error)
         for name, source in (("ChatGPT", self.codex),):
             if source is None:
                 continue
@@ -1116,8 +1237,7 @@ def main():
     ap.add_argument("--no-ai", action="store_true")
     ap.add_argument("--no-gpu", action="store_true")
     ap.add_argument("--live-limits", action="store_true",
-                    help="query ChatGPT plan limits through the Codex CLI's app server (off by default); Claude's "
-                         "come only from Claude Code's status line")
+                    help="query Claude Code /usage and the Codex CLI app server (off by default)")
     args = ap.parse_args()
     fast = min(60.0, max(0.5, args.fast))
     slow = max(fast, args.slow)

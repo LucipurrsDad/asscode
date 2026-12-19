@@ -66,8 +66,11 @@ asscode/
 ├── packaging/                 # aur/ (PKGBUILD, meter setup), launcher .desktop, asscode-usage-meter.service, tarball install.sh
 │   ├── release-notes/v1.0.8-1.md # GitHub release notes for the unified version number
 │   ├── release-notes/v1.0.9-1.md # Settings-only desktop access, RAM builds and opt-in KVM
-│   └── release-notes/v1.0.10-1.md # Claude usage reporting and job restrictions
-├── usage-meter/               # The Usage Meter: Plasma widget local.usagemeter and its helper (plan limits, system, GPU)
+│   ├── release-notes/v1.0.10-1.md # Claude usage reporting and job restrictions
+│   └── release-notes/v1.0.11-1.md # Structured Claude Code plan readings
+├── usage-meter/               # Plasma widget and plan, system and GPU helper
+│   ├── tests/test_read_limits.py # Status-line fallback checks
+│   └── tests/test_claude_usage.py # Structured /usage and billing checks
 ├── unreal-guard/              # unreal-run: one Unreal Editor at a time for the whole user session
 │   ├── unreal_run.py          # Launch gate (refuses a second editor, exit 75), status, and the guard loop
 │   ├── unreal-run-guard.service # User service that closes a second editor started around the gate

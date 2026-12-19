@@ -1,4 +1,4 @@
-"""Claude plan limits come only from Claude Code's status-line report. No network, no credentials.
+"""Claude status-line fallback. No network, no credentials.
 Run: python3 -m unittest discover -s usage-meter/tests"""
 import importlib.util
 import json

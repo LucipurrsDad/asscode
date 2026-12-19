@@ -5,7 +5,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-# Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Claude Code supplies a status-line report.
+# Writes $XDG_RUNTIME_DIR/usage-meter/state.json. Claude Code supplies structured /usage reports.
 # --live-limits queries Codex through its app server. A widget started first hands over to this service.
 # The packaged widget's helper is used when installed, otherwise a copy installed in the home folder.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
