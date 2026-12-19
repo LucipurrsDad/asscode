@@ -547,6 +547,8 @@ pub fn build(
     send.set_tooltip_text(Some("Send (Ctrl+Enter)"));
     let stop = gtk::Button::with_label("Stop");
     stop.set_widget_name("chat-stop");
+    let recover = gtk::Button::with_label("Load queued");
+    recover.set_visible(false);
     let changes = gtk::ToggleButton::with_label("Show file changes");
     changes.set_widget_name("chat-changes");
     let evidence = gtk::Button::with_label("Open evidence page");
@@ -566,6 +568,7 @@ pub fn build(
     for widget in [
         send.upcast_ref::<gtk::Widget>(),
         stop.upcast_ref(),
+        recover.upcast_ref(),
         changes.upcast_ref(),
         evidence.upcast_ref(),
         videos.upcast_ref(),
@@ -996,8 +999,29 @@ pub fn build(
             rebuild_tabs();
         })
     };
+    {
+        let (state, store, input, notice, tray) =
+            (state.clone(), store.clone(), input.clone(), notice.clone(), tray.clone());
+        recover.connect_clicked(move |_| {
+            let Some(Tab::Chat(id)) = state.borrow().active.clone() else { return };
+            if !tray.ready() || input.buffer().char_count() != 0 || !state.borrow().files().is_empty() {
+                notice.set_text("Clear or send the current draft first.");
+                return;
+            }
+            match chat::recover_queued(&store, &id) {
+                Ok((text, files)) => {
+                    state.borrow_mut().files.insert(Tab::Chat(id), files);
+                    input.buffer().set_text(&text);
+                    tray.render();
+                    notice.set_text("Loaded one queued message for review.");
+                }
+                Err(e) => notice.set_text(&e.to_string()),
+            }
+        });
+    }
     // Claude and Codex must be installed and signed in before anything is sent; if not, the owner is asked to do that
     // now, and what they wrote stays in the box.
+    let deferred_tray = tray.clone();
     let do_send: Rc<dyn Fn()> = {
         let (state, store, providers, away) =
             (Rc::clone(&state), store.clone(), Rc::clone(&providers), Rc::clone(&away));
@@ -1013,26 +1037,29 @@ pub fn build(
                 return;
             }
             let active = state.borrow().active.clone();
-            if let Some(Tab::Chat(id)) = &active
-                && chat::running(&store, id).is_some()
-            {
-                if !state.borrow().files().is_empty() {
-                    notice.set_text("Send attachments after the current answer finishes.");
-                    return;
-                }
+            if let Some(Tab::Chat(id)) = &active {
                 let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-                match chat::steer(&store, id, &text) {
-                    Ok(()) => {
+                let response = chat::submit_busy(&store, id, &text, state.borrow().files());
+                match response {
+                    Ok(Some(status)) => {
                         buffer.set_text("");
-                        buffer.set_modified(true);
-                        match state.borrow_mut().flush(&store, &buffer) {
-                            Ok(()) => notice.set_text("Correction saved."),
-                            Err(e) => notice.set_text(&format!("Correction saved. Could not clear draft: {e}")),
+                        let mut s = state.borrow_mut();
+                        s.files.remove(&Tab::Chat(id.clone()));
+                        s.files_changed = true;
+                        match s.flush(&store, &buffer) {
+                            Ok(()) => notice.set_text(status),
+                            Err(e) => notice.set_text(&format!("Accepted. Could not clear draft: {e}")),
                         }
+                        drop(s);
+                        tray.render();
+                        return;
                     }
-                    Err(error) => notice.set_text(&format!("{error:#}")),
+                    Ok(None) => {}
+                    Err(e) => {
+                        notice.set_text(&format!("{e:#}"));
+                        return;
+                    }
                 }
-                return;
             }
             let provider = match &active {
                 Some(Tab::Chat(id)) => chat::load(&store, id).ok().map(|chat| chat.provider),
@@ -1056,10 +1083,47 @@ pub fn build(
             }
         })
     };
+    let do_send: Rc<dyn Fn()> = {
+        let (state, input, notice) = (state.clone(), input.clone(), notice.clone());
+        let waiting = Rc::new(std::cell::Cell::new(false));
+        Rc::new(move || {
+            if waiting.get() {
+                return;
+            }
+            if !deferred_tray.loading() {
+                do_send();
+                return;
+            }
+            waiting.set(true);
+            notice.set_text("Sending when the attachment is ready…");
+            let (tray, state, send, waiting, notice) =
+                (deferred_tray.clone(), state.clone(), do_send.clone(), waiting.clone(), notice.clone());
+            let tab = state.borrow().active.clone();
+            let count = state.borrow().files().len();
+            let buffer = input.buffer();
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+            glib::timeout_add_local(Duration::from_millis(40), move || {
+                if tray.loading() {
+                    return glib::ControlFlow::Continue;
+                }
+                waiting.set(false);
+                if state.borrow().active == tab && state.borrow().files().len() > count {
+                    if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == text {
+                        send();
+                    } else {
+                        notice.set_text("Draft changed. Review and send again.");
+                    }
+                }
+                glib::ControlFlow::Break
+            });
+        })
+    };
     let sending = Rc::clone(&do_send);
     send.connect_clicked(move |_| sending());
     let keys = gtk::EventControllerKey::new();
     let sending = Rc::clone(&do_send);
+    keys.set_name(Some("chat-send-keys"));
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
             && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
@@ -1190,7 +1254,10 @@ pub fn build(
             for id in &ended {
                 let sent = state.borrow_mut().sent_files.remove(id);
                 let tab = Tab::Chat(id.clone());
-                if let Some(text) = not_sent(&chat::messages(&store, id)) {
+                let history = chat::messages(&store, id);
+                if let Some(text) = not_sent(&history)
+                    && chat::queued_count(&store, id).is_ok_and(|n| n == 0)
+                {
                     let (original, files) = sent.unwrap_or((text, Vec::new()));
                     if active.as_ref() == Some(&tab) {
                         if input.buffer().char_count() == 0 && state.borrow().files().is_empty() {
@@ -1226,7 +1293,7 @@ pub fn build(
             send.set_sensitive(active.is_some());
             send.set_label(if busy { "Send correction" } else { "Send" });
             send.set_tooltip_text(Some(if busy {
-                "Send at the next tool result or carry to the next turn (Ctrl+Enter)"
+                "Send live or queue an automatic follow-up (Ctrl+Enter)"
             } else {
                 "Send (Ctrl+Enter)"
             }));
@@ -1254,7 +1321,15 @@ pub fn build(
             } else {
                 ""
             };
-            hint.set_text(format!("Ctrl+Enter sends. {status}").trim_end());
+            let count = chat.as_ref().map_or(Ok(0), |chat| chat::queued_count(&store, &chat.id));
+            recover.set_visible(!busy && matches!(count, Ok(1..)));
+            let queue = match count {
+                Ok(0) => String::new(),
+                Ok(n) if busy => format!(" {n} queued or in progress."),
+                Ok(n) => format!(" {n} paused. Load queued to review."),
+                Err(e) => format!(" Could not read queue: {e}"),
+            };
+            hint.set_text(format!("Ctrl+Enter sends. {status}{queue}").trim_end());
             undo.set_label(&format!("Undo file changes ({undoable})"));
             changes.set_visible(undoable > 0 || changes.is_active());
             let showing_changes = state.borrow().showing_changes;

@@ -185,6 +185,72 @@ pub fn steer(store: &Path, id: &str, text: &str) -> Result<()> {
     append(store, id, &Message { role: "steer".into(), text: text.trim().into(), time: now(), turn: Some(turn) })
 }
 
+// Serialize acceptance with the worker's final queue check. Never hold this
+// lock while waiting on a provider. Each run owns only its own follow-ups.
+fn inbox_lock(chat: &Path) -> Result<File> {
+    let lock = File::open(chat)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn queued(path: &Path) -> Result<Vec<PathBuf>> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut files = fs::read_dir(path)?.map(|e| e.map(|v| v.path())).collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|p| p.extension().is_some_and(|e| e == "json" || e == "sending"));
+    files.sort();
+    Ok(files)
+}
+
+fn queued_for(path: &Path, first: u32, last: u32) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+        && path
+            .file_stem()
+            .and_then(|name| name.to_str()?.split_once('-')?.1.parse::<u32>().ok())
+            .is_some_and(|source| (first..=last).contains(&source))
+}
+
+/// None means the worker already finished. Use the normal send path then.
+pub fn submit_busy(store: &Path, id: &str, text: &str, files: &[Attachment]) -> Result<Option<&'static str>> {
+    let path = dir(store, id)?;
+    let _lock = inbox_lock(&path)?;
+    if running(store, id).is_none() {
+        return Ok(None);
+    }
+    let turn = turns(store, id).last().context("no active turn")?.0;
+    let inbox = path.join("follow-ups");
+    let waiting = queued(&inbox)?;
+    let first = fs::read_to_string(path.join("run-start")).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(turn);
+    let backlog = waiting.iter().any(|p| queued_for(p, first, turn));
+    if files.is_empty() && text.trim().chars().count() <= 2000 && !backlog {
+        steer(store, id, text)?;
+        return Ok(Some("Correction saved for the next tool result or automatic follow-up."));
+    }
+    let _ = displayed_message(text, files)?;
+    attachment::validate(files, load(store, id)?.provider)?;
+    fs::create_dir_all(&inbox)?;
+    let seq =
+        waiting.last().and_then(|p| p.file_stem()?.to_str()?.split('-').next()?.parse::<u64>().ok()).unwrap_or(0) + 1;
+    attachment::save_snapshot(&inbox.join(format!("{seq:020}-{turn}.json")), text, files)?;
+    Ok(Some("Queued for automatic follow-up after this answer."))
+}
+
+pub fn queued_count(store: &Path, id: &str) -> Result<usize> {
+    Ok(queued(&dir(store, id)?.join("follow-ups"))?.len())
+}
+
+pub fn recover_queued(store: &Path, id: &str) -> Result<(String, Vec<Attachment>)> {
+    let path = dir(store, id)?;
+    let _lock = inbox_lock(&path)?;
+    ensure!(running(store, id).is_none(), "Wait until the chat stops");
+    let file = queued(&path.join("follow-ups"))?.into_iter().next().context("No queued message")?;
+    let (text, files) = attachment::load_snapshot(&file)?;
+    attachment::save_draft(store, Some(id), &text, &files)?;
+    fs::remove_file(file)?;
+    Ok((text, files))
+}
+
 pub fn delivery(store: &Path, id: &str) -> Option<&'static str> {
     let turns = turns(store, id);
     let (_, latest) = turns.last()?;
@@ -200,6 +266,11 @@ pub fn send(store: &Path, id: &str, text: &str) -> Result<u32> {
 }
 
 pub fn send_files(store: &Path, id: &str, text: &str, files: &[Attachment]) -> Result<u32> {
+    ensure!(running(store, id).is_none(), "the model is still answering the last message");
+    prepare_turn(store, id, text, files, false)
+}
+
+fn displayed_message(text: &str, files: &[Attachment]) -> Result<String> {
     let text = text.trim();
     ensure!(!text.is_empty() || !files.is_empty(), "type a message or attach a file first");
     let mut displayed = text.to_string();
@@ -209,9 +280,13 @@ pub fn send_files(store: &Path, id: &str, text: &str, files: &[Attachment]) -> R
         }
         displayed.push_str(&format!("📎 {}", f.name()));
     }
+    ensure!(displayed.len() <= 200 * 1024, "the message is too long");
+    Ok(displayed)
+}
+
+fn prepare_turn(store: &Path, id: &str, text: &str, files: &[Attachment], correction_only: bool) -> Result<u32> {
+    let displayed = displayed_message(text, files)?;
     let text = displayed.as_str();
-    ensure!(text.len() <= 200 * 1024, "the message is too long");
-    ensure!(running(store, id).is_none(), "the model is still answering the last message");
     let mut chat = load(store, id)?;
     let number = turns(store, id).last().map_or(1, |(number, _)| number + 1);
     let turn = dir(store, id)?.join("turns").join(number.to_string());
@@ -246,7 +321,9 @@ pub fn send_files(store: &Path, id: &str, text: &str, files: &[Attachment]) -> R
         }
     };
     write_atomic(&turn.join("prompt.txt"), prompt.as_bytes())?;
-    append(store, id, &Message { role: "you".into(), text: text.into(), time: now(), turn: Some(number) })?;
+    if !correction_only {
+        append(store, id, &Message { role: "you".into(), text: text.into(), time: now(), turn: Some(number) })?;
+    }
     if chat.title == "New chat" {
         let line = text.lines().next().unwrap_or(text);
         chat.title = if line.chars().count() > 60 {
@@ -361,50 +438,91 @@ fn a_late_correction_survives_a_failed_turn_until_delivered() -> Result<()> {
 /// Entry point of a turn worker process: `<exe> --chat-turn STORE ID TURN`. Writes the answer (or why there is
 /// none) as the next message. Exit 0 on an answer, 3 when blocked, 4 when it failed.
 pub fn turn_worker(store: &Path, id: &str, number: u32) -> i32 {
-    let outcome = (|| -> Result<std::result::Result<String, Stop>> {
-        let chat_dir = dir(store, id)?;
-        let turn = chat_dir.join("turns").join(number.to_string());
-        let lock =
-            OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(chat_dir.join("lock"))?;
-        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!("another turn of this chat is running");
-        }
-        write_atomic(&chat_dir.join("running"), std::process::id().to_string().as_bytes())?;
-        struct Done(PathBuf);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-        let _done = Done(chat_dir.join("running"));
-        let mut chat = load(store, id)?;
-        let (prompt, pending) = turn_prompt(store, &chat, number, &turn)?;
-        let tools = chat.policy.clone().map(|policy| ToolAccess { policy, store: store.to_path_buf() });
-        let job = Job { provider: chat.provider, model: chat.model.clone(), prompt, tools };
-        let mut session = chat.session.clone();
-        let result = asscode_providers::run_chat(&job, &turn, &chat_dir.join("workdir"), &mut session);
-        if result.is_ok() {
-            updates::acknowledge(&pending);
-            chat.session = session;
-        }
-        chat.updated = now();
-        save(store, &chat)?;
-        Ok(result)
-    })();
-    let (code, message) = match outcome {
-        Ok(Ok(answer)) => (0, Message { role: "model".into(), text: answer, time: now(), turn: Some(number) }),
-        Ok(Err(Stop::Blocked(reason))) => {
-            (3, Message { role: "error".into(), text: format!("Not sent: {reason}"), time: now(), turn: Some(number) })
-        }
-        Ok(Err(Stop::Failed(error))) => {
-            (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) })
-        }
+    match work(store, id, number, asscode_providers::run_chat) {
+        Ok(code) => code,
         Err(error) => {
-            (4, Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) })
+            let _ = note(store, id, &format!("Failed: {error:#}"));
+            4
         }
-    };
-    let _ = append(store, id, &message);
-    code
+    }
+}
+
+fn work(
+    store: &Path,
+    id: &str,
+    mut number: u32,
+    mut run: impl FnMut(&Job, &Path, &Path, &mut Session) -> std::result::Result<String, Stop>,
+) -> Result<i32> {
+    let chat_dir = dir(store, id)?;
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(chat_dir.join("lock"))?;
+    lock.try_lock().context("another turn of this chat is running")?;
+    let pid = std::process::id();
+    struct Done(PathBuf);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let done = Done(chat_dir.join("running"));
+    write_atomic(&chat_dir.join("run-start"), number.to_string().as_bytes())?;
+    write_atomic(&done.0, pid.to_string().as_bytes())?;
+    let first = number;
+    let mut inflight = None;
+    loop {
+        let turn = chat_dir.join("turns").join(number.to_string());
+        let outcome = (|| -> Result<std::result::Result<String, Stop>> {
+            let mut chat = load(store, id)?;
+            let (prompt, pending) = turn_prompt(store, &chat, number, &turn)?;
+            let tools = chat.policy.clone().map(|policy| ToolAccess { policy, store: store.to_path_buf() });
+            let job = Job { provider: chat.provider, model: chat.model.clone(), prompt, tools };
+            let mut session = chat.session.clone();
+            let result = run(&job, &turn, &chat_dir.join("workdir"), &mut session);
+            if result.is_ok() {
+                updates::acknowledge(&pending);
+                chat.session = session;
+            }
+            chat.updated = now();
+            save(store, &chat)?;
+            Ok(result)
+        })();
+        let (code, message) = match outcome {
+            Ok(Ok(answer)) => (0, Message { role: "model".into(), text: answer, time: now(), turn: Some(number) }),
+            Ok(Err(Stop::Blocked(reason))) => (
+                3,
+                Message { role: "error".into(), text: format!("Not sent: {reason}"), time: now(), turn: Some(number) },
+            ),
+            Ok(Err(Stop::Failed(error))) => (
+                4,
+                Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) },
+            ),
+            Err(error) => (
+                4,
+                Message { role: "error".into(), text: format!("Failed: {error:#}"), time: now(), turn: Some(number) },
+            ),
+        };
+        let _guard = inbox_lock(&chat_dir)?;
+        append(store, id, &message)?;
+        if code != 0 {
+            drop(done);
+            return Ok(code);
+        }
+        if let Some(file) = inflight.take() {
+            fs::remove_file(file)?;
+        }
+        let queued = queued(&chat_dir.join("follow-ups"))?;
+        if let Some(file) = queued.into_iter().find(|p| queued_for(p, first, number)) {
+            let (text, files) = attachment::load_snapshot(&file)?;
+            let sending = file.with_extension("sending");
+            fs::rename(file, &sending)?;
+            number = prepare_turn(store, id, &text, &files, false)?;
+            inflight = Some(sending);
+        } else if !updates::pending(&turn).is_empty() {
+            number = prepare_turn(store, id, "Respond to the pending owner corrections below.", &[], true)?;
+        } else {
+            drop(done);
+            return Ok(0);
+        }
+    }
 }
 
 /// File changes this chat's tools made that can still be undone.
@@ -442,5 +560,59 @@ pub fn diffs(store: &Path, id: &str) -> String {
 pub fn delete(store: &Path, id: &str) -> Result<()> {
     ensure!(running(store, id).is_none(), "the model is still answering");
     fs::remove_dir_all(dir(store, id)?)?;
+    Ok(())
+}
+
+#[test]
+fn automatic_chat_followups() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path();
+    let id = create(store, Provider::Claude, None, None)?.id;
+    let first = send(store, &id, "start")?;
+    let path = store.join("test.txt");
+    fs::write(&path, "snapshot")?;
+    let mut calls = 0;
+    let status = work(store, &id, first, |job, turn, _, _| {
+        calls += 1;
+        match calls {
+            1 => {
+                submit_busy(store, &id, "late correction", &[]).unwrap().unwrap();
+                submit_busy(store, &id, "with file", &[Attachment::read(&path).unwrap()]).unwrap().unwrap();
+                fs::remove_file(&path).unwrap();
+                submit_busy(store, &id, &"x".repeat(2300), &[]).unwrap().unwrap();
+            }
+            2 => {
+                assert!(job.prompt.contains("late correction") && job.prompt.contains("snapshot"));
+            }
+            3 => {
+                assert_eq!(job.prompt, "x".repeat(2300));
+                submit_busy(store, &id, "missed", &[]).unwrap().unwrap();
+            }
+            4 => {
+                assert!(job.prompt.contains("missed"));
+                submit_busy(store, &id, "live", &[]).unwrap().unwrap();
+                updates::acknowledge(&updates::pending(turn));
+            }
+            _ => panic!("duplicate delivery"),
+        }
+        Ok("answer".into())
+    })?;
+    assert_eq!((status, calls, queued_count(store, &id)?), (0, 4, 0));
+    assert!(submit_busy(store, &id, "idle", &[])?.is_none());
+    let next = send(store, &id, "again")?;
+    assert_eq!(
+        work(store, &id, next, |_, _, _, _| {
+            submit_busy(store, &id, &"z".repeat(2100), &[]).unwrap().unwrap();
+            Err(Stop::Blocked("limit".into()))
+        })?,
+        3
+    );
+    assert_eq!(queued_count(store, &id)?, 1);
+    let next = send(store, &id, "new request")?;
+    work(store, &id, next, |job, _, _, _| {
+        assert_eq!(job.prompt, "new request");
+        Ok("answer".into())
+    })?;
+    assert_eq!(recover_queued(store, &id)?.0, "z".repeat(2100));
     Ok(())
 }

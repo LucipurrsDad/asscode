@@ -147,8 +147,12 @@ fn draft_path(store: &Path, id: Option<&str>) -> Result<PathBuf> {
 }
 
 pub fn save_draft(store: &Path, id: Option<&str>, text: &str, files: &[Attachment]) -> Result<()> {
+    fs::create_dir_all(root(store))?;
+    save_snapshot(&draft_path(store, id)?, text, files)
+}
+
+pub(super) fn save_snapshot(path: &Path, text: &str, files: &[Attachment]) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let path = draft_path(store, id)?;
     if text.is_empty() && files.is_empty() {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -156,7 +160,6 @@ pub fn save_draft(store: &Path, id: Option<&str>, text: &str, files: &[Attachmen
         };
     }
     ensure!(files.len() <= MAX_FILES, "Too many files");
-    fs::create_dir_all(root(store))?;
     let files = files
         .iter()
         .map(|f| {
@@ -169,16 +172,16 @@ pub fn save_draft(store: &Path, id: Option<&str>, text: &str, files: &[Attachmen
         .collect();
     let bytes = serde_json::to_vec(&Draft { text: text.into(), files })?;
     ensure!(bytes.len() <= 32 * 1024 * 1024, "Draft exceeds 32 MiB");
-    write_atomic(&path, &bytes)
+    write_atomic(path, &bytes)
 }
 
 pub fn load_draft(store: &Path, id: Option<&str>) -> Result<(String, Vec<Attachment>)> {
+    load_snapshot(&draft_path(store, id)?)
+}
+
+pub(super) fn load_snapshot(path: &Path) -> Result<(String, Vec<Attachment>)> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(draft_path(store, id)?)
-    {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         result => result?,
     };

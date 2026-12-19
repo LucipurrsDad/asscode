@@ -1117,6 +1117,28 @@ fn desktop_commits_real_operator_actions() {
     assert_eq!(corrections.len(), 1);
     asscode_mcp::updates::acknowledge(&corrections);
     wait_for(|| widget::<gtk::Label>(&root, "chat-hint").text().contains("Correction sent"));
+    input.buffer().set_text(&"q".repeat(2200));
+    send_correction.emit_clicked();
+    assert_eq!(input.buffer().char_count(), 0);
+    assert_eq!(asscode_core::chat::queued_count(&store, &live_chat.id).unwrap(), 1);
+    input.buffer().set_text("check my attachments");
+    drop_draft_files(&root, sandbox.path());
+    let keys = input
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .flatten()
+        .filter_map(|o| o.downcast::<gtk::EventControllerKey>().ok())
+        .find(|c| c.name().as_deref() == Some("chat-send-keys"))
+        .unwrap();
+    assert!(
+        keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[&gtk::gdk::Key::Return, &0u32, &gtk::gdk::ModifierType::CONTROL_MASK]
+        )
+    );
+    assert_eq!(input.buffer().char_count(), 0);
+    assert_eq!(asscode_core::chat::queued_count(&store, &live_chat.id).unwrap(), 2);
+    assert_eq!(draft_row(&root).observe_children().n_items(), 0);
     let row = expanders()[0].clone();
     assert_eq!(row.label().unwrap().as_str(), "bash  make  …");
     fs::write(

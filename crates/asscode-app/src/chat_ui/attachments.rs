@@ -171,6 +171,9 @@ impl Tray {
         inner.add_controller(drop);
         tray
     }
+    pub(super) fn loading(&self) -> bool {
+        self.loading.get()
+    }
     pub(super) fn ready(&self) -> bool {
         if self.loading.get() {
             self.notice.set_text("Wait for the attachments to finish loading.");
